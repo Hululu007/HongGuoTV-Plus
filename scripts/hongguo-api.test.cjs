@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -183,4 +183,34 @@ test('活动榜：解析榜单列表、作品/演员条目和投票状态', () =
   assert.equal(result.canVote, true);
   assert.equal(result.hasMore, true);
   assert.equal(result.nextOffset, 50);
+});
+
+test('短剧榜：内容目录、子榜单和短剧条目', () => {
+  const page = parser.parseShortRank({ code: 0, data: { next_offset: 18, has_more: true, session_id: 'short-rank-session',
+    rank_version: 'v2', cell_view: { cell_selector: { outer_row: { items: [
+      { selector_item_id: 'all', show_name: '全部', is_selected: true,
+        sub_cell_selector: { outer_row: { items: [{ selector_item_id: 'hot', show_name: '热播榜', is_selected: true }] } } },
+    ] } }, cell_data: [{ video_data: [{ series_id: '7700000000000001', title: '短剧榜测试',
+      cover: 'https://example.com/cover.jpg', episode_cnt: 20, recommend_info: { rank: 1 },
+      rec_text_item: { RecommendText: '800万热度' } }] }] } }, 0);
+  assert.equal(page.contents[0].id, 'all');
+  assert.equal(page.contents[0].boards[0].id, 'hot');
+  assert.equal(page.items[0].seriesId, '7700000000000001');
+  assert.equal(page.items[0].rank, 1);
+  assert.equal(page.nextOffset, 18);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.sessionId, 'short-rank-session');
+});
+
+test('短剧筛选：独立解析筛选选项和内容分页', () => {
+  const page = parser.parseShortFilter({ code: 0, data: {
+    selector_rows: [{ type: 'genre', row_name: '类型', items: [{ selector_item_id: 'short_play', show_name: '短剧' }] }],
+    video_data: [{ series_id: '7700000000000002', title: '筛选结果剧', episode_cnt: 12 }],
+    next_offset: 18, has_more: true, session_id: 'filter-session',
+  } });
+  assert.equal(page.filters[0].options[0].id, 'short_play');
+  assert.equal(page.items[0].sourceId, '7700000000000002');
+  assert.equal(page.nextOffset, 18);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.sessionId, 'filter-session');
 });
