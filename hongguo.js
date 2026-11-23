@@ -5017,10 +5017,29 @@ function listEpisodes(seriesId) {
   const result = detail(seriesId);
   return result.chapters;
 }
+
+function parseAlbum(result, albumId) {
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果合集业务错误：" + code);
+  let data = nested(result, "data").album_data;
+  if (typeof data === "string") { try { data = JSON.parse(data); } catch (error) { throw new Error("红果合集数据格式异常"); } }
+  if (!isRecord(data)) throw new Error("红果合集缺少 album_data");
+  const id = mapString(data, "album_id_str", "album_id") || albumId;
+  const rows = anyList(data.series_list).length ? anyList(data.series_list) : anyList(data.video_list);
+  const seasons = rows.filter(isRecord).map(row => ({
+    seriesId: mapString(row, "series_id_str", "series_id"), title: mapString(row, "series_title"),
+    number: parseInteger(mapString(row, "season_index")) || 0, cover: mapString(row, "series_cover"),
+    episodeCount: parseInteger(mapString(row, "episode_cnt")) || 0,
+    status: parseInteger(mapString(row, "series_status")) || 0,
+  })).filter(x => x.seriesId && x.title);
+  return { id, title: mapString(data, "album_title"), cover: mapString(data, "album_cover"),
+    intro: mapString(data, "album_intro"), seasonCount: parseInteger(mapString(data, "season_cnt")) || seasons.length, seasons };
+}
+
 function getAlbum(albumId) {
   if (!numericId(albumId)) throw new Error("合集 ID 无效");
   const body = { album_id: albumId, biz_param: { video_platform: 3 }, need_video_detail_info: true, series_ids: [] };
-  return appRequest("POST", albumPath, null, body);
+  return parseAlbum(appRequest("POST", albumPath, null, body), albumId);
 }
 function seriesRecommend(seriesId) {
   if (!numericId(seriesId)) throw new Error("短剧 ID 无效");
