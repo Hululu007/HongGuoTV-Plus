@@ -4857,6 +4857,117 @@ function shortRank(content, board, offset, sessionId, seen) {
   return page;
 }
 
+
+const hotSearchPath = "/reading/bookapi/plan/v1/";
+const cuePath = "/reading/bookapi/search/cue/v1/";
+const releasePath = "/reading/user/subscribe/list/v1/";
+const profilePath = "/reading/user/profile/get/v1/";
+function parseSearchCues(result) {
+  const rows = anyList(result.data_v1), out = [], seen = new Set();
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果搜索热词业务错误：" + code);
+  for (const row of rows) {
+    const value = mapString(row, "text");
+    if (value && !seen.has(value)) { seen.add(value); out.push(value); }
+  }
+  return out;
+}
+function searchCues() {
+  return parseSearchCues(appRequest("GET", cuePath, {
+    cue_type: "1", limit: "20", search_source: "1", tab_name: "feed", user_is_login: "0",
+  }, null, { baseUrl: distributionBaseUrl }));
+}
+function parseHotSearch(result) {
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果热搜业务错误：" + code);
+  const guesses = [], boards = [];
+  for (const entry of anyList(result.data)) {
+    let raw = entry && entry.lynx_data;
+    if (typeof raw === "string") { try { raw = JSON.parse(raw); } catch (error) { continue; } }
+    for (const cell of anyList(raw)) {
+      if (!isRecord(cell)) continue;
+      const mapItem = row => {
+        const id = mapString(row, "series_id");
+        const title = mapString(row, "title");
+        return id || title ? { id, title, cover: mapString(row, "cover"), episodeCount: parseInteger(mapString(row, "episode_cnt")) || 0,
+          heat: mapString(row, "rec_text", "card_tips") } : null;
+      };
+      for (const row of anyList(cell.video_data)) { const item = mapItem(row); if (item) guesses.push(item); }
+      for (const rawBoard of anyList(cell.cell_data)) {
+        let board = rawBoard;
+        if (typeof board === "string") { try { board = JSON.parse(board); } catch (error) { continue; } }
+        if (!isRecord(board)) continue;
+        const items = anyList(board.video_data).map(mapItem).filter(Boolean);
+        const topics = anyList(board.video_topic).filter(isRecord).map(x => ({
+          id: mapString(x, "topic_id"), title: mapString(x, "title"),
+          query: (() => { const url = mapString(x, "url"); const m = /[?&]directQueryWord=([^&]+)/.exec(url); return m ? decodeURIComponent(m[1]) : ""; })(),
+          heat: mapString(anyList(x.secondary_info_list)[0], "content"),
+        }));
+        if (items.length || topics.length) boards.push({ name: mapString(board, "cell_name"), items, topics });
+      }
+    }
+  }
+  return { guesses, boards };
+}
+function hotSearch() {
+  const extra = { user_is_login: "0", bookstore_tab: "16", bookstore_tab_type: "16", scene: "10",
+    limit: "0", tab_name: "feed", from: "search_input_page", query_history_removed: "false",
+    offset: "0", search_middle_page_version: "4", search_source: "1", new_search_middle_page: "true",
+    hot_word_exchange: "false" };
+  const result = appRequest("GET", hotSearchPath, extra, null, { baseUrl: distributionBaseUrl });
+  const parsed = parseHotSearch(result);
+  if (!parsed.guesses.length && !parsed.boards.length) throw new Error("红果热搜内容为空");
+  return parsed;
+}
+function parseNewReleases(result) {
+  const data = nested(result, "data"), calendar = nested(data, "calendar_schema");
+  const items = anyList(data.subscribe_items).filter(isRecord).map(row => {
+    const sub = nested(row, "subscribe_data"), id = mapString(sub, "series_id") || mapString(row, "item_id");
+    const title = mapString(sub, "title") || mapString(row, "name");
+    if (!id || !title) return null;
+    const timestamp = parseInteger(mapString(row, "schedule_publish_time", "expected_publish_time")) || 0;
+    return { id, title, description: mapString(sub, "video_desc") || mapString(row, "item_desc"),
+      cover: mapString(sub, "cover") || mapString(row, "cover"),
+      episodeCount: parseInteger(mapString(sub, "episode_cnt")) || 0, online: row.is_online === true,
+      publishAt: timestamp, heat: mapString(anyList(row.rec_tags)[0], "content") || mapString(row, "expected_rec_text"),
+      categories: anyList(row.categories).filter(x => typeof x === "string") };
+  }).filter(Boolean);
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果上新日历业务错误：" + code);
+  return { date: mapString(calendar, "default_date"), dates: anyList(calendar.date_list),
+    items, nextOffset: parseInteger(mapString(data, "next_offset")) || 0,
+    hasMore: data.has_more === true, sessionId: mapString(data, "session_id") };
+}
+function newReleases(date, offset, sessionId) {
+  date = date || "";
+  offset = offset || 0;
+  if (date && !/^\\d{8}$/.test(date)) throw new Error("上新日期必须为 YYYYMMDD");
+  if (!Number.isInteger(offset) || offset < 0) throw new Error("上新分页参数无效");
+  const extra = { order_experiment: "descend", offset: String(offset), active_panel: "5",
+    session_id: sessionId || "", version: "0", gender_type: "2", tab_type: "5", filter_type: "gender",
+    subscribe_list_opt: "0", tab_style: "2", need_calendar_schema: "true", user_is_login: "0" };
+  if (date) extra.target_date = date;
+  return parseNewReleases(appRequest("GET", releasePath, extra, null, { baseUrl: distributionBaseUrl }));
+}
+function parsePerson(result, userId) {
+  const data = nested(result, "data"), user = nested(data, "ugc_user"), base = nested(user, "base_info");
+  const id = mapString(user, "user_id");
+  const name = mapString(base, "user_name");
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果演员主页业务错误：" + code);
+  if (!id || id !== userId || !name) throw new Error("红果演员主页未返回匹配用户");
+  const tags = anyList(nested(user, "user_tag").sub_title_list).map(x => mapString(x, "text")).filter(Boolean);
+  const labels = anyList(nested(user, "user_expand").sub_title_list).map(x => mapString(x, "text")).filter(Boolean);
+  const relation = nested(user, "user_relation");
+  return { userId: id, name, description: mapString(base, "description"),
+    avatar: mapString(base, "user_avatar"), followers: parseInteger(mapString(relation, "fans_num")) || 0,
+    likes: parseInteger(mapString(relation, "recv_digged_count")) || 0, tags, labels };
+}
+function person(userId) {
+  if (!numericId(userId)) throw new Error("演员账号 ID 无效");
+  return parsePerson(appRequest("GET", profilePath, { user_id: userId, user_is_login: "0" }, null, { baseUrl: distributionBaseUrl }), userId);
+}
+
 module.exports = {
   categories,
   validCategory,
@@ -4886,4 +4997,8 @@ module.exports = {
   shortRank,
   shortFilterPanel,
   shortFilter,
+  searchCues,
+  hotSearch,
+  newReleases,
+  person,
 };
