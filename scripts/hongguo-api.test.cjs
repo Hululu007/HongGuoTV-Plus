@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku, parseDiscoverTab, parseDiscoverCellChange };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku, parseDiscoverTab, parseDiscoverCellChange, discoverChannel };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -380,4 +380,20 @@ test('发现页：按 SDK tab_item 读取频道内容和 cell/change 游标', ()
   assert.equal(next.items[0].title, '发现下一页剧');
   assert.equal(next.cursor.offset, 20);
   assert.equal(next.cursor.sessionId, 'discover-session-2');
+});
+
+test('发现频道：覆盖 SDK 已公开的全部频道映射', () => {
+  const expected = [
+    ['', '-1', '16', '7'], ['找剧', '8', '8', '0'], ['首页真人剧', '38', '38', '0'],
+    ['首页漫剧', '32', '32', '0'], ['真人剧', '39', '39', '7'], ['漫剧', '36', '36', '7'],
+    ['电影', '14', '14', '0'], ['听书', '5', '5', '0'], ['小说', '2', '2', '0'],
+    ['社区', '33', '33', '10'], ['漫画', '9', '9', '0'], ['大视听', '19', '19', '0'],
+    ['经典', '11', '11', '0'], ['知识', '12', '12', '0'],
+  ];
+  for (const [name, requestTab, responseTab, bottomTab] of expected) {
+    const channel = parser.discoverChannel(name);
+    assert.deepEqual([channel.requestTab, channel.responseTab, channel.bottomTab],
+      [requestTab, responseTab, bottomTab], name || '推荐');
+  }
+  assert.throws(() => parser.discoverChannel('ai_series'), /暂不支持/);
 });
