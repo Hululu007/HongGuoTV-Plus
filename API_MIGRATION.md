@@ -66,8 +66,8 @@
 
 ## 最新验证记录（2026-11-23）
 
-- GitHub Actions：[`45134139604`](https://github.com/xycvip/HongGuoTV/actions/runs/45134139604) 成功。
+- GitHub Actions：[`45135832177`](https://github.com/xycvip/HongGuoTV/actions/runs/45135832177) 成功。
 - `node --check hongguo.js`：通过。
-- `node --test scripts/hongguo-api.test.cjs`：24 项通过，0 项失败。
-- 新增弹幕分页解析验证：从 `common_list_info.cursor` 取服务端游标，从 `common_list_info.has_more` 取分页标记，并验证下一时间窗口。
+- `node --test scripts/hongguo-api.test.cjs`：28 项通过，0 项失败。
+- 新增搜索分页 next_offset / 重复页保护、弹幕真实分集时长读取、分类首页 category_tab_config 标签解析测试。
 - 上述仍是合成响应 fixture 测试；真实 API 网络请求尚未在模块宿主环境执行。
