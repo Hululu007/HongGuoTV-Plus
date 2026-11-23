@@ -19,7 +19,7 @@
 | 内容 | `getSeries` | `detail` / App 详情请求 | 已实现 |
 | 内容 | `getSeriesBatch` | `getSeriesBatch` | 已实现 |
 | 内容 | `listEpisodes` | `listEpisodes` | 已实现；分集从详情响应读取 |
-| 内容 | `listDanmaku` | `danmaku` | 部分：已有按播放时间窗口读取，SDK 的 cursor 连续分页尚未完整移植 |
+| 内容 | `listDanmaku` | `danmaku` | 部分：已增加服务端 cursor 连续分页；时长自动读取与真实播放器联调仍需核验 |
 | 内容 | `seasons` | `seasons` | 已实现 |
 | 内容 | `seriesRecommend` | `seriesRecommend` | 已实现 |
 | 内容 | `getAlbum` | `getAlbum` | 已实现 |
@@ -63,3 +63,11 @@
 - `beilunyang/openhongguo`：27 项方法目录、路径/参数/响应字段的公开协议线索；不复制其实现代码。
 - 不对齐 HongGuoTV Kotlin 实现；本分支只按上游 JS 请求规范及公开接口证据推进。
 - 所有更改仅在 `api` 分支，不改主分支。
+
+## 最新验证记录（2026-11-23）
+
+- GitHub Actions：[`45134139604`](https://github.com/xycvip/HongGuoTV/actions/runs/45134139604) 成功。
+- `node --check hongguo.js`：通过。
+- `node --test scripts/hongguo-api.test.cjs`：24 项通过，0 项失败。
+- 新增弹幕分页解析验证：从 `common_list_info.cursor` 取服务端游标，从 `common_list_info.has_more` 取分页标记，并验证下一时间窗口。
+- 上述仍是合成响应 fixture 测试；真实 API 网络请求尚未在模块宿主环境执行。
