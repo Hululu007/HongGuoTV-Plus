@@ -4721,11 +4721,11 @@ function rankRows(offset, cellId) {
   if (!Number.isInteger(offset) || offset < 0 || offset > 1000000 || !numericId(cellId)) throw new Error("红果榜单分页参数无效");
   const extra = { cell_id: cellId, show_type: "169", offset: String(offset), limit: "20",
     change_type: "1", tab_type: "11", client_req_type: "3", user_is_login: "0" };
-  return parseRankRows(appRequest("GET", paths.bookmallCellChange, extra, null), offset);
+  return parseRankRows(appRequest("GET", paths.bookmallCellChange, extra, null, { baseUrl: distributionBaseUrl }), offset);
 }
 function rankGroups() {
   const extra = { tab_type: "11", offset: "0", client_req_type: "3", bottom_tab_type: "0", bottom_tab_type_list: "7,0,1,2,3,4" };
-  const groups = parseRankGroups(appRequest("GET", rankDiscoverPath, extra, null));
+  const groups = parseRankGroups(appRequest("GET", rankDiscoverPath, extra, null, { baseUrl: distributionBaseUrl }));
   if (!groups.length) throw new Error("红果榜单分类数据为空");
   return groups;
 }
@@ -4783,7 +4783,7 @@ function parseShortFilter(result) {
   const data = nested(result, "data");
   const code = mapString(result, "code");
   if (code && code !== "0") throw new Error("红果筛选接口业务错误：" + code);
-  const filters = parseTheaterFilters(data.selector_rows || []);
+  const filters = Array.isArray(data.selector_rows) && data.selector_rows.length ? parseTheaterFilters(data.selector_rows) : [];
   const rows = anyList(data.video_data).map(row => dramaFromRow(row, "短剧")).filter(Boolean);
   const next = parseInteger(mapString(data, "next_offset"));
   const more = data.has_more === true;
@@ -4847,7 +4847,7 @@ function shortRank(content, board, offset, sessionId, seen) {
   if (board) extra.sub_selected_items = board;
   if (offset > 0 && sessionId) extra.session_id = sessionId;
   if (seen && seen.length && content !== "ranklist_celebrity") extra.filter_ids = seen.join(",");
-  const page = parseShortRank(appRequest("GET", paths.bookmallCellChange, extra, null), offset);
+  const page = parseShortRank(appRequest("GET", paths.bookmallCellChange, extra, null, { baseUrl: distributionBaseUrl }), offset);
   const selected = page.contents.find(x => x.selected);
   if (selected) {
     page.content = selected.id;
