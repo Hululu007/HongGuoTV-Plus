@@ -3,7 +3,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku, parseDiscoverTab, parseDiscoverCellChange, discoverChannel, parseCategoryFront, parseAppDetail };';
-const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
+const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, chapterId: (series, episode) => 'hongguo:' + series + ':' + episode, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
 
