@@ -54,7 +54,7 @@ const searchSeriesTab = "29";
 const audioSearchTab = "2";
 const tagPanelCategory = "5000";
 
-const paths = {
+const paths = {\n  bookmallDiscover: "/reading/bookapi/bookmall/tab/v",
   videoDetail: "/novel/player/video_detail/v1/",
   videoModel: "/novel/player/multi_video_model/player/v1",
   videoTab: "/reading/bookapi/video_tab/multi_video_model/v1/",
