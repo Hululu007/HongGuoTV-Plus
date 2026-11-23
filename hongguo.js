@@ -5156,6 +5156,53 @@ function resetDevice() {
   return devices(false);
 }
 
+
+const categoryFrontPath = "/reading/bookapi/new_category/front/v1/";
+const categoryLandingPath = "/reading/bookapi/new_category/landing/v1/";
+function parseCategoryLanding(result) {
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果分类落地页业务错误：" + code);
+  const data = nested(result, "data"), category = nested(data, "category");
+  let rule = data.rule;
+  if (typeof rule === "string") { try { rule = JSON.parse(rule); } catch (error) { rule = {}; } }
+  const filters = [];
+  for (const key of ["book_status", "sort_by", "sub_category", "word_type"]) {
+    const options = anyList(rule && rule[key]).filter(isRecord).map(x => ({ name: mapString(x, "name"), value: mapString(x, "value") }))
+      .filter(x => x.name && x.value);
+    if (options.length) filters.push({ key, options });
+  }
+  const items = anyList(data.book_info).filter(isRecord).map(row => ({
+    id: mapString(row, "book_id"), title: mapString(row, "book_name"), author: mapString(row, "author"),
+    description: mapString(row, "abstract"), cover: mapString(row, "thumb_url"),
+    category: mapString(row, "category"), words: parseInteger(mapString(row, "word_number")) || 0,
+    score: mapString(row, "score"),
+  })).filter(x => x.id && x.title);
+  return { categoryId: mapString(category, "id"), categoryName: mapString(category, "name"),
+    description: mapString(category, "description"), filters, items,
+    hasMore: data.has_more === true, nextOffset: parseInteger(mapString(data, "offset")) || 0 };
+}
+function categoryLanding(categoryId, gender, filters, offset) {
+  if (!numericId(String(categoryId))) throw new Error("分类 ID 无效");
+  gender = gender || ""; filters = filters || {}; offset = offset || 0;
+  if (!Number.isInteger(offset) || offset < 0 || offset > 1000000) throw new Error("分类分页参数无效");
+  const extra = { category_id: String(categoryId), count: "20", offset: String(offset), user_is_login: "0" };
+  if (gender) {
+    if (!["0", "1"].includes(String(gender))) throw new Error("分类性别筛选值无效");
+    extra.query_gender = String(gender);
+  }
+  const keys = { book_status: "book_status", sort_by: "sort_by", sub_category: "sub_category_id", word_type: "word_number" };
+  for (const key of Object.keys(filters)) {
+    if (!keys[key] || typeof filters[key] !== "string" || !filters[key]) throw new Error("分类筛选项无效：" + key);
+    extra[keys[key]] = filters[key];
+  }
+  const result = appRequest("GET", categoryLandingPath, extra, null, { baseUrl: distributionBaseUrl });
+  return parseCategoryLanding(result);
+}
+function listDanmaku(seriesId, episodeId, startMs, durationMs) {
+  if (!numericId(seriesId) || !numericId(episodeId)) throw new Error("弹幕剧集 ID 无效");
+  return danmaku(seriesId, episodeId, startMs || 0, durationMs);
+}
+
 module.exports = {
   categories,
   validCategory,
@@ -5198,4 +5245,6 @@ module.exports = {
   searchAll,
   personWorks,
   resetDevice,
+  categoryLanding,
+  listDanmaku,
 };
