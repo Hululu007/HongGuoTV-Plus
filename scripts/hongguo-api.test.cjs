@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -343,4 +343,20 @@ test('分类落地页：解析分类信息、筛选规则和书目分页', () =>
   assert.equal(page.items[0].words, 120000);
   assert.equal(page.nextOffset, 20);
   assert.equal(page.hasMore, true);
+});
+
+test('弹幕分页：保留服务端游标、时间窗口和总量', () => {
+  const page = parser.parseDanmaku({ code: 0, data: {
+    data_list: [{ comment: { comment_id: 'comment-1',
+      common: { group_id: '8800000000000001', status: '1', content: { text: '测试弹幕' } },
+      expand: { offset_time: 12000 },
+    } }],
+    common_list_info: { cursor: JSON.stringify({ danmaku_count: 321, start_offset_time: 0, end_offset_time: 30000 }) },
+    extra: { next_query_danmaku_list_time: 30000 }, has_more: true,
+  } }, '8800000000000001', 0, 60000);
+  assert.equal(page.items[0].text, '测试弹幕');
+  assert.equal(page.nextMs, 30000);
+  assert.equal(page.total, 321);
+  assert.equal(page.hasMore, true);
+  assert.ok(page.cursor.includes('danmaku_count'));
 });
