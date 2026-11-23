@@ -8,10 +8,10 @@
 
 | 分组 | 方法 | 当前实现 | 状态 |
 |---|---|---|---|
-| 发现搜索 | `discover` | `discover` → `bookmall/tab/v` + `bookmall/cell/change` | 已实现：SDK 公开频道映射、首屏预加载及服务端游标翻页 |
-| 发现搜索 | `discoverAll` | `discoverAll` | 已实现：沿服务端 cell/change 游标聚合、去重并限制最大页数 |
+| 发现搜索 | `discover` | `discover` → `bookmall/tab/v` + `bookmall/cell/change` | 部分：14 种频道映射和服务端游标已实现；目前主要解析 `video_data`，`book_data` / `video_detail.cards` 等 cell 类型待补齐 |
+| 发现搜索 | `discoverAll` | `discoverAll` | 部分：游标聚合、去重和页数限制已实现；结果类型覆盖受 `discover` 解析范围限制 |
 | 发现搜索 | `search` | `search` | 已实现 |
-| 发现搜索 | `searchAll` | `searchAll` | 已实现：读取搜索响应 next_offset，检查游标前进并防止重复页死循环 |
+| 发现搜索 | `searchAll` | `searchAll` | 已实现：保留首屏 next_offset，后续直接使用服务端 offset，校验游标前进并防止重复页死循环 |
 | 发现搜索 | `suggest` | `suggestions` | 已实现 |
 | 发现搜索 | `hotSearch` | `hotSearch` | 已实现 |
 | 发现搜索 | `searchCues` | `searchCues` | 已实现 |
@@ -36,7 +36,7 @@
 | 播放设备 | `resolvePlayback` | `resolveMedia` | 已实现；播放密钥处理并入播放解析 |
 | 播放设备 | `resetDevice` | `resetDevice` | 已实现；清空本地匿名设备状态并重新注册 |
 
-**统计：27 项均已有对应实现；发现页、搜索、弹幕和分类的分页/标签逻辑均有独立测试。真实服务器联调仍需在模块宿主环境执行，不能由合成 fixture 测试代替。**
+**统计：27 项均有对应入口，其中 `discover` / `discoverAll` 对非 video cell 类型仍属部分覆盖。请求主机、搜索 tab_type、弹幕签名与 SDK 的差异见 [API_AUDIT.md](API_AUDIT.md)。真实服务器联调仍需在模块宿主环境执行，不能由合成 fixture 测试代替。**
 
 ## 本轮新增实现
 
@@ -71,3 +71,4 @@
 - `node --test scripts/hongguo-api.test.cjs`：28 项通过，0 项失败。
 - 新增搜索分页 next_offset / 重复页保护、弹幕真实分集时长读取、分类首页 category_tab_config 标签解析测试。
 - 上述仍是合成响应 fixture 测试；真实 API 网络请求尚未在模块宿主环境执行。
+- 完整协议审计见 [`API_AUDIT.md`](API_AUDIT.md)：记录了已修复的分页问题及仍待真实联调确认的主机、搜索 tab_type、签名差异。
