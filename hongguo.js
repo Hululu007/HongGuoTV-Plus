@@ -4787,12 +4787,7 @@ module.exports = {
   actorRanking,
   actorWorks,
   theaterCatalog,
-  rankGroups: () => {
-    const result = appRequest("GET", paths.bookmallDiscover, { tab_type: "11", offset: "0", client_req_type: "3", bottom_tab_type: "0", bottom_tab_type_list: "7,0,1,2,3,4" }, null);
-    const groups = parseRankGroups(result);
-    if (groups.length === 0) throw new Error("红果榜单分类数据为空");
-    return groups;
-  },
+  rankGroups,
   rankRows,
   ranking,
 };
