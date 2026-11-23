@@ -5,6 +5,8 @@ import android.content.Context
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.PlayerDeviceSource
 import com.hongguotv.core.PlayerDeviceStore
+import com.hongguotv.core.PlaybackDeviceSession
+import com.hongguotv.core.PlaybackDeviceProfileStore
 import com.hongguotv.core.PhoenixPlaybackSource
 import com.hongguotv.core.PhoenixPlaybackDeviceSession
 import com.hongguotv.core.StreamSource
@@ -22,6 +24,16 @@ private const val PLAYBACK_API_REVISION_KEY = "revision"
 internal data class PlaybackRouteSnapshot(val api: String, val revision: Long)
 
 private fun Context.configureNativePlayerDeviceStore() {
+    ThlSigningRuntime.configure(applicationContext)
+    val thlPrefs = getSharedPreferences("thl-playback-device-v1", Context.MODE_PRIVATE)
+    PlaybackDeviceSession.shared.configureStore(object : PlaybackDeviceProfileStore {
+        override fun load(): String? = thlPrefs.getString("device", null)
+        override fun save(value: String?) {
+            thlPrefs.edit().apply {
+                if (value == null) remove("device") else putString("device", value)
+            }.apply()
+        }
+    })
     val prefs = getSharedPreferences("n3urda-player-device-v1", Context.MODE_PRIVATE)
     PlayerDeviceSource.configureStore(object : PlayerDeviceStore {
         override fun load(): String? = prefs.getString("device", null)
@@ -217,7 +229,7 @@ internal fun Context.playbackStreamSource(
             }
         } else {
             PlaybackApiDebugState.recordActual(api, "选择 Native 播放接口")
-            val repository = ContentRepository(http)
+            val repository = ContentRepository(http, mobilePlaybackSigner = ThlSigningRuntime)
             object : StreamSource {
                 override val name: String = "native"
                 override fun stream(id: String, maxQuality: Int): StreamInfo {

@@ -12,11 +12,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MobilePlaybackTest {
-    private val device = ThlDeviceRegister.profile("test-device", "test-openudid") +
-        mapOf("device_id" to "123456", "iid" to "654321")
+    private val device = ThlDeviceRegister.profile() +
+        linkedMapOf("iid" to "654321", "device_id" to "123456", "cdid" to "test-device")
 
     private fun model(id: String = "123", typed: Boolean = false, stringModel: Boolean = false): String {
-        val value = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"bytevc2","vwidth":720,"vheight":1280},"main_url":"https://example.org/unsupported"},{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://example.org/video"}]}""")
+        val value = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"bytevc2","vwidth":720,"vheight":1280},"main_url":"https://cdn.fqnovelvod.com/unsupported"},{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://cdn.fqnovelvod.com/video"}]}""")
         val entries = JSONObject().put(id, JSONObject().put("video_model", if (stringModel) value.toString() else value))
         return JSONObject().put("code", 0).put("data", if (typed) JSONObject().put("1004", entries) else entries).toString()
     }
@@ -28,14 +28,22 @@ class MobilePlaybackTest {
                 .code(200).message("OK").body(body.toResponseBody()).build()
         }.build()
 
-    private val signer = MobilePlaybackSigner { url, _, _ -> MobileSignedRequest(url, emptyMap()) }
+    private fun mockSigned(url: String, identity: Map<String, String>, now: Long, headers: Map<String, String> = emptyMap()): MobileSignedRequest {
+        val query = LinkedHashMap(identity).apply {
+            put("ts", (now / 1000).toString())
+            put("_rticket", now.toString())
+        }
+        return MobileSignedRequest("$url?${Signer.encode(query)}", headers)
+    }
+
+    private val signer = MobilePlaybackSigner { url, _, identity, now -> mockSigned(url, identity, now) }
 
     @Test fun supportsBothLiveResponseShapesWithoutSelectingOtherEpisodes() {
         for (typed in listOf(false, true)) for (stringModel in listOf(false, true)) {
             val rows = MobilePlayback.ladder("123", device, http(model(typed=typed, stringModel=stringModel)), signer, 1000).renditions
             assertEquals(1, rows.size)
             assertEquals(720, rows.single().quality)
-            assertEquals("https://example.org/video", rows.single().url)
+            assertEquals("https://cdn.fqnovelvod.com/video", rows.single().url)
         }
         assertThrows(PlaybackSourceException::class.java) {
             MobilePlayback.ladder("123", device, http(model("456")), signer, 1000)
@@ -45,11 +53,12 @@ class MobilePlaybackTest {
     @Test fun sendsTHLRegisteredProfileAndPlainJsonModelRequest() {
         var signed: ByteArray? = null
         var signedUrl: String? = null
-        val signing = MobilePlaybackSigner { target, bytes, identity ->
+        val signing = MobilePlaybackSigner { target, bytes, identity, now ->
             assertEquals(device, identity)
             signed = bytes.copyOf()
-            signedUrl = target
-            MobileSignedRequest(target, mapOf("X-Medusa" to "test-signature"))
+            val result = mockSigned(target, identity, now, mapOf("X-Medusa" to "test-signature"))
+            signedUrl = result.url
+            result
         }
         MobilePlayback.ladder("123", device, http(model()) { request ->
             val bytes = Buffer().apply { request.body!!.writeTo(this) }.readByteArray()
@@ -81,6 +90,18 @@ class MobilePlaybackTest {
         }, signing, 1000)
     }
 
+    @Test fun mobileV5PlaybackSigningKeepsTheFullTHLSignatureHeaderSet() {
+        val signed = Signer(mobileV5 = true, mobileV5QueryDeviceBrand = true).signPlayback(
+            "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/",
+            device,
+            """{"biz_param":{"video_platform":1024}}""".toByteArray(),
+            now = 1_000L,
+        )
+        for (header in listOf("x-gorgon", "x-khronos", "x-ladon", "x-argus", "x-helios", "x-medusa")) {
+            assertTrue("missing THL signature header: $header", signed.headers.keys.any { it.equals(header, true) })
+        }
+    }
+
     @Test fun retriesNextTHLModelHostWhenPrimaryRouteHasNoModel() {
         val calls = mutableListOf<String>()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
@@ -92,7 +113,7 @@ class MobilePlaybackTest {
                 .code(code).message("mock").body(body.toResponseBody()).build()
         }.build()
         val rows = MobilePlayback.ladder("123", device, client, signer, 1000).renditions
-        assertEquals("https://example.org/video", rows.single().url)
+        assertEquals("https://cdn.fqnovelvod.com/video", rows.single().url)
         assertEquals(2, calls.size)
         assertEquals("api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/", calls[0])
         assertEquals("reading.snssdk.com/novel/player/multi_video_model/v1/", calls[1])
@@ -100,7 +121,7 @@ class MobilePlaybackTest {
 
     @Test fun singleEpisodeFallbackAcceptsDirectVideoModelShape() {
         val calls = mutableListOf<String>()
-        val direct = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://example.org/single.mp4"}]}""")
+        val direct = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://cdn.fqnovelvod.com/single.mp4"}]}""")
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             calls += request.url.host + request.url.encodedPath
@@ -111,13 +132,13 @@ class MobilePlaybackTest {
                 .body(body.toResponseBody()).build()
         }.build()
         val rows = MobilePlayback.ladder("123", device, client, signer, 1000).renditions
-        assertEquals("https://example.org/single.mp4", rows.single().url)
+        assertEquals("https://cdn.fqnovelvod.com/single.mp4", rows.single().url)
         assertTrue(calls[2].endsWith("/novel/player/video_model/v1/"))
     }
 
     @Test fun followsFallbackApiWhenModelHasNoDirectVideoUrls() {
         val calls = mutableListOf<String>()
-        val fallbackModel = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://example.org/fallback.mp4"}]}""")
+        val fallbackModel = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://cdn.fqnovelvod.com/fallback.mp4"}]}""")
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             calls += request.url.toString()
@@ -136,14 +157,127 @@ class MobilePlaybackTest {
                 .code(200).message("OK").body(body.toResponseBody()).build()
         }.build()
         val rows = MobilePlayback.ladder("123", device, client, signer, 1000).renditions
-        assertEquals("https://example.org/fallback.mp4", rows.single().url)
+        assertEquals("https://cdn.fqnovelvod.com/fallback.mp4", rows.single().url)
         assertEquals(2, calls.size)
     }
 
     @Test fun readsBackupUrlListWhenPrimaryAddressIsMissing() {
-        val source = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"backup_url_list":["https://example.org/backup.mp4"]}]}""")
+        val source = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"backup_url_list":["https://cdn.fqnovelvod.com/backup.mp4"]}]}""")
         val rows = PlaybackModels.renditions(source)
-        assertEquals("https://example.org/backup.mp4", rows.single().url)
+        assertEquals("https://cdn.fqnovelvod.com/backup.mp4", rows.single().url)
+    }
+
+    @Test fun rejectsMediaUrlsOutsideTheTHLHostAllowlist() {
+        val source = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://example.org/video.mp4"}]}""")
+        assertTrue(PlaybackModels.renditions(source).isEmpty())
+        val insecure = JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"http://cdn.fqnovelvod.com/video.mp4"}]}""")
+        assertTrue(PlaybackModels.renditions(insecure).isEmpty())
+    }
+
+    @Test fun rejectsFallbackUrlsOutsideTheTHLHostAllowlist() {
+        val source = JSONObject("""{"fallback_api":"https://evil.example.org/fallback"}""")
+        assertNull(PlaybackModels.fallback(source))
+    }
+
+    @Test fun followsFallbackGetRedirectsOnlyWithinTHLHosts() {
+        val fallbackModel = """{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://cdn.fqnovelvod.com/fallback.mp4"}]}"""
+        val calls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            calls += request.url.toString()
+            val response = when {
+                request.method == "POST" -> """{"code":0,"data":{"123":{"video_model":{"fallback_api":"https://api5-normal.fqnovel.com/fallback/video?force_fids=1"}}}}"""
+                request.url.encodedPath == "/fallback/video" -> null
+                else -> """{"code":0,"video_info":{"code":0,"data":$fallbackModel}}"""
+            }
+            if (request.method == "GET" && request.url.encodedPath == "/fallback/video") {
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(302).message("Found")
+                    .header("Location", "https://edge.fqnovel.com/fallback/final")
+                    .body("".toResponseBody()).build()
+            } else {
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").body((response ?: "{}").toResponseBody()).build()
+            }
+        }.build()
+        val rows = MobilePlayback.ladder("123", device, client, signer, 1000).renditions
+        assertEquals("https://cdn.fqnovelvod.com/fallback.mp4", rows.single().url)
+        assertEquals(3, calls.size)
+        assertTrue(calls[2].startsWith("https://edge.fqnovel.com/"))
+    }
+
+    @Test fun blocksFallbackRedirectsOutsideTHLHosts() {
+        val calls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            calls += request.url.toString()
+            val response = if (request.method == "POST") {
+                """{"code":0,"data":{"123":{"video_model":{"fallback_api":"https://api5-normal.fqnovel.com/fallback/video"}}}}"""
+            } else ""
+            if (request.method == "GET") {
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(302).message("Found")
+                    .header("Location", "https://evil.example.org/fallback")
+                    .body("".toResponseBody()).build()
+            } else {
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(response.toResponseBody()).build()
+            }
+        }.build()
+        val error = assertThrows(PlaybackSourceException::class.java) {
+            MobilePlayback.ladder("123", device, client, signer, 1000)
+        }
+        assertEquals(PlaybackSourceException.Reason.REJECTED, error.reason)
+        assertEquals(2, calls.size)
+    }
+
+    @Test fun rejectsSignedPostRedirectsWithoutFollowingThem() {
+        val calls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            calls += request.url.toString()
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(302).message("Found")
+                .header("Location", "https://api5-normal.fqnovel.com/redirect")
+                .body("".toResponseBody()).build()
+        }.build()
+        val error = assertThrows(PlaybackSourceException::class.java) {
+            MobilePlayback.ladder("123", device, client, signer, 1000)
+        }
+        assertEquals(PlaybackSourceException.Reason.REJECTED, error.reason)
+        assertEquals(1, calls.size)
+    }
+
+    @Test fun retriesOnlyTHLRecoverableHttpStatuses() {
+        val success = """{"code":0,"data":{"123":{"video_model":{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"https://cdn.fqnovelvod.com/episode.mp4"}]}}}}"""
+        var retryCalls = 0
+        val retryClient = OkHttpClient.Builder().addInterceptor { chain ->
+            retryCalls++
+            val request = chain.request()
+            if (retryCalls == 1) {
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(404).message("Not Found").body("".toResponseBody()).build()
+            } else {
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(success.toResponseBody()).build()
+            }
+        }.build()
+        val recovered = MobilePlayback.ladder("123", device, retryClient, signer, 1000)
+        assertEquals("https://cdn.fqnovelvod.com/episode.mp4", recovered.renditions.single().url)
+        assertEquals(2, retryCalls)
+
+        var terminalCalls = 0
+        val terminalClient = OkHttpClient.Builder().addInterceptor { chain ->
+            terminalCalls++
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(429).message("Too Many Requests").body("".toResponseBody()).build()
+        }.build()
+        val error = assertThrows(PlaybackSourceException::class.java) {
+            MobilePlayback.ladder("123", device, terminalClient, signer, 1000)
+        }
+        assertEquals(PlaybackSourceException.Reason.HTTP_REJECTED, error.reason)
+        assertEquals(429, error.upstreamCode)
+        assertEquals(1, terminalCalls)
     }
 
     @Test fun rejectsBusinessErrorsAndOversizeResponse() {

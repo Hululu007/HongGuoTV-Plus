@@ -8,6 +8,12 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+
+interface PlaybackDeviceProfileStore {
+    fun load(): String?
+    fun save(value: String?)
+}
 
 class PlaybackDeviceRegistrationException(cause: Throwable? = null) :
     IOException("播放设备注册失败，请稍后重试", cause)
@@ -20,11 +26,53 @@ class PlaybackDeviceSession(
         val shared = PlaybackDeviceSession()
     }
 
-    data class Profile(val values: Map<String, String>, val cookie: String)
+    data class Profile(val values: Map<String, String>, val cookie: String, val openudid: String = "")
 
     private var cdid = ThlDeviceRegister.newCdid()
     private var openudid = ThlDeviceRegister.newOpenudid()
     private var ready: Profile? = null
+    private var store: PlaybackDeviceProfileStore? = null
+    private var restoreAttempted = false
+
+    /** Restore the same anonymous THL device identity across app launches, as upstream does. */
+    @Synchronized
+    fun configureStore(value: PlaybackDeviceProfileStore?) {
+        store = value
+        if (value == null) return
+        ready?.let { persist(it); return }
+        if (restoreAttempted) return
+        restoreAttempted = true
+        val saved = runCatching { value.load()?.let { JSONObject(it) } }.getOrNull() ?: return
+        val savedCdid = saved.optString("cdid")
+        val savedOpenudid = saved.optString("openudid")
+        val savedDeviceId = saved.optString("device_id")
+        val savedInstallId = saved.optString("iid")
+        val validId = Regex("[1-9][0-9]{9,23}")
+        if (savedCdid.isBlank() || savedOpenudid.isBlank() ||
+            !validId.matches(savedDeviceId) || !validId.matches(savedInstallId)
+        ) {
+            value.save(null)
+            return
+        }
+        cdid = savedCdid
+        openudid = savedOpenudid
+        ready = Profile(
+            ThlDeviceRegister.profile() + linkedMapOf("iid" to savedInstallId, "device_id" to savedDeviceId, "cdid" to cdid),
+            saved.optString("cookie"),
+            savedOpenudid,
+        )
+    }
+
+    private fun persist(profile: Profile) {
+        val values = profile.values
+        store?.save(JSONObject()
+            .put("cdid", values["cdid"])
+            .put("openudid", profile.openudid)
+            .put("device_id", values["device_id"])
+            .put("iid", values["iid"])
+            .put("cookie", profile.cookie)
+            .toString())
+    }
 
     private fun registerDevice(http: OkHttpClient): ThlDeviceRegister.Registered? {
         register?.let { return it(http) }
@@ -58,21 +106,23 @@ class PlaybackDeviceSession(
         if (!validId.matches(device.deviceId) || !validId.matches(device.installId))
             throw PlaybackDeviceRegistrationException()
         if (Thread.currentThread().isInterrupted) throw InterruptedIOException("播放请求已取消")
-        val values = ThlDeviceRegister.profile(cdid, openudid) +
-            mapOf("device_id" to device.deviceId, "iid" to device.installId)
+        val values = ThlDeviceRegister.profile() +
+            linkedMapOf("iid" to device.installId, "device_id" to device.deviceId, "cdid" to cdid)
         return Profile(
             values,
             device.cookies
                 .filterKeys { it in setOf("install_id", "ttreq", "store-region", "store-region-src") }
                 .entries
                 .joinToString("; ") { (name, value) -> "$name=$value" },
-        ).also { ready = it }
+            openudid,
+        ).also { ready = it; persist(it) }
     }
 
     /** Drop the in-process anonymous identity and register a fresh one. */
     @Synchronized
     fun renew(http: OkHttpClient): Profile {
         ready = null
+        store?.save(null)
         cdid = ThlDeviceRegister.newCdid()
         openudid = ThlDeviceRegister.newOpenudid()
         return profile(http)
@@ -80,7 +130,7 @@ class PlaybackDeviceSession(
 }
 
 private fun readRegisterBody(response: okhttp3.Response): String {
-    if (!response.isSuccessful) throw IOException("播放设备注册失败（HTTP ${response.code}）")
+    if (response.code != 200) throw IOException("播放设备注册失败（HTTP ${response.code}）")
     val body = response.body ?: throw IOException("播放设备注册响应为空")
     val limit = 2L * 1024 * 1024
     if (body.contentLength() > limit) throw IOException("播放设备注册响应过大")
