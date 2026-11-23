@@ -4968,6 +4968,82 @@ function person(userId) {
   return parsePerson(appRequest("GET", profilePath, { user_id: userId, user_is_login: "0" }, null, { baseUrl: distributionBaseUrl }), userId);
 }
 
+
+const seriesBatchPath = "/novel/player/multi_video_detail/player/v1";
+const albumPath = "/novel/player/album_detail/v1/";
+function parseSeriesBatch(result) {
+  const data = nested(result, "data"), output = [];
+  if (!isRecord(data)) throw new Error("红果批量详情缺少 data");
+  for (const key of Object.keys(data)) {
+    const payload = data[key], video = nested(payload, "video_data");
+    const id = mapString(video, "series_id_str", "series_id");
+    const title = mapString(video, "series_title");
+    if (!numericId(id) || !title) continue;
+    const drama = dramaFromRow({
+      series_id: id, series_id_str: id, title, series_title: title,
+      cover: mapString(video, "series_cover"), series_cover: mapString(video, "series_cover"),
+      video_desc: mapString(video, "series_intro"), series_intro: mapString(video, "series_intro"),
+      episode_cnt: video.episode_cnt, series_status: video.series_status,
+      series_play_cnt: video.series_play_cnt, content_type: video.content_type,
+    }, "短剧");
+    const episodes = anyList(video.video_list).filter(isRecord).map((ep, index) => ({
+      id: mapString(ep, "vid"), title: mapString(ep, "title") || ("第" + (index + 1) + "集"),
+      index: parseInteger(mapString(ep, "vid_index")) || index + 1,
+      duration: parseInteger(mapString(ep, "duration")) || 0,
+      cover: mapString(ep, "cover", "episode_cover"), seriesId: id,
+    })).filter(ep => ep.id);
+    output.push({ seriesId: id, drama, episodes });
+  }
+  return output;
+}
+function getSeriesBatch(seriesIds) {
+  if (!Array.isArray(seriesIds) || seriesIds.length === 0 || seriesIds.length > 100 ||
+      seriesIds.some(id => !numericId(id))) throw new Error("批量剧集 ID 无效");
+  const unique = Array.from(new Set(seriesIds));
+  const output = [];
+  for (let start = 0; start < unique.length; start += 10) {
+    const chunk = unique.slice(start, start + 10);
+    const body = { series_id: chunk.join(","), dr_scene: "player",
+      biz_param: { detail_page_version: 0, need_all_video_definition: false, need_mp4_align: false,
+        source: 7, use_os_player: false, use_server_dns: false } };
+    const result = appRequest("POST", seriesBatchPath, null, body);
+    output.push(...parseSeriesBatch(result));
+  }
+  const byId = new Map(output.map(x => [x.seriesId, x]));
+  return unique.map(id => byId.get(id)).filter(Boolean);
+}
+function listEpisodes(seriesId) {
+  if (!numericId(seriesId)) throw new Error("短剧 ID 无效");
+  const result = detail(seriesId);
+  return result.chapters;
+}
+function getAlbum(albumId) {
+  if (!numericId(albumId)) throw new Error("合集 ID 无效");
+  const body = { album_id: albumId, biz_param: { video_platform: 3 }, need_video_detail_info: true, series_ids: [] };
+  return appRequest("POST", albumPath, null, body);
+}
+function seriesRecommend(seriesId) {
+  if (!numericId(seriesId)) throw new Error("短剧 ID 无效");
+  const extra = { book_id: seriesId, from: "select_panel_recommend", scene: "10",
+    session_uuid: uuidLike(), user_is_login: "0" };
+  const result = appRequest("GET", hotSearchPath, extra, null, { baseUrl: distributionBaseUrl });
+  const cells = [];
+  const walk = (value, depth) => {
+    if (depth > 16 || value === null || value === undefined) return;
+    if (Array.isArray(value)) { value.forEach(x => walk(x, depth + 1)); return; }
+    if (!isRecord(value)) return;
+    if (Array.isArray(value.video_data)) {
+      const items = value.video_data.map(row => dramaFromRow(row, "相关推荐")).filter(Boolean);
+      if (items.length) cells.push({ title: mapString(value, "cell_name"), showType: mapString(value, "show_type"), items });
+    }
+    for (const key of Object.keys(value)) walk(value[key], depth + 1);
+  };
+  walk(result.data, 0);
+  const preferred = cells.find(x => x.showType === "160") || cells.find(x => x.items.length);
+  if (!preferred) throw new Error("红果相关推荐为空");
+  return preferred;
+}
+
 module.exports = {
   categories,
   validCategory,
@@ -5001,4 +5077,8 @@ module.exports = {
   hotSearch,
   newReleases,
   person,
+  getSeriesBatch,
+  listEpisodes,
+  getAlbum,
+  seriesRecommend,
 };
