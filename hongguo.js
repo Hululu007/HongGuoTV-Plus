@@ -3626,7 +3626,8 @@ function parseDanmaku(result, videoId, start, duration) {
   }
   const page = { episodeId: videoId, items: [], startMs: start, nextMs: Math.min(next, duration), total: 0, cursor: "", hasMore: data.has_more === true };
   const rawCursor = mapString(nested(data, "common_list_info"), "cursor");
-  if (rawCursor.length <= 8192) {\n    page.cursor = rawCursor;
+  if (rawCursor.length <= 8192) {
+    page.cursor = rawCursor;
     try {
       const cursor = JSON.parse(rawCursor);
       if (isRecord(cursor) && Number.isInteger(cursor.danmaku_count) && cursor.danmaku_count >= 0) {
