@@ -4679,6 +4679,91 @@ function actorWorks(actorId, offset, pageSize) {
   return parseActorWorksResponse(result, actorId, offset, pageSize);
 }
 
+
+const distributionBaseUrl = "https://api5-normal-sinfonlinea.fqnovel.com";
+const rankDiscoverPath = "/reading/bookapi/bookmall/tab/v";
+const rankActivityPath = "/novel/reading/activity_api/get_rank_activity/v1/";
+
+function walkRankGroups(value, output, seen, depth) {
+  if (depth > 20 || value === null || value === undefined) return;
+  if (Array.isArray(value)) { for (const item of value) walkRankGroups(item, output, seen, depth + 1); return; }
+  if (!isRecord(value)) return;
+  const data = value.rank_with_category_data;
+  if (isRecord(data) && Array.isArray(data.rank_algo_list)) {
+    for (const item of data.rank_algo_list) {
+      if (!isRecord(item)) continue;
+      const id = mapString(item, "rank_algo"), name = mapString(item, "rank_name");
+      if (id && name && !seen.has(id)) { seen.add(id); output.push({ id, name, type: 0, size: 0 }); }
+    }
+  }
+  for (const key of Object.keys(value)) walkRankGroups(value[key], output, seen, depth + 1);
+}
+function parseRankGroups(result) { const out = []; walkRankGroups(result, out, new Set(), 0); return out; }
+
+function parseRankRows(result, offset) {
+  const data = nested(result, "data"), rows = anyList(nested(data, "cell_view").book_data), items = [];
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const id = mapString(row, "book_id"), title = mapString(row, "book_name");
+    if (!numericId(id) || !title) continue;
+    let rec = row.recommend_info;
+    if (typeof rec === "string") { try { rec = JSON.parse(rec); } catch (error) { rec = null; } }
+    items.push({ rank: isRecord(rec) ? (parseInteger(mapString(rec, "rank")) || 0) : 0,
+      seriesId: id, title, actor: mapString(row, "author"), cover: mapString(row, "thumb_url"),
+      score: mapString(row, "rank_score") });
+  }
+  const next = parseInteger(mapString(data, "next_offset")), more = data.has_more === true;
+  if (more && (Number.isNaN(next) || next <= offset)) throw new Error("红果榜单分页游标无效");
+  return { items, hasMore: more, nextOffset: Number.isNaN(next) ? offset : next, sessionId: mapString(data, "session_id") };
+}
+function rankRows(offset, cellId) {
+  offset = offset === undefined ? 0 : offset; cellId = cellId || "7224069876808155173";
+  if (!Number.isInteger(offset) || offset < 0 || offset > 1000000 || !numericId(cellId)) throw new Error("红果榜单分页参数无效");
+  const extra = { cell_id: cellId, show_type: "169", offset: String(offset), limit: "20",
+    change_type: "1", tab_type: "11", client_req_type: "3", user_is_login: "0" };
+  return parseRankRows(appRequest("GET", paths.bookmallCellChange, extra, null), offset);
+}
+function rankGroups() {
+  const extra = { tab_type: "11", offset: "0", client_req_type: "3", bottom_tab_type: "0", bottom_tab_type_list: "7,0,1,2,3,4" };
+  const groups = parseRankGroups(appRequest("GET", rankDiscoverPath, extra, null));
+  if (!groups.length) throw new Error("红果榜单分类数据为空");
+  return groups;
+}
+function parseActivityRanking(result) {
+  const data = nested(result, "data"), basic = nested(data, "activity_basic"), list = nested(data, "rank_list");
+  const turn = nested(list, "turn_page_info"), info = nested(list, "rank_list_short_info");
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果活动榜业务错误：" + code);
+  const lists = anyList(basic.all_rank_list_basic).filter(isRecord).map(x => ({
+    id: mapString(x, "id"), name: mapString(x, "name"), type: parseInteger(mapString(x, "type")) || 0,
+    size: parseInteger(mapString(x, "shortlisted_number")) || 0
+  })).filter(x => x.id && x.name);
+  const items = anyList(list.items).filter(isRecord).map(x => {
+    const b = nested(x, "rank_item_basic"), a = nested(x, "actor_info"), p = nested(x, "playlet_info");
+    const title = mapString(p, "title") || mapString(a, "name");
+    return { rank: parseInteger(mapString(b, "index")) || 0, votes: parseInteger(mapString(b, "vote_count")) || 0,
+      kind: parseInteger(mapString(x, "type")) || 0, seriesId: mapString(p, "id"), title,
+      actor: mapString(a, "name"), cover: mapString(p, "cover") };
+  });
+  return { lists, items, listName: mapString(info, "name"),
+    activityStage: parseInteger(mapString(basic, "activity_stage")) || 0, canVote: data.can_vote === true,
+    hasMore: turn.has_more === true, nextOffset: parseInteger(mapString(turn, "next_offset")) || 0 };
+}
+function ranking(activityId, rankListId) {
+  activityId = activityId || "hongguo_actor_fans_ranklist_activity";
+  rankListId = rankListId || "hongguo_actor_fans_ranklist";
+  if (typeof activityId !== "string" || activityId.length > 128 || typeof rankListId !== "string" || rankListId.length > 128)
+    throw new Error("红果活动榜参数无效");
+  const url = distributionBaseUrl + rankActivityPath;
+  const body = JSON.stringify({ activity_id: activityId, rank_list_id: rankListId, offset: 0, count: 50 });
+  const ticket = host.reserve({ url });
+  const response = host.fetch({ method: "POST", url, body, ticket, limit: responseLimit, timeoutMs: appRequestTimeoutMs,
+    followRedirects: true, anyStatus: true,
+    headers: { "User-Agent": appUserAgent, Accept: "application/json", "Content-Type": "application/json" } });
+  if (response.status !== 200) throw new Error("红果活动榜 HTTP " + response.status);
+  return parseActivityRanking(parseJson(response.body));
+}
+
 module.exports = {
   categories,
   validCategory,
