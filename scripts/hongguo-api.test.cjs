@@ -361,6 +361,21 @@ test('弹幕分页：保留服务端游标、时间窗口和总量', () => {
   assert.ok(page.cursor.includes('danmaku_count'));
 });
 
+test('弹幕终页：服务端不再返回 next_query_danmaku_list_time 时仍保留终页弹幕', () => {
+  const page = parser.parseDanmaku({ code: 0, data: {
+    data_list: [{ comment: { comment_id: 'comment-final',
+      common: { group_id: '8800000000000001', status: '1', content: { text: '片尾弹幕' } },
+      expand: { offset_time: 59000 },
+    } }],
+    common_list_info: { cursor: '', has_more: false },
+    extra: {},
+  } }, '8800000000000001', 50000, 60000);
+  assert.equal(page.items.length, 1);
+  assert.equal(page.items[0].text, '片尾弹幕');
+  assert.equal(page.nextMs, 60000);
+  assert.equal(page.hasMore, false);
+});
+
 test('发现页：按 SDK tab_item 读取频道内容和 cell/change 游标', () => {
   const channel = { responseTab: '16', label: '推荐' };
   const first = parser.parseDiscoverTab({ code: 0, data: { tab_item: [{
