@@ -2860,7 +2860,13 @@ function fetchSearchPage(keyword, page, deadline) {
   if (cells.length > 0 && items.length === 0) {
     throw new Error("红果搜索结果中没有可识别的剧集");
   }
-  return { items, hasMore: tab.has_more === true };
+  const hasMore = tab.has_more === true;
+  let nextOffset = parseInteger(mapString(tab, "next_offset"));
+  if (Number.isNaN(nextOffset) && hasMore) nextOffset = parseInt(offset, 10) + items.length;
+  if (hasMore && (!Number.isInteger(nextOffset) || nextOffset <= parseInt(offset, 10))) {
+    throw new Error("红果搜索分页游标无效");
+  }
+  return { items, hasMore, nextOffset: Number.isNaN(nextOffset) ? 0 : nextOffset };
 }
 
 function mergeSearchDramas(dramas, batch) {
@@ -3203,6 +3209,7 @@ function search(page, query) {
   return {
     items: (video === null ? [] : video.items).concat(audio === null ? [] : audio.items),
     hasMore: (video !== null && video.hasMore) || (audio !== null && audio.hasMore),
+    nextOffset: video === null ? 0 : video.nextOffset || 0,
     warning: warnings.join("；"),
   };
 }
@@ -5082,17 +5089,33 @@ function discoverAll(category, maxPages) {
   return { items, pages, hasMore, warning: warnings.join("；") };
 }
 function searchAll(query, maxPages) {
+  const keyword = searchKeyword(query);
   maxPages = maxPages === undefined ? 20 : maxPages;
   if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 100) throw new Error("搜索页数限制无效");
-  const items = [], seen = new Set(); let hasMore = true, pages = 0, warning = "";
+  const items = [], seen = new Set(), pageSignatures = new Set();
+  let hasMore = true, pages = 0, warning = "", pageNumber = 1, lastOffset = -1;
   while (hasMore && pages < maxPages) {
-    const page = search(pages + 1, query);
+    const page = search(pageNumber, keyword);
+    const fresh = [];
     for (const item of anyList(page.items)) {
       const key = item && (item.id || item.sourceId);
-      if (key && !seen.has(key)) { seen.add(key); items.push(item); }
+      if (key && !seen.has(key)) { seen.add(key); items.push(item); fresh.push(key); }
     }
     if (page.warning) warning = page.warning;
-    hasMore = page.hasMore === true; pages++;
+    const signature = fresh.slice().sort().join(",");
+    if (signature && pageSignatures.has(signature)) {
+      warning = [warning, "搜索分页重复返回相同结果，已停止以避免死循环"].filter(Boolean).join("；");
+      hasMore = false;
+      pages++;
+      break;
+    }
+    if (signature) pageSignatures.add(signature);
+    const currentOffset = (pageNumber - 1) * searchPageSize;
+    const nextOffset = page.nextOffset > currentOffset ? page.nextOffset : currentOffset + searchPageSize;
+    hasMore = page.hasMore === true && fresh.length > 0 && nextOffset > currentOffset && nextOffset > lastOffset;
+    lastOffset = currentOffset;
+    pageNumber = Math.floor(nextOffset / searchPageSize) + 1;
+    pages++;
   }
   return { items, pages, hasMore, warning };
 }
