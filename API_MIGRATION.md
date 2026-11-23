@@ -8,10 +8,10 @@
 
 | 分组 | 方法 | 当前实现 | 状态 |
 |---|---|---|---|
-| 发现搜索 | `discover` | `discover` → `catalogPage` | 部分：复用现有目录状态，尚未完成各频道与 SDK discover 请求的逐项等价验证 |
-| 发现搜索 | `discoverAll` | `discoverAll` | 部分：按现有目录状态遍历，游标语义尚未与 SDK 完全统一 |
+| 发现搜索 | `discover` | `discover` → `bookmall/tab/v` + `bookmall/cell/change` | 已实现：SDK 公开频道映射、首屏预加载及服务端游标翻页 |
+| 发现搜索 | `discoverAll` | `discoverAll` | 已实现：沿服务端 cell/change 游标聚合、去重并限制最大页数 |
 | 发现搜索 | `search` | `search` | 已实现 |
-| 发现搜索 | `searchAll` | `searchAll` | 部分：逐页聚合现有搜索结果，尚未验证完整游标边界 |
+| 发现搜索 | `searchAll` | `searchAll` | 已实现：读取搜索响应 next_offset，检查游标前进并防止重复页死循环 |
 | 发现搜索 | `suggest` | `suggestions` | 已实现 |
 | 发现搜索 | `hotSearch` | `hotSearch` | 已实现 |
 | 发现搜索 | `searchCues` | `searchCues` | 已实现 |
@@ -19,7 +19,7 @@
 | 内容 | `getSeries` | `detail` / App 详情请求 | 已实现 |
 | 内容 | `getSeriesBatch` | `getSeriesBatch` | 已实现 |
 | 内容 | `listEpisodes` | `listEpisodes` | 已实现；分集从详情响应读取 |
-| 内容 | `listDanmaku` | `danmaku` | 部分：已增加服务端 cursor 连续分页；自动读取真实分集时长与播放器联调仍需核验 |
+| 内容 | `listDanmaku` | `listDanmaku` + `danmaku` | 已实现：从详情 video_list[].duration 读取秒数并转毫秒；缺失时按 SDK 60 分钟回退，cursor 延续服务端时间窗口 |
 | 内容 | `seasons` | `seasons` | 已实现 |
 | 内容 | `seriesRecommend` | `seriesRecommend` | 已实现 |
 | 内容 | `getAlbum` | `getAlbum` | 已实现 |
@@ -29,14 +29,14 @@
 | 榜单筛选 | `rankRows` | `rankRows` | 已实现 |
 | 榜单筛选 | `rankGroups` | `rankGroups` | 已实现 |
 | 榜单筛选 | `ranking` | `ranking` | 已实现；活动榜使用独立普通 JSON POST，不套 App 签名查询 |
-| 榜单筛选 | `categories` | `categories` | 已实现；完整字段/分页仍需核验 |
+| 榜单筛选 | `categories` | `categories` + `categoryFront` | 已实现：保留原短剧分类目录，并新增 SDK category_tab_config 标签读取（全部/男生/女生）；分类小说列表仍由 categoryLanding 分页 |
 | 榜单筛选 | `categoryLanding` | `categoryLanding` | 已实现：new_category landing 独立请求与解析器 |
 | 演员 | `person` | `person` | 已实现 |
 | 演员 | `personWorks` | `personWorks` | 已实现；动态读取用户主页的剧作 tab |
 | 播放设备 | `resolvePlayback` | `resolveMedia` | 已实现；播放密钥处理并入播放解析 |
 | 播放设备 | `resetDevice` | `resetDevice` | 已实现；清空本地匿名设备状态并重新注册 |
 
-**统计：25 项已有对应实现，2 项部分覆盖（`searchAll`、`listDanmaku`）；尚无项目可以仅凭当前单测标记为真实服务器验证通过。**
+**统计：27 项均已有对应实现；发现页、搜索、弹幕和分类的分页/标签逻辑均有独立测试。真实服务器联调仍需在模块宿主环境执行，不能由合成 fixture 测试代替。**
 
 ## 本轮新增实现
 
@@ -48,7 +48,7 @@
 - 上新：`newReleases`。
 - 演员：`person`、`personWorks`。
 - 内容：`getSeriesBatch`、`listEpisodes`、`getAlbum`、`seriesRecommend`。
-- 分页辅助：`discover`、`discoverAll`、`searchAll`、`categoryLanding`、`listDanmaku`。
+- 分页辅助：`discover`、`discoverAll`、`searchAll`、`categoryLanding`、`listDanmaku`；分类首页新增 `categoryFront`，用于读取受众标签配置。
 - 设备：`resetDevice`。
 
 ## 验证边界
