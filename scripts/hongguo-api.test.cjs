@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -273,4 +273,34 @@ test('演员主页：核对账号 ID、基础资料与关系数据', () => {
   assert.equal(person.likes, 67890);
   assert.equal(person.tags[0], '代表作');
   assert.equal(person.labels[0], '演员');
+});
+
+test('批量详情：按 series_id 映射短剧和分集', () => {
+  const result = parser.parseSeriesBatch({ code: 0, data: {
+    '7700000000000001': { video_data: {
+      series_id_str: '7700000000000001', series_title: '批量剧甲', series_intro: '简介',
+      series_cover: 'https://example.com/a.jpg', episode_cnt: 2,
+      video_list: [{ vid: '8800000000000001', vid_index: 1, title: '第1集', duration: 60 },
+        { vid: '8800000000000002', vid_index: 2, title: '第2集', duration: 61 }],
+    } },
+  } });
+  assert.equal(result.length, 1);
+  assert.equal(result[0].seriesId, '7700000000000001');
+  assert.equal(result[0].drama.title, '批量剧甲');
+  assert.equal(result[0].episodes.length, 2);
+  assert.equal(result[0].episodes[1].id, '8800000000000002');
+});
+
+test('合集详情：解析 album_data 和季列表', () => {
+  const album = parser.parseAlbum({ code: 0, data: { album_data: JSON.stringify({
+    album_id_str: '9900000000000001', album_title: '系列合集', season_cnt: 2,
+    series_list: [
+      { series_id_str: '7700000000000001', series_title: '系列第一季', season_index: 1, episode_cnt: 24 },
+      { series_id_str: '7700000000000002', series_title: '系列第二季', season_index: 2, episode_cnt: 30 },
+    ],
+  }) } }, '9900000000000001');
+  assert.equal(album.id, '9900000000000001');
+  assert.equal(album.title, '系列合集');
+  assert.equal(album.seasonCount, 2);
+  assert.equal(album.seasons[1].seriesId, '7700000000000002');
 });
