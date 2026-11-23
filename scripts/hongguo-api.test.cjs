@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku, parseDiscoverTab, parseDiscoverCellChange };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -359,4 +359,25 @@ test('弹幕分页：保留服务端游标、时间窗口和总量', () => {
   assert.equal(page.total, 321);
   assert.equal(page.hasMore, true);
   assert.ok(page.cursor.includes('danmaku_count'));
+});
+
+test('发现页：按 SDK tab_item 读取频道内容和 cell/change 游标', () => {
+  const channel = { responseTab: '16', label: '推荐' };
+  const first = parser.parseDiscoverTab({ code: 0, data: { tab_item: [{
+    tab_type: 16, has_more: true, session_id: 'discover-session', client_template: 2,
+    cell_data: [{ cell_id_str: '7224069876808155173', show_type: 169, cell_data: [
+      { video_data: [{ series_id: '7700000000000101', title: '发现页测试剧', episode_cnt: 12 }] },
+    ] }],
+  }] } }, channel);
+  assert.equal(first.items[0].title, '发现页测试剧');
+  assert.equal(first.continuation.cellId, '7224069876808155173');
+  assert.equal(first.continuation.sessionId, 'discover-session');
+  assert.equal(first.continuation.showType, '169');
+  const next = parser.parseDiscoverCellChange({ code: 0, data: {
+    has_more: true, next_offset: 20, session_id: 'discover-session-2',
+    cell_view: { cell_data: [{ video_data: [{ series_id: '7700000000000102', title: '发现下一页剧' }] }] },
+  } }, channel, first.continuation);
+  assert.equal(next.items[0].title, '发现下一页剧');
+  assert.equal(next.cursor.offset, 20);
+  assert.equal(next.cursor.sessionId, 'discover-session-2');
 });
