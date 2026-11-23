@@ -30,13 +30,13 @@
 | 榜单筛选 | `rankGroups` | `rankGroups` | 已实现 |
 | 榜单筛选 | `ranking` | `ranking` | 已实现；活动榜使用独立普通 JSON POST，不套 App 签名查询 |
 | 榜单筛选 | `categories` | `categories` | 已实现；完整字段/分页仍需核验 |
-| 榜单筛选 | `categoryLanding` | `theaterCatalog` / 现有分类落地逻辑 | 部分：现有剧场筛选不是 SDK new_category landing 的严格等价实现 |
+| 榜单筛选 | `categoryLanding` | `categoryLanding` | 已实现：new_category landing 独立请求与解析器 |
 | 演员 | `person` | `person` | 已实现 |
 | 演员 | `personWorks` | `personWorks` | 已实现；动态读取用户主页的剧作 tab |
 | 播放设备 | `resolvePlayback` | `resolveMedia` | 已实现；播放密钥处理并入播放解析 |
 | 播放设备 | `resetDevice` | `resetDevice` | 已实现；清空本地匿名设备状态并重新注册 |
 
-**统计：22 项已有对应实现，5 项部分覆盖；尚无项目可以仅凭当前单测标记为真实服务器验证通过。**
+**统计：23 项已有对应实现，4 项部分覆盖；尚无项目可以仅凭当前单测标记为真实服务器验证通过。**
 
 ## 本轮新增实现
 
@@ -48,7 +48,7 @@
 - 上新：`newReleases`。
 - 演员：`person`、`personWorks`。
 - 内容：`getSeriesBatch`、`listEpisodes`、`getAlbum`、`seriesRecommend`。
-- 分页辅助：`discover`、`discoverAll`、`searchAll`。
+- 分页辅助：`discover`、`discoverAll`、`searchAll`、`categoryLanding`、`listDanmaku`。
 - 设备：`resetDevice`。
 
 ## 验证边界
