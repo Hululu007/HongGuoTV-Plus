@@ -3624,7 +3624,7 @@ function parseDanmaku(result, videoId, start, duration) {
   if (!Array.isArray(rows) || Number.isNaN(next) || next <= start || next > danmakuMaxDurationMs) {
     throw new Error("红果弹幕时间段格式无效");
   }
-  const page = { episodeId: videoId, items: [], startMs: start, nextMs: Math.min(next, duration), total: 0, cursor: "", hasMore: data.has_more === true };
+  const page = { episodeId: videoId, items: [], startMs: start, nextMs: Math.min(next, duration), total: 0, cursor: "", hasMore: nested(data, "common_list_info").has_more === true };
   const rawCursor = mapString(nested(data, "common_list_info"), "cursor");
   if (rawCursor.length <= 8192) {
     page.cursor = rawCursor;
