@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -138,4 +138,49 @@ test('剧场分页：拒绝未前进游标和缺失 session', () => {
     has_more: true, next_offset: 0, session_id: '',
   } };
   assert.throws(() => parser.parseTheaterPage(result, 0, 1, []), /分页游标无效/);
+});
+
+test('经典榜单分组：递归读取 rank_algo_list 并去重', () => {
+  const groups = parser.parseRankGroups({ data: { cell: [{ rank_with_category_data: { rank_algo_list: [
+    { rank_algo: 179, rank_name: '推荐榜' }, { rank_algo: 180, rank_name: '热播榜' },
+    { rank_algo: 179, rank_name: '重复推荐榜' },
+  ] } }] } });
+  assert.deepEqual(Array.from(groups, x => [x.id, x.name]), [['179', '推荐榜'], ['180', '热播榜']]);
+});
+
+test('经典榜单分页：解析 book_data、recommend_info 和 next_offset', () => {
+  const page = parser.parseRankRows({ code: 0, data: {
+    has_more: true, next_offset: 20, session_id: 'rank-session',
+    cell_view: { book_data: [{ book_id: '7700000000000001', book_name: '榜单作品',
+      author: '作者甲', thumb_url: 'https://example.com/cover.jpg', rank_score: '99',
+      recommend_info: JSON.stringify({ rank: 1 }) }] },
+  } }, 0);
+  assert.equal(page.items[0].seriesId, '7700000000000001');
+  assert.equal(page.items[0].rank, 1);
+  assert.equal(page.items[0].actor, '作者甲');
+  assert.equal(page.nextOffset, 20);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.sessionId, 'rank-session');
+});
+
+test('活动榜：解析榜单列表、作品/演员条目和投票状态', () => {
+  const result = parser.parseActivityRanking({ code: 0, data: {
+    can_vote: true, activity_basic: { activity_stage: 2, all_rank_list_basic: [
+      { id: 'list-a', name: '星粉榜', type: 1, shortlisted_number: 50 },
+    ] },
+    rank_list: { rank_list_short_info: { name: '星粉榜' },
+      turn_page_info: { has_more: true, next_offset: 50 },
+      items: [
+        { type: 1, rank_item_basic: { index: 1, vote_count: 123 },
+          actor_info: { name: '演员甲' }, playlet_info: { id: '7700000000000001', title: '作品甲', cover: 'https://example.com/a.jpg' } },
+        { type: 2, rank_item_basic: { index: 2, vote_count: 99 }, actor_info: { name: '演员乙' } },
+      ] },
+  } });
+  assert.equal(result.lists[0].id, 'list-a');
+  assert.equal(result.listName, '星粉榜');
+  assert.equal(result.items[0].seriesId, '7700000000000001');
+  assert.equal(result.items[1].title, '演员乙');
+  assert.equal(result.canVote, true);
+  assert.equal(result.hasMore, true);
+  assert.equal(result.nextOffset, 50);
 });
