@@ -63,3 +63,13 @@ ContentKey 已并入 resolvePlayback，不单独计数。以上共 27 个公开�
 - 已核对四个榜单路由及上游类型：综合热播 `hot-drama/hongguo`、真人剧 `hot-real-drama/real`、漫剧 `hot-comic-drama/comic`、AI剧 `hot-ai-drama/ai`。
 - 本批补充四类榜单解析、排名、热度、总页数、更新时间，以及榜单类型/页码错配测试。
 - 这四个榜单是 HongGuoTV 现有网页榜单链路；不能据此声称已经移植了 SDK 的 `rankGroups`、`rankRows` 或活动榜单 `ranking` App 接口，它们仍单独待移植。
+
+
+### 第二批：官方剧场筛选与内容分页
+
+- [x] `theaterCatalog(page, type, selected)`：按官方 App `/reading/distribution/category/landpage/v1/` 请求筛选面板与内容分页。
+- [x] `parseTheaterFilters`：解析 `selector_rows`，按 `type` 返回筛选组，按 `selector_item_id` 去重。
+- [x] `parseTheaterPage`：解析 `video_data`、`has_more`、`next_offset`、`session_id`，校验分页必须前进。
+- [x] 分页会话按内容类型与筛选条件隔离；累计已展示 ID 用于 `filter_ids`。
+- [ ] 真实服务端联网验证：待支持宿主环境执行。
+- [ ] App Kotlin 端对多域名轮询与旧版 `/v/` fallback 的行为尚未完整移植；当前 JS 版使用现有 `appRequest` 和 v1 路径，遇到 v1 不可用时不会自动走 Kotlin 的多域名/旧协议回退。
