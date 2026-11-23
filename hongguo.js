@@ -2825,8 +2825,8 @@ function fetchSearchNames(keyword, deadline) {
   return dramas;
 }
 
-function fetchSearchPage(keyword, page, deadline) {
-  const offset = String((page - 1) * searchPageSize);
+function fetchSearchPage(keyword, page, deadline, requestedOffset) {
+  const offset = String(requestedOffset === undefined ? (page - 1) * searchPageSize : requestedOffset);
   const query = { query: keyword, offset, count: String(searchPageSize), tab_type: searchSeriesTab };
   if (page > 1) {
     query.passback = offset;
@@ -2866,7 +2866,6 @@ function fetchSearchPage(keyword, page, deadline) {
   }
   const hasMore = tab.has_more === true;
   let nextOffset = parseInteger(mapString(tab, "next_offset"));
-  if (Number.isNaN(nextOffset) && hasMore) nextOffset = parseInt(offset, 10) + items.length;
   if (hasMore && (!Number.isInteger(nextOffset) || nextOffset <= parseInt(offset, 10))) {
     throw new Error("红果搜索分页游标无效");
   }
@@ -3137,7 +3136,7 @@ function fetchVideoSearch(keyword) {
   if ((pageError !== null && namesError !== null) || (page.items.length + names.length === 0 && (pageError !== null || namesError !== null))) {
     throw joinErrors(pageError, namesError);
   }
-  const entry = { items: mergeSearchDramas(mergeSearchDramas([], page.items), names), hasMore: page.hasMore, warning: "" };
+  const entry = { items: mergeSearchDramas(mergeSearchDramas([], page.items), names), hasMore: page.hasMore, nextOffset: page.nextOffset, warning: "" };
   const seasonsLimited = completeSearchSeasons(keyword, entry, deadline) || remainingMs(deadline) <= 0;
   entry.items = stableSort(entry.items, (left, right) => {
     const leftTitle = displayTitle(left);
@@ -3165,9 +3164,10 @@ function fetchVideoSearch(keyword) {
   return entry;
 }
 
-function searchVideo(page, keyword) {
+function searchVideo(page, keyword, offset) {
   if (page > 1) {
-    return Object.assign(fetchSearchPage(keyword, page), { warning: "" });
+    if (offset === null) return { items: [], hasMore: false, nextOffset: 0, warning: "" };
+    return Object.assign(fetchSearchPage(keyword, page, undefined, offset), { warning: "" });
   }
   const cached = cacheRead("search:" + keyword);
   if (cached !== null) {
@@ -3180,7 +3180,7 @@ function searchVideo(page, keyword) {
   return entry;
 }
 
-function search(page, query) {
+function search(page, query, videoOffset) {
   page = Math.max(page, 1);
   const keyword = searchKeyword(query);
   let audio = null;
@@ -3193,7 +3193,7 @@ function search(page, query) {
   let video = null;
   let videoError = null;
   try {
-    video = searchVideo(page, keyword);
+    video = searchVideo(page, keyword, videoOffset);
   } catch (error) {
     videoError = error;
   }
@@ -3214,6 +3214,8 @@ function search(page, query) {
     items: (video === null ? [] : video.items).concat(audio === null ? [] : audio.items),
     hasMore: (video !== null && video.hasMore) || (audio !== null && audio.hasMore),
     nextOffset: video === null ? 0 : video.nextOffset || 0,
+    videoHasMore: video !== null && video.hasMore === true,
+    audioHasMore: audio !== null && audio.hasMore === true,
     warning: warnings.join("；"),
   };
 }
@@ -5096,17 +5098,19 @@ function searchAll(query, maxPages) {
   const keyword = searchKeyword(query);
   maxPages = maxPages === undefined ? 20 : maxPages;
   if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 100) throw new Error("搜索页数限制无效");
-  const items = [], seen = new Set(), pageSignatures = new Set();
-  let hasMore = true, pages = 0, warning = "", pageNumber = 1, lastOffset = -1;
+  const items = [], seen = new Set(), pageSignatures = new Set(), seenVideoOffsets = new Set([0]);
+  let hasMore = true, videoHasMore = true, audioHasMore = true, pages = 0, warning = "";
+  let pageNumber = 1, videoOffset = 0;
   while (hasMore && pages < maxPages) {
-    const page = search(pageNumber, keyword);
-    const fresh = [];
+    const page = search(pageNumber, keyword, pageNumber === 1 ? undefined : (videoHasMore ? videoOffset : null));
+    const fresh = [], pageKeys = [];
     for (const item of anyList(page.items)) {
       const key = item && (item.id || item.sourceId);
+      if (key) pageKeys.push(key);
       if (key && !seen.has(key)) { seen.add(key); items.push(item); fresh.push(key); }
     }
     if (page.warning) warning = page.warning;
-    const signature = fresh.slice().sort().join(",");
+    const signature = pageKeys.slice().sort().join(",");
     if (signature && pageSignatures.has(signature)) {
       warning = [warning, "搜索分页重复返回相同结果，已停止以避免死循环"].filter(Boolean).join("；");
       hasMore = false;
@@ -5114,12 +5118,25 @@ function searchAll(query, maxPages) {
       break;
     }
     if (signature) pageSignatures.add(signature);
-    const currentOffset = (pageNumber - 1) * searchPageSize;
-    const nextOffset = page.nextOffset > currentOffset ? page.nextOffset : currentOffset + searchPageSize;
-    hasMore = page.hasMore === true && fresh.length > 0 && nextOffset > currentOffset && nextOffset > lastOffset;
-    lastOffset = currentOffset;
-    pageNumber = Math.floor(nextOffset / searchPageSize) + 1;
+    const currentOffset = videoOffset;
+    if (page.videoHasMore) {
+      const nextOffset = page.nextOffset;
+      if (!Number.isInteger(nextOffset) || nextOffset <= currentOffset || seenVideoOffsets.has(nextOffset)) {
+        warning = [warning, "短剧搜索未返回有效的下一页游标，已停止短剧分页"].filter(Boolean).join("；");
+        videoHasMore = false;
+      } else {
+        videoOffset = nextOffset;
+        seenVideoOffsets.add(nextOffset);
+        videoHasMore = true;
+      }
+    } else {
+      videoHasMore = false;
+    }
+    audioHasMore = page.audioHasMore === true;
+    hasMore = videoHasMore || audioHasMore;
+    pageNumber++;
     pages++;
+    if (fresh.length === 0 && signature && !videoHasMore && !audioHasMore) hasMore = false;
   }
   return { items, pages, hasMore, warning };
 }
@@ -5345,6 +5362,13 @@ function parseDiscoverTab(result, channel) {
   discoverRows(tab.cell_data, channel.label, items, seen, 0);
   return { items, hasMore: tab.has_more === true, continuation: discoverContinuation(tab, channel.responseTab) };
 }
+function discoverCellChangeQuery(cursor) {
+  const extra = { cell_id: cursor.cellId, offset: String(cursor.offset), limit: "20",
+    change_type: "0", tab_type: cursor.tabType, show_type: cursor.showType,
+    client_req_type: "2", session_id: cursor.sessionId, user_is_login: "0" };
+  if (cursor.clientTemplate) extra.client_template = cursor.clientTemplate;
+  return extra;
+}
 function parseDiscoverCellChange(result, channel, cursor) {
   const code = mapString(result, "code");
   if (code && code !== "0") throw new Error("红果发现分页业务错误：" + code);
@@ -5365,23 +5389,17 @@ function discover(category, cursor) {
         !cursor.sessionId || !Number.isInteger(cursor.offset) || cursor.offset < 0) {
       throw new Error("发现页游标无效，请重新加载");
     }
-    const extra = { cell_id: cursor.cellId, offset: String(cursor.offset), limit: "20",
-      change_type: "0", tab_type: cursor.tabType, show_type: cursor.showType,
-      client_req_type: "2", session_id: cursor.sessionId, user_is_login: "0" };
-    if (cursor.clientTemplate) extra.client_template = cursor.clientTemplate;
-    return parseDiscoverCellChange(appRequest("GET", paths.bookmallCellChange, extra, null), channel, cursor);
+    return parseDiscoverCellChange(appRequest("GET", paths.bookmallCellChange,
+      discoverCellChangeQuery(cursor), null), channel, cursor);
   }
   const extra = { tab_type: channel.requestTab, offset: "0", client_req_type: "3",
     bottom_tab_type: channel.bottomTab, bottom_tab_type_list: "7,0,1,2,3,4", user_is_login: "0" };
   const result = appRequest("GET", paths.bookmallDiscover, extra, null);
   const page = parseDiscoverTab(result, channel);
   if (!page.continuation) return { items: page.items, hasMore: page.hasMore, cursor: null };
-  const first = parseDiscoverCellChange(appRequest("GET", paths.bookmallCellChange, {
-    cell_id: page.continuation.cellId, offset: "0", limit: "20", change_type: "0",
-    tab_type: page.continuation.tabType, show_type: page.continuation.showType,
-    client_req_type: "2", session_id: page.continuation.sessionId,
-    user_is_login: "0",
-  }, null), channel, page.continuation);
+  const firstCursor = Object.assign({}, page.continuation, { offset: 0 });
+  const first = parseDiscoverCellChange(appRequest("GET", paths.bookmallCellChange,
+    discoverCellChangeQuery(firstCursor), null), channel, firstCursor);
   const merged = page.items.slice(), ids = new Set(merged.map(x => x.id));
   for (const item of first.items) if (!ids.has(item.id)) { ids.add(item.id); merged.push(item); }
   return { items: merged, hasMore: first.hasMore || page.hasMore, cursor: first.cursor };
