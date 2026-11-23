@@ -1,75 +1,65 @@
 # HongGuoTV 红果 API 移植清单
 
-目标分支：\`api\`；目标文件：\`hongguo.js\`；模板：\`xycvip/RedGuoAPI/modules/hongguo/main.js\`。
+目标分支：`api`；目标文件：`hongguo.js`；请求/签名模板：`xycvip/RedGuoAPI/modules/hongguo/main.js`。
 
-状态：**已有**表示 RedGuoAPI 有相近能力，不代表已逐项对齐；**新增**表示本分支已实现；**待移植**表示尚未进入本分支；**待验证**表示缺少当前真实接口成功记录。
+本清单以 `openhongguo` 的 27 个公开方法作为功能覆盖目录；它只作为接口/字段线索，不复制其实现代码。接口实现以红果上游请求路径、参数、签名方式和响应结构为依据。**有同名函数不代表真实服务端已经验证。**
 
-| 分组 | 参考方法 | 功能 | RedGuoAPI 对应 | 当前状态 |
-|---|---|---|---|---|
-| 发现搜索 | discover | 频道发现 | recommendations/catalogPage | 已有，待核对频道 |
-| 发现搜索 | discoverAll | 频道分页遍历 | recommendations 分页状态 | 已有相近能力，待核对 |
-| 发现搜索 | search | 短剧搜索 | search | 已有 |
-| 发现搜索 | searchAll | 搜索分页遍历 | search | 已有，待核对游标 |
-| 发现搜索 | suggest | 搜索联想 | suggestions | 已有 |
-| 发现搜索 | hotSearch | 热搜 | 无完整对应 | 待移植 |
-| 发现搜索 | searchCues | 搜索提示词 | 无完整对应 | 待移植 |
-| 发现搜索 | newReleases | 新剧上新日历 | catalogPage/extraMetadata | 待移植 |
-| 内容 | getSeries | 短剧详情 | detail | 已有 |
-| 内容 | getSeriesBatch | 批量详情 | 无批量入口 | 待移植 |
-| 内容 | listEpisodes | 分集列表 | detail | 已有，待核对分页 |
-| 内容 | listDanmaku | 弹幕分页 | danmaku | 已有，待核对游标 |
-| 内容 | seasons | 多季列表 | seasons | 已有 |
-| 内容 | seriesRecommend | 详情相关推荐 | recommendations | 已有相近能力，待核对 |
-| 内容 | getAlbum | 多季合集详情 | seasons | 已有相近能力，待核对 |
-| 榜单筛选 | shortRank | 短剧榜及演员榜 | rankingPage + actorRanking | 部分覆盖；网页榜单与演员榜已存在，SDK 对应短剧榜接口仍待核对 |
-| 榜单筛选 | shortFilterPanel | 官方筛选面板 | categories/validCategory | 待移植 |
-| 榜单筛选 | shortFilter | 条件筛选分页 | catalogPage | 待移植 |
-| 榜单筛选 | rankRows | 书城榜单分页 | recommendations/cell change | 待移植 |
-| 榜单筛选 | rankGroups | 书城榜单目录 | 无完整对应 | 待移植 |
-| 榜单筛选 | ranking | 活动榜单 | rankingPage（网页榜单，不同接口） | 待移植 |
-| 榜单筛选 | categories | 分类入口 | categories | 已有，待核对 |
-| 榜单筛选 | categoryLanding | 分类落地页分页 | catalogPage | 已有相近能力，待核对 |
-| 演员 | person | 演员主页 | 无完整对应 | 待移植 |
-| 演员 | personWorks | 演员作品分页 | actorWorks | 已有对应实现，需真实接口验证 |
-| 播放设备 | resolvePlayback | 播放模型 | resolveMedia | 已有 |
-| 播放设备 | resetDevice | 匿名设备重置 | devices(register) | 已有相近能力，待核对 |
+## 27 项覆盖情况
 
-ContentKey 已并入 resolvePlayback，不单独计数。以上共 27 个公开方法。
+| 分组 | 方法 | 当前实现 | 状态 |
+|---|---|---|---|
+| 发现搜索 | `discover` | `discover` → `catalogPage` | 部分：复用现有目录状态，尚未完成各频道与 SDK discover 请求的逐项等价验证 |
+| 发现搜索 | `discoverAll` | `discoverAll` | 部分：按现有目录状态遍历，游标语义尚未与 SDK 完全统一 |
+| 发现搜索 | `search` | `search` | 已实现 |
+| 发现搜索 | `searchAll` | `searchAll` | 部分：逐页聚合现有搜索结果，尚未验证完整游标边界 |
+| 发现搜索 | `suggest` | `suggestions` | 已实现 |
+| 发现搜索 | `hotSearch` | `hotSearch` | 已实现 |
+| 发现搜索 | `searchCues` | `searchCues` | 已实现 |
+| 发现搜索 | `newReleases` | `newReleases` | 已实现 |
+| 内容 | `getSeries` | `detail` / App 详情请求 | 已实现 |
+| 内容 | `getSeriesBatch` | `getSeriesBatch` | 已实现 |
+| 内容 | `listEpisodes` | `listEpisodes` | 已实现；分集从详情响应读取 |
+| 内容 | `listDanmaku` | `danmaku` | 部分：已有按播放时间窗口读取，SDK 的 cursor 连续分页尚未完整移植 |
+| 内容 | `seasons` | `seasons` | 已实现 |
+| 内容 | `seriesRecommend` | `seriesRecommend` | 已实现 |
+| 内容 | `getAlbum` | `getAlbum` | 已实现 |
+| 榜单筛选 | `shortRank` | `shortRank` | 已实现 |
+| 榜单筛选 | `shortFilterPanel` | `shortFilterPanel` | 已实现 |
+| 榜单筛选 | `shortFilter` | `shortFilter` | 已实现 |
+| 榜单筛选 | `rankRows` | `rankRows` | 已实现 |
+| 榜单筛选 | `rankGroups` | `rankGroups` | 已实现 |
+| 榜单筛选 | `ranking` | `ranking` | 已实现；活动榜使用独立普通 JSON POST，不套 App 签名查询 |
+| 榜单筛选 | `categories` | `categories` | 已实现；完整字段/分页仍需核验 |
+| 榜单筛选 | `categoryLanding` | `theaterCatalog` / 现有分类落地逻辑 | 部分：现有剧场筛选不是 SDK new_category landing 的严格等价实现 |
+| 演员 | `person` | `person` | 已实现 |
+| 演员 | `personWorks` | `personWorks` | 已实现；动态读取用户主页的剧作 tab |
+| 播放设备 | `resolvePlayback` | `resolveMedia` | 已实现；播放密钥处理并入播放解析 |
+| 播放设备 | `resetDevice` | `resetDevice` | 已实现；清空本地匿名设备状态并重新注册 |
 
-## 本轮已新增
+**统计：22 项已有对应实现，5 项部分覆盖；尚无项目可以仅凭当前单测标记为真实服务器验证通过。**
 
-- \`actorRanking(offset, sessionId, subBoard)\`：支持剧星榜 \`ranklist_series_actor\` 和人气榜 \`ranklist_actor_fans\`；兼容 \`cell_view.cell_data\` / \`cell\` 两种响应结构；区分主页账号 \`user_id\` 与演员作品查询 ID \`actor_id_str\`；返回分页游标。
-- \`actorWorks(actorId, offset, pageSize)\`：按演员 ID 请求官方参演作品；支持累计列表分页；映射封面、简介、集数。
+## 本轮新增实现
 
-## 测试策略
+- 经典榜单：`rankGroups`、`rankRows`。
+- 活动榜：`ranking`，使用活动接口独立主机和普通 JSON POST。
+- 短剧榜：`shortRank`，解析内容目录、子榜、短剧行及演员行。
+- 短剧筛选：`shortFilterPanel`、`shortFilter`，使用 Distribution 主机与独立筛选请求体。
+- 搜索：`hotSearch`、`searchCues`。
+- 上新：`newReleases`。
+- 演员：`person`、`personWorks`。
+- 内容：`getSeriesBatch`、`listEpisodes`、`getAlbum`、`seriesRecommend`。
+- 分页辅助：`discover`、`discoverAll`、`searchAll`。
+- 设备：`resetDevice`。
 
-- 语法：\`node --check hongguo.js\`
-- 解析器：\`node --test scripts/hongguo-api.test.cjs\`
-- 真实接口：必须在支持 host 运行时执行；Node 单元测试不模拟宿主签名和设备注册，不冒充真实服务端测试。
+## 验证边界
 
-## 许可边界
+- 语法检查：`node --check hongguo.js`。
+- 解析器单测：`node --test scripts/hongguo-api.test.cjs`。当前测试使用合成 fixture，验证字段映射、异常数据和分页解析；不代表真实 API 请求成功。
+- 真实接口验证：需要支持该模块 `host` 运行时，使用有效匿名设备完成请求。当前不能把 GitHub Node 测试描述为真实接口联调。
 
-参考 SDK 的仓库免责声明明确禁止商业用途。本分支不复制其实现代码；以 RedGuoAPI 结构及 HongGuoTV 自有接口实现为基础独立移植。
-## 当前验证记录（2026-11-23）
+## 参考边界
 
-- `node --check hongguo.js`：通过。
-- `node --test scripts/hongguo-api.test.cjs`：4 项解析器测试通过。
-- GitHub Actions：[`45128923722`](https://github.com/xycvip/HongGuoTV/actions/runs/45128923722) 成功。
-- 本轮只完成演员榜和演员作品的解析器/参数层单元测试；尚未在真实宿主中执行网络请求，因此不能标记为真实接口验证通过。
-
-## 第二批核对：动态短剧榜单
-
-- 已有实现核对：`rankingPage(boardId, page)` 使用官网榜单页面，不是把四个榜单合并成一个固定列表。
-- 已核对四个榜单路由及上游类型：综合热播 `hot-drama/hongguo`、真人剧 `hot-real-drama/real`、漫剧 `hot-comic-drama/comic`、AI剧 `hot-ai-drama/ai`。
-- 本批补充四类榜单解析、排名、热度、总页数、更新时间，以及榜单类型/页码错配测试。
-- 这四个榜单是 HongGuoTV 现有网页榜单链路；不能据此声称已经移植了 SDK 的 `rankGroups`、`rankRows` 或活动榜单 `ranking` App 接口，它们仍单独待移植。
-
-
-### 第二批：官方剧场筛选与内容分页
-
-- [x] `theaterCatalog(page, type, selected)`：按上游 JS 的 `/reading/distribution/category/landpage/v/` 请求筛选面板与内容分页。
-- [x] `parseTheaterFilters`：解析 `selector_rows`，按 `type` 返回筛选组，按 `selector_item_id` 去重。
-- [x] `parseTheaterPage`：解析 `video_data`、`has_more`、`next_offset`、`session_id`，校验分页必须前进。
-- [x] 分页会话按内容类型与筛选条件隔离；累计已展示 ID 用于 `filter_ids`。
-- [ ] 真实服务端联网验证：待支持宿主环境执行。
-- 剧场请求统一使用上游 JS 的 `paths.landpage`（`/reading/distribution/category/landpage/v/`）与 `appRequest` 参数规范，不添加上游模板中不存在的版本参数或回退行为。
+- `RedGuoAPI/modules/hongguo/main.js`：JS 宿主接口、签名和请求实现模板。
+- `beilunyang/openhongguo`：27 项方法目录、路径/参数/响应字段的公开协议线索；不复制其实现代码。
+- 不对齐 HongGuoTV Kotlin 实现；本分支只按上游 JS 请求规范及公开接口证据推进。
+- 所有更改仅在 `api` 分支，不改主分支。
