@@ -1511,7 +1511,7 @@ function appRequest(method, path, extra, payload, options) {
     if (remainingMs(deadline) <= 0) {
       throw lastError || timeoutError();
     }
-    const address = (playback ? playbackBaseUrl : appBaseUrl) + path;
+    const address = (options.baseUrl || (playback ? playbackBaseUrl : appBaseUrl)) + path;
     const nonce = comment ? host.randomBytes(11) : null;
     let ticket;
     try {
@@ -4764,6 +4764,99 @@ function ranking(activityId, rankListId) {
   return parseActivityRanking(parseJson(response.body));
 }
 
+
+const shortFilterPath = "/reading/distribution/category/landpage/v1/";
+const shortFilterKeys = ["category_dim_epoch", "online_time", "gender", "category_dim_role", "genre", "creation_status", "sort", "category_dim_theme"];
+function shortScene(genre) {
+  if (genre === "" || genre === "short_play") return "default";
+  if (genre === "comic_series" || genre === "ai_series") return genre;
+  throw new Error("短剧筛选类型无效");
+}
+function shortFilterBody(scene, selections, panel, offset, sessionId, seen) {
+  if (panel) return { req_scene: scene, need_selector_panel: false, req_type: "only_panel" };
+  const selected = {};
+  for (const key of shortFilterKeys) selected[key] = Array.isArray(selections[key]) ? selections[key] : [];
+  return { filter_ids: (seen || []).join(","), req_scene: scene, offset: offset || 0, limit: 18,
+    need_selector_panel: false, select_items: selected, session_id: sessionId || "", req_type: "only_content" };
+}
+function parseShortFilter(result) {
+  const data = nested(result, "data");
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果筛选接口业务错误：" + code);
+  const filters = parseTheaterFilters(data.selector_rows || []);
+  const rows = anyList(data.video_data).map(row => dramaFromRow(row, "短剧")).filter(Boolean);
+  const next = parseInteger(mapString(data, "next_offset"));
+  const more = data.has_more === true;
+  return { filters, items: rows, nextOffset: Number.isNaN(next) ? 0 : next, hasMore: more, sessionId: mapString(data, "session_id") };
+}
+function shortFilterPanel(genre) {
+  const body = shortFilterBody(shortScene(genre || ""), {}, true, 0, "", []);
+  return parseShortFilter(appRequest("POST", shortFilterPath, null, body, { baseUrl: distributionBaseUrl })).filters;
+}
+function shortFilter(selections, offset, sessionId, seen) {
+  selections = selections || {}; offset = offset || 0;
+  if (!isRecord(selections) || !Number.isInteger(offset) || offset < 0) throw new Error("短剧筛选参数无效");
+  for (const key of Object.keys(selections)) {
+    if (!shortFilterKeys.includes(key) || !Array.isArray(selections[key]) ||
+        selections[key].some(value => typeof value !== "string" || value.trim() === "")) throw new Error("短剧筛选项无效：" + key);
+  }
+  const genre = Array.isArray(selections.genre) && selections.genre.length === 1 ? selections.genre[0] : "";
+  const body = shortFilterBody(shortScene(genre), selections, false, offset, sessionId, seen);
+  const page = parseShortFilter(appRequest("POST", shortFilterPath, null, body, { baseUrl: distributionBaseUrl }));
+  if (page.hasMore && (page.nextOffset <= offset || page.items.length === 0)) throw new Error("短剧筛选分页未前进");
+  return page;
+}
+function parseShortRank(result, offset) {
+  const data = nested(result, "data"), view = nested(data, "cell_view");
+  const selector = nested(nested(view, "cell_selector"), "outer_row");
+  const contents = anyList(selector.items).filter(isRecord).map(item => {
+    const sub = nested(nested(item, "sub_cell_selector"), "outer_row");
+    return { id: mapString(item, "selector_item_id"), name: mapString(item, "show_name"), selected: item.is_selected === true,
+      boards: anyList(sub.items).filter(isRecord).map(x => ({ id: mapString(x, "selector_item_id"), name: mapString(x, "show_name"), selected: x.is_selected === true })) };
+  }).filter(x => x.id);
+  const items = [];
+  for (const cell of anyList(view.cell_data)) {
+    for (const row of anyList(cell.video_data)) {
+      const id = mapString(row, "series_id"), title = mapString(row, "title");
+      if (!numericId(id) || !title) continue;
+      let rec = row.recommend_info;
+      if (typeof rec === "string") { try { rec = JSON.parse(rec); } catch (error) { rec = null; } }
+      items.push({ position: offset + items.length + 1, rank: isRecord(rec) ? (parseInteger(mapString(rec, "rank")) || 0) : 0,
+        seriesId: id, title, cover: mapString(row, "cover"), episodeCount: parseInteger(mapString(row, "episode_cnt")) || 0,
+        score: mapString(nested(row, "rec_text_item"), "RecommendText") });
+    }
+    for (const user of anyList(cell.ugc_user_data)) {
+      const info = nested(user, "user_info"), base = nested(info, "base_info");
+      const userId = mapString(base, "user_id"), actorId = mapString(base, "actor_id_str"), name = mapString(base, "user_name");
+      if (!numericId(userId) || !name) continue;
+      items.push({ position: offset + items.length + 1, userId, actorId, actor: name,
+        avatar: mapString(base, "user_avatar"), score: mapString(nested(user, "rec_text_item"), "RecommendText"),
+        intro: mapString(user, "intro"), details: anyList(user.sub_title_list).map(x => mapString(x, "content")).filter(Boolean) });
+    }
+  }
+  const next = parseInteger(mapString(data, "next_offset"));
+  return { contents, items, nextOffset: Number.isNaN(next) ? offset + items.length : next,
+    hasMore: data.has_more === true && items.length > 0, sessionId: mapString(data, "session_id"), version: mapString(data, "rank_version") };
+}
+function shortRank(content, board, offset, sessionId, seen) {
+  content = content || "all"; board = board || ""; offset = offset || 0;
+  if (!Number.isInteger(offset) || offset < 0 || offset > 1000000) throw new Error("短剧榜分页参数无效");
+  const extra = { cell_id: "7470092475068071998", tab_type: "26", selected_items: content,
+    offset: String(offset), limit: "0", client_req_type: "2", client_template: "2",
+    unlimited_selector_change_type: offset > 0 ? "2" : "1", user_is_login: "0" };
+  if (board) extra.sub_selected_items = board;
+  if (offset > 0 && sessionId) extra.session_id = sessionId;
+  if (seen && seen.length && content !== "ranklist_celebrity") extra.filter_ids = seen.join(",");
+  const page = parseShortRank(appRequest("GET", paths.bookmallCellChange, extra, null), offset);
+  const selected = page.contents.find(x => x.selected);
+  if (selected) {
+    page.content = selected.id;
+    const selectedBoard = selected.boards.find(x => x.selected);
+    page.board = selectedBoard ? selectedBoard.id : "";
+  } else { page.content = content; page.board = board; }
+  return page;
+}
+
 module.exports = {
   categories,
   validCategory,
@@ -4790,4 +4883,7 @@ module.exports = {
   rankGroups,
   rankRows,
   ranking,
+  shortRank,
+  shortFilterPanel,
+  shortFilter,
 };
