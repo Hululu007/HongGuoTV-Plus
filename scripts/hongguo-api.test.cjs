@@ -306,11 +306,12 @@ test('合集详情：解析 album_data 和季列表', () => {
 });
 
 test('演员作品：先识别动态作品标签和子标签', () => {
-  assert.deepEqual(parser.parseWorksTab({ code: 0, data: { tabs: [
+  const tab = parser.parseWorksTab({ code: 0, data: { tabs: [
     { name: '作品', tab_type: 23, sub_tabs: [{ name: '剧作', tab_type: 22 }] },
-  ] } }), { tab: 23, sub: 22 });
+  ] } });
+  assert.equal(tab.tab, 23);
+  assert.equal(tab.sub, 22);
 });
-
 test('演员作品：解析视频列表和服务端游标', () => {
   const page = parser.parsePersonWorks({ code: 0, data: {
     data_list: [{ video: { video_id: '7700000000000009',
