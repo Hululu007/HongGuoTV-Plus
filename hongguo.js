@@ -5063,6 +5063,99 @@ function seriesRecommend(seriesId) {
   return preferred;
 }
 
+
+function discover(category) { return catalogPage(1, category || ""); }
+function discoverAll(category, maxPages) {
+  maxPages = maxPages === undefined ? 20 : maxPages;
+  if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 100) throw new Error("发现页数限制无效");
+  const items = [], seen = new Set(); let hasMore = true, pages = 0, warnings = [];
+  while (hasMore && pages < maxPages) {
+    const page = catalogPage(pages + 1, category || "");
+    for (const item of anyList(page.items)) {
+      const key = item && (item.id || item.sourceId);
+      if (key && !seen.has(key)) { seen.add(key); items.push(item); }
+    }
+    if (page.warning) warnings.push(page.warning);
+    hasMore = page.hasMore === true; pages++;
+  }
+  return { items, pages, hasMore, warning: warnings.join("；") };
+}
+function searchAll(query, maxPages) {
+  maxPages = maxPages === undefined ? 20 : maxPages;
+  if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 100) throw new Error("搜索页数限制无效");
+  const items = [], seen = new Set(); let hasMore = true, pages = 0, warning = "";
+  while (hasMore && pages < maxPages) {
+    const page = search(pages + 1, query);
+    for (const item of anyList(page.items)) {
+      const key = item && (item.id || item.sourceId);
+      if (key && !seen.has(key)) { seen.add(key); items.push(item); }
+    }
+    if (page.warning) warning = page.warning;
+    hasMore = page.hasMore === true; pages++;
+  }
+  return { items, pages, hasMore, warning };
+}
+function parseWorksTab(result) {
+  const data = nested(result, "data");
+  let tabs = anyList(data.tabs);
+  if (!tabs.length && isRecord(data.hightlight)) tabs = [data.hightlight];
+  for (const tab of tabs) {
+    for (const sub of anyList(tab.sub_tabs)) {
+      if (mapString(sub, "name") === "剧作") return { tab: parseInteger(mapString(tab, "tab_type")) || 0,
+        sub: parseInteger(mapString(sub, "tab_type")) || 0 };
+    }
+  }
+  for (const tab of tabs) {
+    if (mapString(tab, "name") !== "剧作") continue;
+    const subs = anyList(tab.sub_tabs);
+    const selected = subs.find(x => mapString(x, "name") === "全部") || subs[0];
+    if (selected) return { tab: parseInteger(mapString(tab, "tab_type")) || 0,
+      sub: parseInteger(mapString(selected, "tab_type")) || 0 };
+  }
+  return null;
+}
+function parsePersonWorks(result) {
+  const data = nested(result, "data"), info = nested(data, "common_list_info");
+  const items = anyList(data.data_list).filter(isRecord).map(row => {
+    const video = nested(row, "video"), common = nested(video, "common"), stat = nested(video, "stat"), expand = nested(video, "expand");
+    const id = mapString(video, "video_id"), title = mapString(common, "title");
+    if (!numericId(id) || !title) return null;
+    return { id, title, intro: mapString(common, "intro"), cover: mapString(common, "cover"),
+      heat: parseInteger(mapString(stat, "hot")) || 0, playCount: parseInteger(mapString(stat, "play_cnt")) || 0,
+      episodeCount: parseInteger(mapString(expand, "episode_cnt")) || 0,
+      tags: anyList(expand.sub_title_list).map(x => mapString(x, "text")).filter(Boolean) };
+  }).filter(Boolean);
+  return { items, hasMore: info.has_more === true, cursor: mapString(info, "cursor") };
+}
+function personWorks(userId, cursor, tab, subTab) {
+  if (!numericId(userId)) throw new Error("演员账号 ID 无效");
+  if (isRecord(cursor)) { tab = cursor.tab; subTab = cursor.sub; cursor = cursor.cursor || ""; }
+  cursor = cursor || "";
+  if (typeof cursor !== "string" || cursor.length > 4096) throw new Error("演员作品游标无效");
+  const path = "/novel/commentapi/user/profile/" + userId + "/v1";
+  if (!Number.isInteger(tab) || !Number.isInteger(subTab)) {
+    const tabsBody = { aid: 8662, comment_source: 1506, extra_param: { enter_source: "12" },
+      locate_album_id: "", sort: "time_desc", target_user_id: userId };
+    const tabs = parseWorksTab(appRequest("POST", path, null, tabsBody, { baseUrl: distributionBaseUrl }));
+    if (!tabs) return { items: [], hasMore: false, cursor: "" };
+    tab = tabs.tab; subTab = tabs.sub;
+  }
+  const body = { comment_source: 1506, count: 18, cursor,
+    extra_param: { is_video_tab_comment: "1" }, locate_post_id: "", profile_user_type: 0,
+    sort: "time_desc", sub_tab_type: subTab, tab_type: tab, target_user_id: userId };
+  return parsePersonWorks(appRequest("POST", path, null, body, { baseUrl: distributionBaseUrl }));
+}
+function resetDevice() {
+  updateState(state => {
+    state.deviceId = ""; state.installId = ""; state.registered = false;
+    state.helperDeviceId = ""; state.helperInstallId = ""; state.helperRegistered = false;
+  });
+  host.cacheSet("registerPause", null, 0);
+  ensureDevice(false, "");
+  ensureDevice(true, "");
+  return devices(false);
+}
+
 module.exports = {
   categories,
   validCategory,
@@ -5100,4 +5193,9 @@ module.exports = {
   listEpisodes,
   getAlbum,
   seriesRecommend,
+  discover,
+  discoverAll,
+  searchAll,
+  personWorks,
+  resetDevice,
 };
