@@ -1,0 +1,23 @@
+name: API 模块语法与解析测试
+on:
+  push:
+    branches: [api]
+    paths: ['hongguo.js', 'scripts/hongguo-api.test.cjs', '.github/workflows/test-api-module.yml']
+  pull_request:
+    branches: [api]
+    paths: ['hongguo.js', 'scripts/hongguo-api.test.cjs', '.github/workflows/test-api-module.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test-api-module:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 检查 JavaScript 语法
+        run: node --check hongguo.js
+      - name: 运行解析器单元测试
+        run: node --test scripts/hongguo-api.test.cjs
