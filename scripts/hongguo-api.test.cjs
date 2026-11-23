@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -99,4 +99,43 @@ test('动态榜单：拒绝榜单类型错配和分页错配', () => {
   }) + ';</script>';
   assert.throws(() => parser.parseRanking(html, { path: 'hot-ai-drama', upstreamKey: 'ai' }, 1));
   assert.throws(() => parser.parseRanking(html, { path: 'hot-ai-drama', upstreamKey: 'comic' }, 2));
+});
+
+
+test('剧场筛选面板：解析官方 selector_rows、去重选项和字段', () => {
+  const filters = parser.parseTheaterFilters([
+    { type: 'category_dim_theme', row_name: '题材', items: [
+      { selector_item_id: '1001', show_name: '都市' },
+      { selector_item_id: '1001', show_name: '都市重复' },
+      { selector_item_id: '1002', show_name: '甜宠' },
+    ] },
+    { type: 'sort', row_name: '排序', items: [{ selector_item_id: 'new', show_name: '最新' }] },
+  ]);
+  assert.equal(filters.length, 2);
+  assert.equal(filters[0].type, 'category_dim_theme');
+  assert.deepEqual(Array.from(filters[0].options, x => x.id), ['1001', '1002']);
+  assert.equal(filters[1].options[0].label, '最新');
+});
+
+test('剧场内容分页：短剧映射、next_offset 和 session_id', () => {
+  const result = { code: 0, data: {
+    selector_rows: [{ type: 'sort', row_name: '排序', items: [{ selector_item_id: 'new', show_name: '最新' }] }],
+    video_data: [{ series_id: '7700000000000001', title: '剧场测试', cover: 'https://example.com/a.jpg', episode_cnt: 12 }],
+    has_more: true, next_offset: 18, session_id: 'theater-session',
+  } };
+  const parsed = parser.parseTheaterPage(result, 0, 1, []);
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].title, '剧场测试');
+  assert.equal(parsed.nextOffset, 18);
+  assert.equal(parsed.sessionId, 'theater-session');
+  assert.equal(parsed.hasMore, true);
+});
+
+test('剧场分页：拒绝未前进游标和缺失 session', () => {
+  const result = { code: 0, data: {
+    selector_rows: [{ type: 'sort', row_name: '排序', items: [{ selector_item_id: 'new', show_name: '最新' }] }],
+    video_data: [{ series_id: '7700000000000001', title: '剧场测试' }],
+    has_more: true, next_offset: 0, session_id: '',
+  } };
+  assert.throws(() => parser.parseTheaterPage(result, 0, 1, []), /分页游标无效/);
 });
