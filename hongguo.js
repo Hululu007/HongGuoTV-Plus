@@ -3633,11 +3633,15 @@ function danmaku(seriesId, videoId, start, duration, cursor) {
 function parseDanmaku(result, videoId, start, duration) {
   const data = nested(result, "data");
   const rows = data.data_list;
+  const info = nested(data, "common_list_info");
   const next = parseInteger(mapString(nested(data, "extra"), "next_query_danmaku_list_time"));
-  if (!Array.isArray(rows) || Number.isNaN(next) || next <= start || next > danmakuMaxDurationMs) {
+  const hasMore = info.has_more === true;
+  if (!Array.isArray(rows) || (hasMore && (Number.isNaN(next) || next <= start || next > danmakuMaxDurationMs))) {
     throw new Error("红果弹幕时间段格式无效");
   }
-  const page = { episodeId: videoId, items: [], startMs: start, nextMs: Math.min(next, duration), total: 0, cursor: "", hasMore: nested(data, "common_list_info").has_more === true };
+  // 终页可能不再下发 next_query_danmaku_list_time；此时以整集时长作为最后窗口上界。
+  const endMs = Number.isNaN(next) || next <= start ? duration : Math.min(next, duration);
+  const page = { episodeId: videoId, items: [], startMs: start, nextMs: endMs, total: 0, cursor: "", hasMore };
   const rawCursor = mapString(nested(data, "common_list_info"), "cursor");
   if (rawCursor.length <= 8192) {
     page.cursor = rawCursor;
