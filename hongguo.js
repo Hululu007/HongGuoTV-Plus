@@ -3588,11 +3588,11 @@ function danmakuIds(task) {
   return numericId(seriesId) && numericId(videoId) ? { series: seriesId, video: videoId } : null;
 }
 
-function danmaku(seriesId, videoId, start, duration) {
+function danmaku(seriesId, videoId, start, duration, cursor) {
   if (!numericId(seriesId) || !numericId(videoId) || start < 0 || duration <= start || duration > danmakuMaxDurationMs) {
     throw new Error("弹幕请求参数无效");
   }
-  const key = "danmaku:" + seriesId + ":" + videoId + ":" + start + ":" + duration;
+  const key = "danmaku:" + seriesId + ":" + videoId + ":" + start + ":" + duration + ":" + (cursor || "");
   const cached = cacheRead(key);
   if (cached !== null) {
     if (cached.error) {
@@ -3602,7 +3602,7 @@ function danmaku(seriesId, videoId, start, duration) {
   }
   const body = {
     comment_source: 601, server_channel: 1000, group_id: videoId, group_type: 30,
-    comment_type: 20, sort: 1, count: 90, cursor: "", aid: 8662, compliance_status: 0,
+    comment_type: 20, sort: 1, count: 90, cursor: cursor || "", aid: 8662, compliance_status: 0,
     business_param: { book_id: seriesId, start_offset_time: start, playlet_item_duration: duration, need_danmaku_guide_type: [1, 3, 4, 2] },
   };
   let page;
@@ -3624,7 +3624,7 @@ function parseDanmaku(result, videoId, start, duration) {
   if (!Array.isArray(rows) || Number.isNaN(next) || next <= start || next > danmakuMaxDurationMs) {
     throw new Error("红果弹幕时间段格式无效");
   }
-  const page = { episodeId: videoId, items: [], startMs: start, nextMs: Math.min(next, duration), total: 0 };
+  const page = { episodeId: videoId, items: [], startMs: start, nextMs: Math.min(next, duration), total: 0, cursor: "", hasMore: data.has_more === true };
   const rawCursor = mapString(nested(data, "common_list_info"), "cursor");
   if (rawCursor.length <= 8192) {
     try {
@@ -5198,9 +5198,30 @@ function categoryLanding(categoryId, gender, filters, offset) {
   const result = appRequest("GET", categoryLandingPath, extra, null, { baseUrl: distributionBaseUrl });
   return parseCategoryLanding(result);
 }
-function listDanmaku(seriesId, episodeId, startMs, durationMs) {
+function listDanmaku(seriesId, episodeId, options) {
   if (!numericId(seriesId) || !numericId(episodeId)) throw new Error("弹幕剧集 ID 无效");
-  return danmaku(seriesId, episodeId, startMs || 0, durationMs);
+  options = options || {};
+  if (typeof options === "string") options = { cursor: options };
+  if (!isRecord(options)) throw new Error("弹幕分页参数无效");
+  let start = options.startMs || 0, duration = options.durationMs || 60 * minuteMs, serviceCursor = "";
+  if (options.cursor) {
+    let raw = String(options.cursor).replace(/-/g, "+").replace(/_/g, "/");
+    raw += "=".repeat((4 - raw.length % 4) % 4);
+    let token;
+    try { token = JSON.parse(host.utf8Decode(host.base64Decode(raw))); } catch (error) { throw new Error("弹幕游标无效"); }
+    if (!isRecord(token) || token.episodeId !== episodeId || !Number.isInteger(token.startMs) ||
+        !Number.isInteger(token.durationMs) || typeof token.serviceCursor !== "string") throw new Error("弹幕游标与当前剧集不匹配");
+    start = token.startMs; duration = token.durationMs; serviceCursor = token.serviceCursor;
+  }
+  if (!Number.isInteger(start) || start < 0 || !Number.isInteger(duration) || duration <= 0 ||
+      duration > danmakuMaxDurationMs) throw new Error("弹幕时间范围无效");
+  const page = danmaku(seriesId, episodeId, start, duration, serviceCursor);
+  let cursor = "";
+  if (page.hasMore && page.nextMs > start && page.nextMs < duration && page.cursor) {
+    const raw = host.utf8Encode(JSON.stringify({ episodeId, startMs: page.nextMs, durationMs: duration, serviceCursor: page.cursor }));
+    cursor = host.base64Encode(raw).replace(/=/g, "").replace(/\\+/g, "-").replace(/\\//g, "_");
+  }
+  return { items: page.items, cursor, hasMore: cursor !== "", total: page.total, startMs: page.startMs, nextMs: page.nextMs };
 }
 
 module.exports = {
