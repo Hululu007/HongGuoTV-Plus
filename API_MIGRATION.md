@@ -19,7 +19,7 @@
 | 内容 | `getSeries` | `detail` / App 详情请求 | 已实现 |
 | 内容 | `getSeriesBatch` | `getSeriesBatch` | 已实现 |
 | 内容 | `listEpisodes` | `listEpisodes` | 已实现；分集从详情响应读取 |
-| 内容 | `listDanmaku` | `danmaku` | 部分：已增加服务端 cursor 连续分页；时长自动读取与真实播放器联调仍需核验 |
+| 内容 | `listDanmaku` | `danmaku` | 部分：已增加服务端 cursor 连续分页；自动读取真实分集时长与播放器联调仍需核验 |
 | 内容 | `seasons` | `seasons` | 已实现 |
 | 内容 | `seriesRecommend` | `seriesRecommend` | 已实现 |
 | 内容 | `getAlbum` | `getAlbum` | 已实现 |
