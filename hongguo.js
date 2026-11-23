@@ -4354,6 +4354,196 @@ function resolveAudioMedia(task) {
   throw new Error("红果听书未返回播放地址");
 }
 
+
+// 演员榜与演员作品：基于 HongGuoTV 自有 Kotlin 实现的接口行为独立移植。
+// 演员榜 user_id 用于主页；actor_id_str 用于参演作品查询，两者不可混用。
+function actorNodes(value, output, depth) {
+  if (depth > 12 || value === null || value === undefined) return;
+  if (Array.isArray(value)) {
+    for (const item of value) actorNodes(item, output, depth + 1);
+    return;
+  }
+  if (typeof value === "string") {
+    const raw = value.trim();
+    if ((raw.startsWith("{") && raw.endsWith("}")) || (raw.startsWith("[") && raw.endsWith("]"))) {
+      try { actorNodes(JSON.parse(raw), output, depth + 1); } catch (error) {}
+    }
+    return;
+  }
+  if (!isRecord(value)) return;
+  if (isRecord(value.user_info) || isRecord(value.base_info) ||
+      (value.user_id !== undefined && (value.user_name !== undefined || value.nickname !== undefined))) {
+    output.push(value);
+  }
+  for (const key of Object.keys(value)) actorNodes(value[key], output, depth + 1);
+}
+
+function actorImage(value, depth) {
+  if (depth > 6 || value === null || value === undefined) return "";
+  if (typeof value === "string") {
+    const url = value.trim();
+    return /^https?:\/\//i.test(url) ? url : "";
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = actorImage(item, depth + 1);
+      if (found !== "") return found;
+    }
+  } else if (isRecord(value)) {
+    for (const key of ["url_list", "urlList", "url", "uri"]) {
+      const found = actorImage(value[key], depth + 1);
+      if (found !== "") return found;
+    }
+  }
+  return "";
+}
+
+function actorFirstString(row, ...keys) {
+  if (!isRecord(row)) return "";
+  for (const key of keys) {
+    const value = row[key];
+    if (typeof value === "string" && value.trim() !== "" && value !== "null") return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return "";
+}
+
+function parseActorRankResponse(result, offset) {
+  const data = nested(result, "data");
+  if (!isRecord(data)) throw new Error("红果演员榜响应缺少 data");
+  const candidates = [];
+  actorNodes(data.cell, candidates, 0);
+  actorNodes(data.cell_view, candidates, 0);
+  actorNodes(data, candidates, 0);
+  const items = [];
+  const seen = new Set();
+  for (const node of candidates) {
+    const info = isRecord(node.user_info) ? node.user_info : isRecord(node.user) ? node.user : node;
+    const base = isRecord(info.base_info) ? info.base_info :
+      isRecord(info.user_base_info) ? info.user_base_info : info;
+    const userId = actorFirstString(info, "user_id", "uid", "userId", "id") ||
+      actorFirstString(base, "user_id", "uid", "userId", "id");
+    const actorId = actorFirstString(base, "actor_id_str", "actor_id", "star_id", "author_id") ||
+      actorFirstString(info, "actor_id_str", "actor_id", "star_id", "author_id");
+    const name = actorFirstString(base, "user_name", "nickname", "name", "nick_name") ||
+      actorFirstString(info, "user_name", "nickname", "name", "nick_name") ||
+      actorFirstString(node, "user_name", "nickname", "name", "nick_name");
+    if (!numericId(userId) || name === "" || seen.has(userId)) continue;
+    seen.add(userId);
+    const rec = isRecord(node.rec_text_item) ? node.rec_text_item : info.rec_text_item;
+    const titles = node.sub_title_list || node.sub_titles || info.sub_title_list;
+    const details = [];
+    for (const entry of anyList(titles)) {
+      const value = isRecord(entry) ? actorFirstString(entry, "content", "text", "title") : String(entry || "").trim();
+      if (value !== "" && !details.includes(value)) details.push(value);
+    }
+    const change = isRecord(node.rank_change_data) ? node.rank_change_data : {};
+    const avatar = [
+      base.user_avatar, base.avatar_url, base.avatar, base.avatar_thumb, base.avatar_medium,
+      info.user_avatar, info.avatar_url, info.avatar, node.user_avatar, node.avatar_url, node.avatar,
+    ].map(value => actorImage(value, 0)).find(value => value !== "") || "";
+    items.push({
+      userId, actorId, name, avatar,
+      popularity: actorFirstString(rec, "RecommendText", "recommend_text", "text") ||
+        actorFirstString(node, "popularity", "fans_count_text", "fans_text"),
+      intro: actorFirstString(node, "intro", "description", "user_intro") ||
+        actorFirstString(info, "intro", "description", "user_intro"),
+      details,
+      position: offset + items.length + 1,
+      changeType: parseInteger(actorFirstString(change, "rank_change_type")) || 0,
+      changePlaces: parseInteger(actorFirstString(change, "ChangeNum")) || 0,
+    });
+  }
+  if (offset === 0 && items.length === 0) {
+    throw new Error("红果演员榜未找到可识别的演员数据");
+  }
+  const reported = parseInteger(mapString(data, "next_offset"));
+  const nextOffset = !Number.isNaN(reported) && reported > offset ? reported : offset + items.length;
+  return {
+    items,
+    nextOffset,
+    hasMore: (data.has_more === true || data.has_next === true) && items.length > 0 && nextOffset > offset,
+    sessionId: firstNonEmpty(mapString(data, "session_id"), mapString(data, "rank_session")),
+    version: mapString(data, "rank_version"),
+  };
+}
+
+function parseActorWorksResponse(result, actorId, offset, pageSize) {
+  const works = nested(result, "data", "works");
+  const actor = isRecord(works) ? works[actorId] : null;
+  if (!isRecord(actor)) throw new Error("红果演员作品响应中没有当前演员");
+  const videos = anyList(actor.video_list);
+  const total = Math.max(parseInteger(mapString(actor, "total_count")) || 0, videos.length);
+  const start = videos.length > pageSize ? Math.min(offset, videos.length) : 0;
+  const end = Math.min(videos.length, start + pageSize);
+  const items = [];
+  const seen = new Set();
+  for (let index = start; index < end; index++) {
+    const row = videos[index];
+    if (!isRecord(row)) continue;
+    const id = actorFirstString(row, "series_id", "book_id", "id");
+    const title = actorFirstString(row, "title", "series_title", "series_name");
+    if (!numericId(id) || title === "" || seen.has(id)) continue;
+    seen.add(id);
+    const subtitle = actorFirstString(row, "sub_title", "subtitle", "episode_right_text");
+    const count = parseInteger(actorFirstString(row, "episode_cnt")) ||
+      ((subtitle.match(/(\d+)\s*集/) || [])[1] ? Number((subtitle.match(/(\d+)\s*集/) || [])[1]) : 0);
+    items.push({
+      id: host.dramaId(id), source: host.source, sourceId: id, title, name: title,
+      cover: actorImage(row.cover || row.cover_url || row.series_cover, 0),
+      coverUrl: actorImage(row.cover || row.cover_url || row.series_cover, 0),
+      desc: actorFirstString(row, "video_desc", "description", "series_intro"),
+      intro: actorFirstString(row, "video_desc", "description", "series_intro"),
+      totalEpisode: count > 0 ? count : "",
+      episodeCount: count > 0 ? count : "",
+      remark: count > 0 ? "全 " + count + " 集" : subtitle,
+      tags: subtitle === "" ? [] : [subtitle],
+      channelName: "红果",
+    });
+  }
+  const consumed = end - start;
+  const nextOffset = offset + consumed;
+  const hasMore = actor.has_more === true || nextOffset < total || videos.length > end;
+  return { items, nextOffset, hasMore, total };
+}
+
+function actorRanking(offset, sessionId, subBoard) {
+  offset = offset === undefined ? 0 : offset;
+  sessionId = sessionId || "";
+  subBoard = subBoard || "ranklist_series_actor";
+  if (!Number.isInteger(offset) || offset < 0 || offset > 1000000) throw new Error("演员榜分页参数无效");
+  if (subBoard !== "ranklist_series_actor" && subBoard !== "ranklist_actor_fans") throw new Error("未知演员榜类型");
+  const extra = {
+    cell_id: "7470092475068071998", cell_sub_id: "0", category_id: "0",
+    tab_type: offset > 0 ? "18" : "26",
+    selected_items: "ranklist_celebrity", sub_selected_items: subBoard,
+    offset: String(offset), limit: "20", client_req_type: "2", client_template: "2",
+    gender: "2", background_selected_items: "", panel_selected_items: "", filter_ids: "",
+    unlimited_selector_change_type: "0", user_is_login: "0",
+  };
+  if (sessionId !== "") extra.session_id = sessionId;
+  const result = appRequest("GET", paths.bookmallCellChange, extra, null);
+  return parseActorRankResponse(result, offset);
+}
+
+function actorWorks(actorId, offset, pageSize) {
+  offset = offset === undefined ? 0 : offset;
+  pageSize = pageSize === undefined ? 20 : pageSize;
+  if (!numericId(actorId) || !Number.isInteger(offset) || offset < 0 ||
+      !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 50) {
+    throw new Error("演员作品分页参数无效");
+  }
+  const extra = {
+    encrypted_celebrity_ids: actorId,
+    offset: String(offset),
+    count: String(Math.min(Math.max(offset + pageSize, 40), 300)),
+    req_scene: "0",
+    user_is_login: "0",
+  };
+  const result = appRequest("GET", "/reading/user/celebrity/works/v1/", extra, null);
+  return parseActorWorksResponse(result, actorId, offset, pageSize);
+}
+
 module.exports = {
   categories,
   validCategory,
@@ -4374,4 +4564,6 @@ module.exports = {
   extraMetadata,
   catalogState,
   restoreCatalogState,
+  actorRanking,
+  actorWorks,
 };
