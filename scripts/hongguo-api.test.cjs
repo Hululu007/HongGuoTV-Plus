@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku, parseDiscoverTab, parseDiscoverCellChange, discoverChannel, parseCategoryFront, parseAppDetail };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku, parseDiscoverTab, parseDiscoverCellChange, discoverChannel, discoverCellChangeQuery, parseCategoryFront, parseAppDetail };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, chapterId: (series, episode) => 'hongguo:' + series + ':' + episode, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -373,6 +373,10 @@ test('发现页：按 SDK tab_item 读取频道内容和 cell/change 游标', ()
   assert.equal(first.continuation.cellId, '7224069876808155173');
   assert.equal(first.continuation.sessionId, 'discover-session');
   assert.equal(first.continuation.showType, '169');
+  assert.equal(first.continuation.clientTemplate, '2');
+  const firstQuery = parser.discoverCellChangeQuery({ ...first.continuation, offset: 0 });
+  assert.equal(firstQuery.client_template, '2');
+  assert.equal(firstQuery.offset, '0');
   const next = parser.parseDiscoverCellChange({ code: 0, data: {
     has_more: true, next_offset: 20, session_id: 'discover-session-2',
     cell_view: { cell_data: [{ video_data: [{ series_id: '7700000000000102', title: '发现下一页剧' }] }] },
