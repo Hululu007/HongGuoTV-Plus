@@ -21,7 +21,7 @@
 | 内容 | seasons | 多季列表 | seasons | 已有 |
 | 内容 | seriesRecommend | 详情相关推荐 | recommendations | 已有相近能力，待核对 |
 | 内容 | getAlbum | 多季合集详情 | seasons | 已有相近能力，待核对 |
-| 榜单筛选 | shortRank | 短剧榜及演员榜 | rankingPage | 新增演员榜；短剧动态榜待移植 |
+| 榜单筛选 | shortRank | 短剧榜及演员榜 | rankingPage + actorRanking | 部分覆盖；网页榜单与演员榜已存在，SDK 对应短剧榜接口仍待核对 |
 | 榜单筛选 | shortFilterPanel | 官方筛选面板 | categories/validCategory | 待移植 |
 | 榜单筛选 | shortFilter | 条件筛选分页 | catalogPage | 待移植 |
 | 榜单筛选 | rankRows | 书城榜单分页 | recommendations/cell change | 待移植 |
@@ -30,7 +30,7 @@
 | 榜单筛选 | categories | 分类入口 | categories | 已有，待核对 |
 | 榜单筛选 | categoryLanding | 分类落地页分页 | catalogPage | 已有相近能力，待核对 |
 | 演员 | person | 演员主页 | 无完整对应 | 待移植 |
-| 演员 | personWorks | 演员作品分页 | 无完整对应 | 新增演员作品接口 |
+| 演员 | personWorks | 演员作品分页 | actorWorks | 已有对应实现，需真实接口验证 |
 | 播放设备 | resolvePlayback | 播放模型 | resolveMedia | 已有 |
 | 播放设备 | resetDevice | 匿名设备重置 | devices(register) | 已有相近能力，待核对 |
 
@@ -67,7 +67,7 @@ ContentKey 已并入 resolvePlayback，不单独计数。以上共 27 个公开�
 
 ### 第二批：官方剧场筛选与内容分页
 
-- [x] `theaterCatalog(page, type, selected)`：按官方 App `/reading/distribution/category/landpage/v1/` 请求筛选面板与内容分页。
+- [x] `theaterCatalog(page, type, selected)`：按上游 JS 的 `/reading/distribution/category/landpage/v/` 请求筛选面板与内容分页。
 - [x] `parseTheaterFilters`：解析 `selector_rows`，按 `type` 返回筛选组，按 `selector_item_id` 去重。
 - [x] `parseTheaterPage`：解析 `video_data`、`has_more`、`next_offset`、`session_id`，校验分页必须前进。
 - [x] 分页会话按内容类型与筛选条件隔离；累计已展示 ID 用于 `filter_ids`。
