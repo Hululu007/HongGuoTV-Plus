@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -303,4 +303,25 @@ test('合集详情：解析 album_data 和季列表', () => {
   assert.equal(album.title, '系列合集');
   assert.equal(album.seasonCount, 2);
   assert.equal(album.seasons[1].seriesId, '7700000000000002');
+});
+
+test('演员作品：先识别动态作品标签和子标签', () => {
+  assert.deepEqual(parser.parseWorksTab({ code: 0, data: { tabs: [
+    { name: '作品', tab_type: 23, sub_tabs: [{ name: '剧作', tab_type: 22 }] },
+  ] } }), { tab: 23, sub: 22 });
+});
+
+test('演员作品：解析视频列表和服务端游标', () => {
+  const page = parser.parsePersonWorks({ code: 0, data: {
+    data_list: [{ video: { video_id: '7700000000000009',
+      common: { title: '演员参演作品', intro: '作品简介', cover: 'https://example.com/a.jpg' },
+      stat: { hot: 1234, play_cnt: 5678 }, expand: { episode_cnt: 24, sub_title_list: [{ text: '都市' }] },
+    } }],
+    common_list_info: { cursor: 'next-cursor', has_more: true },
+  } });
+  assert.equal(page.items[0].id, '7700000000000009');
+  assert.equal(page.items[0].title, '演员参演作品');
+  assert.equal(page.items[0].episodeCount, 24);
+  assert.equal(page.cursor, 'next-cursor');
+  assert.equal(page.hasMore, true);
 });
