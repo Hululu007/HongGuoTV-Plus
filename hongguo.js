@@ -2225,7 +2225,8 @@ function theaterCatalog(page, type, selected) {
   const endpoint = "/reading/distribution/category/landpage/v1/";
   let panelRows = null;
   if (page === 1) {
-    const panel = appRequest("POST", endpoint, null, {
+    const theaterIdentity = { version_code: "73532", manifest_version_code: "73532", update_version_code: "73532", pv_player: "73532", version_name: "7.3.5.32" };
+    const panel = appRequest("POST", endpoint, theaterIdentity, {
       req_scene: scene, need_selector_panel: false, req_type: "only_panel",
     });
     const panelData = nested(panel, "data");
@@ -2241,7 +2242,7 @@ function theaterCatalog(page, type, selected) {
     session_id: state.sessionId,
     req_type: "only_content",
   };
-  const result = appRequest("POST", endpoint, null, payload);
+  const result = appRequest("POST", endpoint, theaterIdentity, payload);
   if (panelRows !== null) {
     const data = nested(result, "data");
     if (!isRecord(data)) throw new Error("红果剧场内容响应缺少 data");
