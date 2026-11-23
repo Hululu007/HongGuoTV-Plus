@@ -72,4 +72,4 @@ ContentKey 已并入 resolvePlayback，不单独计数。以上共 27 个公开�
 - [x] `parseTheaterPage`：解析 `video_data`、`has_more`、`next_offset`、`session_id`，校验分页必须前进。
 - [x] 分页会话按内容类型与筛选条件隔离；累计已展示 ID 用于 `filter_ids`。
 - [ ] 真实服务端联网验证：待支持宿主环境执行。
-- [ ] App Kotlin 端对多域名轮询与旧版 `/v/` fallback 的行为尚未完整移植；当前 JS 版使用现有 `appRequest` 和 v1 路径，遇到 v1 不可用时不会自动走 Kotlin 的多域名/旧协议回退。
+- 剧场请求统一使用上游 JS 的 `paths.landpage`（`/reading/distribution/category/landpage/v/`）与 `appRequest` 参数规范；不引入 Kotlin 专属版本参数或回退行为。
