@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku, parseDiscoverTab, parseDiscoverCellChange, discoverChannel };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding, parseDanmaku, parseDiscoverTab, parseDiscoverCellChange, discoverChannel, parseCategoryFront, parseAppDetail };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -396,4 +396,27 @@ test('发现频道：覆盖 SDK 已公开的全部频道映射', () => {
       [requestTab, responseTab, bottomTab], name || '推荐');
   }
   assert.throws(() => parser.discoverChannel('ai_series'), /暂不支持/);
+});
+
+test('分类首页：按 SDK category_tab_config 解析全部/男生/女生标签', () => {
+  const page = parser.parseCategoryFront({ code: 0, data: { category_tab_config: {
+    default_tab: 8, tab_name_list: ['全部', '男生', '女生'], tab_type_list: [8, 1, 0],
+  } } });
+  assert.deepEqual(Array.from(page.tabs, x => [x.name, x.value]),
+    [['全部', '8'], ['男生', '1'], ['女生', '0']]);
+  assert.equal(page.defaultTab, 8);
+  assert.throws(() => parser.parseCategoryFront({ code: 0, data: {} }), /未返回受众标签/);
+});
+
+test('短剧详情：保留每集真实 duration 秒并转换毫秒', () => {
+  const detail = parser.parseAppDetail({ code: 0, data: { video_data: {
+    series_id_str: '7700000000000101', series_title: '时长测试剧', episode_cnt: 2,
+    video_list: [
+      { vid: '8800000000000101', vid_index: 1, duration: 135 },
+      { vid: '8800000000000102', vid_index: 2, duration: 246, vertical: true },
+    ],
+  } } }, '7700000000000101');
+  assert.equal(detail.chapters[0].durationMs, 136000);
+  assert.equal(detail.chapters[1].durationMs, 247000);
+  assert.equal(detail.chapters[1].vertical, true);
 });
