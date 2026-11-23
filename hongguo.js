@@ -2296,6 +2296,10 @@ function parseAppDetail(result, seriesId) {
     seenVideos.add(videoId);
     seenEpisodes.add(index);
     const chapter = chapterOf(seriesId, videoId, index);
+    const durationSeconds = parseInteger(mapString(video, "duration"));
+    if (Number.isInteger(durationSeconds) && durationSeconds > 0 && durationSeconds <= 24 * 60 * 60) {
+      chapter.durationMs = durationSeconds * secondMs + secondMs;
+    }
     if (typeof video.vertical === "boolean") {
       chapter.vertical = video.vertical;
     }
@@ -5227,7 +5231,7 @@ function listDanmaku(seriesId, episodeId, options) {
   options = options || {};
   if (typeof options === "string") options = { cursor: options };
   if (!isRecord(options)) throw new Error("弹幕分页参数无效");
-  let start = options.startMs || 0, duration = options.durationMs || 60 * minuteMs, serviceCursor = "";
+  let start = options.startMs || 0, duration = options.durationMs || 0, serviceCursor = "";
   if (options.cursor) {
     let raw = String(options.cursor).replace(/-/g, "+").replace(/_/g, "/");
     raw += "=".repeat((4 - raw.length % 4) % 4);
@@ -5236,9 +5240,16 @@ function listDanmaku(seriesId, episodeId, options) {
     if (!isRecord(token) || token.episodeId !== episodeId || !Number.isInteger(token.startMs) ||
         !Number.isInteger(token.durationMs) || typeof token.serviceCursor !== "string") throw new Error("弹幕游标与当前剧集不匹配");
     start = token.startMs; duration = token.durationMs; serviceCursor = token.serviceCursor;
+  } else if (!duration) {
+    // 详情响应的 video_list[].duration 单位为秒；缓存复用 appDetail，避免每页重复请求。
+    const entry = appDetail(seriesId);
+    const episode = anyList(entry.chapters).find(chapter => chapter.videoUrl === cencScheme + episodeId);
+    duration = episode && Number.isInteger(episode.durationMs) && episode.durationMs > 0
+      ? episode.durationMs : 60 * minuteMs;
   }
   if (!Number.isInteger(start) || start < 0 || !Number.isInteger(duration) || duration <= 0 ||
       duration > danmakuMaxDurationMs) throw new Error("弹幕时间范围无效");
+  if (start >= duration) return { items: [], cursor: "", hasMore: false, total: 0, startMs: start, nextMs: start };
   const page = danmaku(seriesId, episodeId, start, duration, serviceCursor);
   let cursor = "";
   if (page.hasMore && page.nextMs > start && page.nextMs < duration && page.cursor) {
