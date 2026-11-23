@@ -5228,10 +5228,20 @@ function listDanmaku(seriesId, episodeId, options) {
 
 function discoverChannel(category) {
   const key = category || "";
-  if (key === "" || key === "recommend") return { requestTab: "-1", responseTab: "16", bottomTab: "7", label: "推荐" };
-  if (key === "short_play" || key === "live") return { requestTab: "39", responseTab: "39", bottomTab: "7", label: "真人剧" };
-  if (key === "comic_series" || key === "motion") return { requestTab: "36", responseTab: "36", bottomTab: "7", label: "漫剧" };
-  throw new Error("发现频道暂不支持：" + key);
+  const channels = {
+    "": ["-1", "16", "7", "推荐"], recommend: ["-1", "16", "7", "推荐"],
+    short_play: ["39", "39", "7", "真人剧"], live: ["39", "39", "7", "真人剧"],
+    comic_series: ["36", "36", "7", "漫剧"], motion: ["36", "36", "7", "漫剧"],
+    "找剧": ["8", "8", "0", "找剧"], "首页真人剧": ["38", "38", "0", "首页真人剧"],
+    "首页漫剧": ["32", "32", "0", "首页漫剧"], "电影": ["14", "14", "0", "电影"],
+    "听书": ["5", "5", "0", "听书"], "小说": ["2", "2", "0", "小说"],
+    "社区": ["33", "33", "10", "社区"], "漫画": ["9", "9", "0", "漫画"],
+    "大视听": ["19", "19", "0", "大视听"], "经典": ["11", "11", "0", "经典"],
+    "知识": ["12", "12", "0", "知识"],
+  };
+  const found = channels[key];
+  if (!found) throw new Error("发现频道暂不支持：" + key);
+  return { requestTab: found[0], responseTab: found[1], bottomTab: found[2], label: found[3] };
 }
 function discoverRows(value, label, out, seen, depth) {
   if (depth > 18 || value === null || value === undefined) return;
@@ -5318,7 +5328,7 @@ function discover(category, cursor) {
     cell_id: page.continuation.cellId, offset: "0", limit: "20", change_type: "0",
     tab_type: page.continuation.tabType, show_type: page.continuation.showType,
     client_req_type: "2", session_id: page.continuation.sessionId,
-    client_template: page.continuation.clientTemplate || "", user_is_login: "0",
+    user_is_login: "0",
   }, null), channel, page.continuation);
   const merged = page.items.slice(), ids = new Set(merged.map(x => x.id));
   for (const item of first.items) if (!ids.has(item.id)) { ids.add(item.id); merged.push(item); }
