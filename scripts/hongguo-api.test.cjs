@@ -186,13 +186,25 @@ test('活动榜：解析榜单列表、作品/演员条目和投票状态', () =
 });
 
 test('短剧榜：内容目录、子榜单和短剧条目', () => {
-  const page = parser.parseShortRank({ code: 0, data: { next_offset: 18, has_more: true, session_id: 'short-rank-session',
-    rank_version: 'v2', cell_view: { cell_selector: { outer_row: { items: [
-      { selector_item_id: 'all', show_name: '全部', is_selected: true,
-        sub_cell_selector: { outer_row: { items: [{ selector_item_id: 'hot', show_name: '热播榜', is_selected: true }] } } },
-    ] } }, cell_data: [{ video_data: [{ series_id: '7700000000000001', title: '短剧榜测试',
-      cover: 'https://example.com/cover.jpg', episode_cnt: 20, recommend_info: { rank: 1 },
-      rec_text_item: { RecommendText: '800万热度' } }] }] } }, 0);
+  const fixture = {
+    code: 0,
+    data: {
+      next_offset: 18, has_more: true, session_id: 'short-rank-session', rank_version: 'v2',
+      cell_view: {
+        cell_selector: { outer_row: { items: [{
+          selector_item_id: 'all', show_name: '全部', is_selected: true,
+          sub_cell_selector: { outer_row: { items: [{ selector_item_id: 'hot', show_name: '热播榜', is_selected: true }] } },
+        }] } },
+        cell_data: [{
+          video_data: [{
+            series_id: '7700000000000001', title: '短剧榜测试', cover: 'https://example.com/cover.jpg',
+            episode_cnt: 20, recommend_info: { rank: 1 }, rec_text_item: { RecommendText: '800万热度' },
+          }],
+        }],
+      },
+    },
+  };
+  const page = parser.parseShortRank(fixture, 0);
   assert.equal(page.contents[0].id, 'all');
   assert.equal(page.contents[0].boards[0].id, 'hot');
   assert.equal(page.items[0].seriesId, '7700000000000001');
@@ -201,7 +213,6 @@ test('短剧榜：内容目录、子榜单和短剧条目', () => {
   assert.equal(page.hasMore, true);
   assert.equal(page.sessionId, 'short-rank-session');
 });
-
 test('短剧筛选：独立解析筛选选项和内容分页', () => {
   const page = parser.parseShortFilter({ code: 0, data: {
     selector_rows: [{ type: 'genre', row_name: '类型', items: [{ selector_item_id: 'short_play', show_name: '短剧' }] }],
