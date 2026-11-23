@@ -2222,11 +2222,10 @@ function theaterCatalog(page, type, selected) {
     selection[field] = selected[field] === undefined ? [] : [selected[field]];
   }
   selection.genre = genre === "" ? [] : [genre];
-  const endpoint = "/reading/distribution/category/landpage/v1/";
+  const endpoint = paths.landpage;
   let panelRows = null;
   if (page === 1) {
-    const theaterIdentity = { version_code: "73532", manifest_version_code: "73532", update_version_code: "73532", pv_player: "73532", version_name: "7.3.5.32" };
-    const panel = appRequest("POST", endpoint, theaterIdentity, {
+    const panel = appRequest("POST", endpoint, null, {
       req_scene: scene, need_selector_panel: false, req_type: "only_panel",
     });
     const panelData = nested(panel, "data");
@@ -2242,7 +2241,7 @@ function theaterCatalog(page, type, selected) {
     session_id: state.sessionId,
     req_type: "only_content",
   };
-  const result = appRequest("POST", endpoint, theaterIdentity, payload);
+  const result = appRequest("POST", endpoint, null, payload);
   if (panelRows !== null) {
     const data = nested(result, "data");
     if (!isRecord(data)) throw new Error("红果剧场内容响应缺少 data");
@@ -4490,7 +4489,7 @@ function resolveAudioMedia(task) {
 }
 
 
-// 演员榜与演员作品：基于 HongGuoTV 自有 Kotlin 实现的接口行为独立移植。
+// 演员榜与演员作品接口：独立移植，按上游 JS 请求规范核对。
 // 演员榜 user_id 用于主页；actor_id_str 用于参演作品查询，两者不可混用。
 function actorNodes(value, output, depth) {
   if (depth > 12 || value === null || value === undefined) return;
