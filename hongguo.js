@@ -5225,6 +5225,122 @@ function listDanmaku(seriesId, episodeId, options) {
   return { items: page.items, cursor, hasMore: cursor !== "", total: page.total, startMs: page.startMs, nextMs: page.nextMs };
 }
 
+
+function discoverChannel(category) {
+  const key = category || "";
+  if (key === "" || key === "recommend") return { requestTab: "-1", responseTab: "16", bottomTab: "7", label: "推荐" };
+  if (key === "short_play" || key === "live") return { requestTab: "39", responseTab: "39", bottomTab: "7", label: "真人剧" };
+  if (key === "comic_series" || key === "motion") return { requestTab: "36", responseTab: "36", bottomTab: "7", label: "漫剧" };
+  throw new Error("发现频道暂不支持：" + key);
+}
+function discoverRows(value, label, out, seen, depth) {
+  if (depth > 18 || value === null || value === undefined) return;
+  if (Array.isArray(value)) { value.forEach(x => discoverRows(x, label, out, seen, depth + 1)); return; }
+  if (!isRecord(value)) return;
+  const rows = anyList(value.video_data);
+  for (const row of rows) {
+    const drama = dramaFromRow(row, label);
+    if (drama && !seen.has(drama.id)) { seen.add(drama.id); out.push(drama); }
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== "video_data") discoverRows(value[key], label, out, seen, depth + 1);
+  }
+}
+function discoverContinuation(tab, responseTab) {
+  const sessionId = mapString(tab, "session_id");
+  if (!sessionId) return null;
+  let fallback = null;
+  const walk = (value, depth) => {
+    if (depth > 16 || value === null || value === undefined) return null;
+    if (Array.isArray(value)) {
+      for (const item of value) { const found = walk(item, depth + 1); if (found) return found; }
+      return null;
+    }
+    if (!isRecord(value)) return null;
+    const cellId = mapString(value, "cell_id_str", "cell_id");
+    const showType = mapString(value, "show_type");
+    if (cellId && numericId(cellId) && showType && numericId(showType)) {
+      const next = { cellId, sessionId, showType, tabType: String(responseTab),
+        clientTemplate: mapString(tab, "client_template"), offset: 0 };
+      if (anyList(value.cell_data).length) return next;
+      if (!fallback) fallback = next;
+    }
+    for (const key of Object.keys(value)) {
+      const found = walk(value[key], depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(tab.cell_data, 0) || fallback;
+}
+function parseDiscoverTab(result, channel) {
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果发现页业务错误：" + code);
+  const tabs = anyList(nested(result, "data").tab_item);
+  const tab = tabs.find(x => mapString(x, "tab_type") === channel.responseTab);
+  if (!tab) throw new Error("红果发现页未返回指定频道");
+  const items = [], seen = new Set();
+  discoverRows(tab.cell_data, channel.label, items, seen, 0);
+  return { items, hasMore: tab.has_more === true, continuation: discoverContinuation(tab, channel.responseTab) };
+}
+function parseDiscoverCellChange(result, channel, cursor) {
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果发现分页业务错误：" + code);
+  const data = nested(result, "data"), items = [], seen = new Set();
+  discoverRows(data.cell_view, channel.label, items, seen, 0);
+  const nextOffset = parseInteger(mapString(data, "next_offset"));
+  const hasMore = data.has_more === true;
+  const sessionId = mapString(data, "session_id") || cursor.sessionId;
+  const next = hasMore && Number.isInteger(nextOffset) && nextOffset > cursor.offset
+    ? Object.assign({}, cursor, { offset: nextOffset, sessionId }) : null;
+  return { items, hasMore: hasMore && next !== null, cursor: next };
+}
+function discover(category, cursor) {
+  const channel = discoverChannel(category);
+  if (cursor !== undefined && cursor !== null) {
+    if (!isRecord(cursor) || !numericId(cursor.cellId) || !numericId(cursor.showType) ||
+        String(cursor.tabType) !== channel.responseTab || typeof cursor.sessionId !== "string" ||
+        !cursor.sessionId || !Number.isInteger(cursor.offset) || cursor.offset < 0) {
+      throw new Error("发现页游标无效，请重新加载");
+    }
+    const extra = { cell_id: cursor.cellId, offset: String(cursor.offset), limit: "20",
+      change_type: "0", tab_type: cursor.tabType, show_type: cursor.showType,
+      client_req_type: "2", session_id: cursor.sessionId, user_is_login: "0" };
+    if (cursor.clientTemplate) extra.client_template = cursor.clientTemplate;
+    return parseDiscoverCellChange(appRequest("GET", paths.bookmallCellChange, extra, null), channel, cursor);
+  }
+  const extra = { tab_type: channel.requestTab, offset: "0", client_req_type: "3",
+    bottom_tab_type: channel.bottomTab, bottom_tab_type_list: "7,0,1,2,3,4", user_is_login: "0" };
+  const result = appRequest("GET", paths.bookmallDiscover, extra, null);
+  const page = parseDiscoverTab(result, channel);
+  if (!page.continuation) return { items: page.items, hasMore: page.hasMore, cursor: null };
+  const first = parseDiscoverCellChange(appRequest("GET", paths.bookmallCellChange, {
+    cell_id: page.continuation.cellId, offset: "0", limit: "20", change_type: "0",
+    tab_type: page.continuation.tabType, show_type: page.continuation.showType,
+    client_req_type: "2", session_id: page.continuation.sessionId,
+    client_template: page.continuation.clientTemplate || "", user_is_login: "0",
+  }, null), channel, page.continuation);
+  const merged = page.items.slice(), ids = new Set(merged.map(x => x.id));
+  for (const item of first.items) if (!ids.has(item.id)) { ids.add(item.id); merged.push(item); }
+  return { items: merged, hasMore: first.hasMore || page.hasMore, cursor: first.cursor };
+}
+function discoverAll(category, maxPages) {
+  maxPages = maxPages === undefined ? 20 : maxPages;
+  if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 100) throw new Error("发现页数限制无效");
+  const items = [], seen = new Set(); let cursor = null, hasMore = true, pages = 0;
+  while (hasMore && pages < maxPages) {
+    const page = discover(category, cursor);
+    for (const item of anyList(page.items)) {
+      const key = item && (item.id || item.sourceId);
+      if (key && !seen.has(key)) { seen.add(key); items.push(item); }
+    }
+    cursor = page.cursor || null;
+    hasMore = page.hasMore === true && cursor !== null;
+    pages++;
+  }
+  return { items, pages, hasMore, cursor, warning: "" };
+}
+
 module.exports = {
   categories,
   validCategory,
