@@ -5006,7 +5006,7 @@ function getSeriesBatch(seriesIds) {
     const body = { series_id: chunk.join(","), dr_scene: "player",
       biz_param: { detail_page_version: 0, need_all_video_definition: false, need_mp4_align: false,
         source: 7, use_os_player: false, use_server_dns: false } };
-    const result = appRequest("POST", seriesBatchPath, null, body);
+    const result = appRequest("POST", seriesBatchPath, null, body, { baseUrl: distributionBaseUrl });
     output.push(...parseSeriesBatch(result));
   }
   const byId = new Map(output.map(x => [x.seriesId, x]));
@@ -5039,7 +5039,7 @@ function parseAlbum(result, albumId) {
 function getAlbum(albumId) {
   if (!numericId(albumId)) throw new Error("合集 ID 无效");
   const body = { album_id: albumId, biz_param: { video_platform: 3 }, need_video_detail_info: true, series_ids: [] };
-  return parseAlbum(appRequest("POST", albumPath, null, body), albumId);
+  return parseAlbum(appRequest("POST", albumPath, null, body, { baseUrl: distributionBaseUrl }), albumId);
 }
 function seriesRecommend(seriesId) {
   if (!numericId(seriesId)) throw new Error("短剧 ID 无效");
