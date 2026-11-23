@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson, parseSeriesBatch, parseAlbum, parseWorksTab, parsePersonWorks, parseCategoryLanding };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -324,5 +324,23 @@ test('演员作品：解析视频列表和服务端游标', () => {
   assert.equal(page.items[0].title, '演员参演作品');
   assert.equal(page.items[0].episodeCount, 24);
   assert.equal(page.cursor, 'next-cursor');
+  assert.equal(page.hasMore, true);
+});
+
+test('分类落地页：解析分类信息、筛选规则和书目分页', () => {
+  const page = parser.parseCategoryLanding({ code: 0, data: {
+    offset: 20, has_more: true,
+    category: { id: 12, name: '都市', description: '都市题材', book_num: 300 },
+    rule: { sort_by: [{ name: '最新', value: 'new' }], book_status: [{ name: '连载', value: '1' }] },
+    book_info: [{ book_id: '7700000000000012', book_name: '分类测试作品',
+      author: '作者甲', abstract: '作品简介', thumb_url: 'https://example.com/a.jpg',
+      category: '都市', word_number: 120000, score: '9.2' }],
+  } });
+  assert.equal(page.categoryId, '12');
+  assert.equal(page.categoryName, '都市');
+  assert.equal(page.filters.length, 2);
+  assert.equal(page.items[0].id, '7700000000000012');
+  assert.equal(page.items[0].words, 120000);
+  assert.equal(page.nextOffset, 20);
   assert.equal(page.hasMore, true);
 });
