@@ -50,3 +50,9 @@ ContentKey 已并入 resolvePlayback，不单独计数。以上共 27 个公开�
 ## 许可边界
 
 参考 SDK 的仓库免责声明明确禁止商业用途。本分支不复制其实现代码；以 RedGuoAPI 结构及 HongGuoTV 自有接口实现为基础独立移植。
+## 当前验证记录（2026-11-23）
+
+- `node --check hongguo.js`：通过。
+- `node --test scripts/hongguo-api.test.cjs`：4 项解析器测试通过。
+- GitHub Actions：[`45128923722`](https://github.com/xycvip/HongGuoTV/actions/runs/45128923722) 成功。
+- 本轮只完成演员榜和演员作品的解析器/参数层单元测试；尚未在真实宿主中执行网络请求，因此不能标记为真实接口验证通过。
