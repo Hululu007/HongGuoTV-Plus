@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking, parseTheaterFilters, parseTheaterPage, parseRankGroups, parseRankRows, parseActivityRanking, parseShortRank, parseShortFilter, parseSearchCues, parseHotSearch, parseNewReleases, parsePerson };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)), preserveIntegers: value => value } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -224,4 +224,53 @@ test('短剧筛选：独立解析筛选选项和内容分页', () => {
   assert.equal(page.nextOffset, 18);
   assert.equal(page.hasMore, true);
   assert.equal(page.sessionId, 'filter-session');
+});
+
+test('搜索提示：读取 data_v1 并去重', () => {
+  assert.deepEqual(Array.from(parser.parseSearchCues({ code: 0, data_v1: [
+    { text: '热搜甲' }, { text: '热搜乙' }, { text: '热搜甲' }, { text: '' },
+  ] })), ['热搜甲', '热搜乙']);
+});
+
+test('搜索页热搜：解析 lynx_data 内的猜你想搜和热搜榜', () => {
+  const lynx = JSON.stringify([{ video_data: [{ series_id: '7700000000000001', title: '猜你想搜剧' }],
+    cell_data: [{ cell_name: '短剧热搜榜', video_data: [{ series_id: '7700000000000002', title: '热搜剧' }] }] }]);
+  const parsed = parser.parseHotSearch({ code: 0, data: [{ lynx_data: lynx }] });
+  assert.equal(parsed.guesses[0].title, '猜你想搜剧');
+  assert.equal(parsed.boards[0].name, '短剧热搜榜');
+  assert.equal(parsed.boards[0].items[0].id, '7700000000000002');
+});
+
+test('上新日历：解析上线/预告作品、日期和分页', () => {
+  const page = parser.parseNewReleases({ code: 0, data: {
+    calendar_schema: { default_date: '20261123', date_list: ['20261123', '20261124'] },
+    subscribe_items: [
+      { is_online: true, item_id: '7700000000000003', name: '已上线剧', cover: 'https://example.com/a.jpg',
+        schedule_publish_time: 1795392000, rec_tags: [{ content: '热度高' }] },
+      { is_online: false, name: '预告剧', expected_rec_text: '即将上线',
+        subscribe_data: { series_id: '7700000000000004', title: '预告剧', episode_cnt: 16 } },
+    ],
+    next_offset: 20, has_more: true, session_id: 'release-session',
+  } });
+  assert.equal(page.date, '20261123');
+  assert.equal(page.items.length, 2);
+  assert.equal(page.items[0].id, '7700000000000003');
+  assert.equal(page.items[1].id, '7700000000000004');
+  assert.equal(page.hasMore, true);
+  assert.equal(page.sessionId, 'release-session');
+});
+
+test('演员主页：核对账号 ID、基础资料与关系数据', () => {
+  const person = parser.parsePerson({ code: 0, data: { ugc_user: {
+    user_id: '7100000000001301',
+    base_info: { user_name: '演员甲', description: '演员简介', user_avatar: 'https://example.com/avatar.jpg' },
+    user_relation: { fans_num: 12345, recv_digged_count: 67890 },
+    user_tag: { sub_title_list: [{ text: '代表作' }] },
+    user_expand: { sub_title_list: [{ text: '演员' }] },
+  } } }, '7100000000001301');
+  assert.equal(person.name, '演员甲');
+  assert.equal(person.followers, 12345);
+  assert.equal(person.likes, 67890);
+  assert.equal(person.tags[0], '代表作');
+  assert.equal(person.labels[0], '演员');
 });
