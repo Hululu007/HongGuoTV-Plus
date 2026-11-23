@@ -2129,6 +2129,140 @@ function tagPage(category, page) {
   return { items: dramas, hasMore: more };
 }
 
+
+const theaterFilterFields = ["category_dim_theme", "category_dim_role", "category_dim_epoch", "sort", "gender", "online_time", "creation_status"];
+
+function theaterScene(type) {
+  if (type === "comic_series") return "comic_series";
+  if (type === "ai_series") return "ai_series";
+  if (type === "short_play" || type === "") return "default";
+  throw new Error("剧场类型无效");
+}
+
+function theaterGenre(type) {
+  return type === "" ? "" : type;
+}
+
+function theaterSessionKey(type, selected) {
+  const normalized = {};
+  for (const key of theaterFilterFields) {
+    if (selected[key] !== undefined && selected[key] !== "") normalized[key] = String(selected[key]);
+  }
+  return "theaterSession:" + host.hexEncode(host.sha256(JSON.stringify([type, normalized])));
+}
+
+function parseTheaterFilters(rows) {
+  if (!Array.isArray(rows)) throw new Error("红果剧场未返回筛选面板");
+  const filters = [];
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const type = mapString(row, "type");
+    if (type === "") continue;
+    const label = firstNonEmpty(mapString(row, "row_name"), type);
+    const options = [];
+    const seen = new Set();
+    for (const item of anyList(row.items)) {
+      const id = mapString(item, "selector_item_id");
+      const name = mapString(item, "show_name");
+      if (id !== "" && name !== "" && !seen.has(id)) {
+        seen.add(id);
+        options.push({ id, label: name });
+      }
+    }
+    filters.push({ type, label, options });
+  }
+  if (filters.length === 0) throw new Error("红果剧场筛选面板为空");
+  return filters;
+}
+
+function parseTheaterPage(result, offset, page, previousFilters) {
+  if (!isRecord(result) || result.code !== 0) throw new Error("红果剧场接口业务状态异常");
+  const data = nested(result, "data");
+  if (!isRecord(data)) throw new Error("红果剧场响应缺少 data");
+  const filters = page === 1 ? parseTheaterFilters(data.selector_rows) : previousFilters;
+  if (!Array.isArray(filters) || filters.length === 0) throw new Error("红果剧场分页缺少筛选上下文");
+  const rows = data.video_data;
+  if (!Array.isArray(rows)) throw new Error("红果剧场未返回剧集列表");
+  const items = rows.map((row) => dramaFromRow(row, "剧场")).filter((item) => item !== null);
+  if (rows.length > 0 && items.length === 0) throw new Error("红果剧场未返回可识别的剧集");
+  const hasMore = data.has_more;
+  if (typeof hasMore !== "boolean") throw new Error("红果剧场分页标记无效");
+  let nextOffset = parseInteger(mapString(data, "next_offset"));
+  if (Number.isNaN(nextOffset)) nextOffset = offset + rows.length;
+  const sessionId = mapString(data, "session_id");
+  if (sessionId.length > 4096 || /[\r\n\x00]/.test(sessionId)) throw new Error("红果剧场分页会话无效");
+  if (hasMore && (nextOffset <= offset || items.length === 0 || sessionId === "")) {
+    throw new Error("红果剧场分页游标无效");
+  }
+  if (!hasMore && (nextOffset < offset || nextOffset > 1000000)) nextOffset = offset;
+  return { items, filters, hasMore, nextOffset, sessionId };
+}
+
+function theaterCatalog(page, type, selected) {
+  page = page === undefined ? 1 : page;
+  type = type === undefined || type === null ? "" : type;
+  selected = selected || {};
+  if (!Number.isInteger(page) || page < 1 || page > 100 || !isRecord(selected)) throw new Error("剧场分页参数无效");
+  theaterScene(type);
+  for (const key of Object.keys(selected)) {
+    if (!theaterFilterFields.includes(key) || typeof selected[key] !== "string" || selected[key].trim() === "") {
+      throw new Error("剧场筛选条件无效");
+    }
+  }
+  const key = theaterSessionKey(type, selected);
+  let state = cacheRead(key);
+  if (page === 1) state = { offset: 0, sessionId: "", filters: [], shown: [] };
+  if (!state || (page > 1 && (!Number.isInteger(state.page) || state.page !== page - 1))) {
+    throw new Error("剧场分页已失效，请从第一页重新加载");
+  }
+  const scene = theaterScene(type);
+  const genre = theaterGenre(type);
+  const selection = {};
+  for (const field of theaterFilterFields) {
+    selection[field] = selected[field] === undefined ? [] : [selected[field]];
+  }
+  selection.genre = genre === "" ? [] : [genre];
+  const endpoint = "/reading/distribution/category/landpage/v1/";
+  let panelRows = null;
+  if (page === 1) {
+    const panel = appRequest("POST", endpoint, null, {
+      req_scene: scene, need_selector_panel: false, req_type: "only_panel",
+    });
+    const panelData = nested(panel, "data");
+    panelRows = panelData.selector_rows;
+  }
+  const payload = {
+    filter_ids: state.shown.join(","),
+    req_scene: scene,
+    offset: state.offset,
+    limit: 18,
+    need_selector_panel: false,
+    select_items: selection,
+    session_id: state.sessionId,
+    req_type: "only_content",
+  };
+  const result = appRequest("POST", endpoint, null, payload);
+  if (panelRows !== null) {
+    const data = nested(result, "data");
+    if (!isRecord(data)) throw new Error("红果剧场内容响应缺少 data");
+    data.selector_rows = panelRows;
+  }
+  const parsed = parseTheaterPage(result, state.offset, page, state.filters);
+  const shown = state.shown.slice();
+  for (const item of parsed.items) {
+    const id = String(item.sourceId || item.id || "").replace(/^hongguo:/, "");
+    if (id !== "" && !shown.includes(id)) shown.push(id);
+  }
+  cacheWrite(key, {
+    page, offset: parsed.nextOffset, sessionId: parsed.sessionId,
+    filters: parsed.filters, shown: shown.slice(-500),
+  }, 30 * minuteMs);
+  return {
+    items: parsed.items, filters: parsed.filters, hasMore: parsed.hasMore,
+    nextOffset: parsed.hasMore ? parsed.nextOffset : null, sessionId: parsed.sessionId,
+  };
+}
+
 function chapterOf(seriesId, videoId, index) {
   return {
     id: host.chapterId(seriesId, videoId), source: host.source, title: "第" + index + "集",
@@ -4566,4 +4700,5 @@ module.exports = {
   restoreCatalogState,
   actorRanking,
   actorWorks,
+  theaterCatalog,
 };
