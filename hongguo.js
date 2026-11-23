@@ -3626,7 +3626,7 @@ function parseDanmaku(result, videoId, start, duration) {
   }
   const page = { episodeId: videoId, items: [], startMs: start, nextMs: Math.min(next, duration), total: 0, cursor: "", hasMore: data.has_more === true };
   const rawCursor = mapString(nested(data, "common_list_info"), "cursor");
-  if (rawCursor.length <= 8192) {
+  if (rawCursor.length <= 8192) {\n    page.cursor = rawCursor;
     try {
       const cursor = JSON.parse(rawCursor);
       if (isRecord(cursor) && Number.isInteger(cursor.danmaku_count) && cursor.danmaku_count >= 0) {
@@ -5219,7 +5219,7 @@ function listDanmaku(seriesId, episodeId, options) {
   let cursor = "";
   if (page.hasMore && page.nextMs > start && page.nextMs < duration && page.cursor) {
     const raw = host.utf8Encode(JSON.stringify({ episodeId, startMs: page.nextMs, durationMs: duration, serviceCursor: page.cursor }));
-    cursor = host.base64Encode(raw).replace(/=/g, "").replace(/\\+/g, "-").replace(/\\//g, "_");
+    cursor = host.base64Encode(raw).replace(/=/g, "").split("+").join("-").split("/").join("_");
   }
   return { items: page.items, cursor, hasMore: cursor !== "", total: page.total, startMs: page.startMs, nextMs: page.nextMs };
 }
