@@ -5209,6 +5209,24 @@ function parseCategoryLanding(result) {
     description: mapString(category, "description"), filters, items,
     hasMore: data.has_more === true, nextOffset: parseInteger(mapString(data, "offset")) || 0 };
 }
+function parseCategoryFront(result) {
+  const code = mapString(result, "code");
+  if (code && code !== "0") throw new Error("红果分类标签业务错误：" + code);
+  const config = nested(result, "data", "category_tab_config");
+  const names = anyList(config.tab_name_list), values = anyList(config.tab_type_list);
+  if (!Array.isArray(config.tab_type_list) || values.length === 0) throw new Error("红果分类未返回受众标签");
+  const tabs = values.map((value, index) => {
+    const tab = String(value);
+    return /^-?\\d+$/.test(tab) ? { name: typeof names[index] === "string" ? names[index] : "", value: tab } : null;
+  }).filter(Boolean);
+  if (!tabs.length) throw new Error("红果分类标签格式无效");
+  return { tabs, defaultTab: parseInteger(mapString(config, "default_tab")) || 0 };
+}
+function categoryFront(categoryId) {
+  if (!numericId(String(categoryId))) throw new Error("分类 ID 无效");
+  const extra = { category_id: String(categoryId), count: "20", offset: "0", user_is_login: "0" };
+  return parseCategoryFront(appRequest("GET", categoryFrontPath, extra, null, { baseUrl: distributionBaseUrl }));
+}
 function categoryLanding(categoryId, gender, filters, offset) {
   if (!numericId(String(categoryId))) throw new Error("分类 ID 无效");
   gender = gender || ""; filters = filters || {}; offset = offset || 0;
@@ -5428,5 +5446,6 @@ module.exports = {
   personWorks,
   resetDevice,
   categoryLanding,
+  categoryFront,
   listDanmaku,
 };
