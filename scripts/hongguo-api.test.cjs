@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse };';
+const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse, parseRanking };';
 const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id, hexDecode: value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16)) } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
@@ -55,4 +55,48 @@ test('演员作品：作品映射和累计列表分页', () => {
 test('演员作品：拒绝串用其他演员数据', () => {
   assert.throws(() => parser.parseActorWorksResponse({ code: 0, data: { works: {} } },
     '7100000000001401', 0, 20), /没有当前演员/);
+});
+
+test('四类官方动态榜单：综合、真人剧、漫剧、AI剧均按各自路由和 rankKey 解析', () => {
+  const boards = [
+    ['hongguo-hot', 'hot-drama', 'hongguo'],
+    ['hongguo-real', 'hot-real-drama', 'real'],
+    ['hongguo-comic', 'hot-comic-drama', 'comic'],
+    ['hongguo-ai', 'hot-ai-drama', 'ai'],
+  ];
+  for (const [id, path, upstreamKey] of boards) {
+    const route = 'rank_' + path + '/page';
+    const payload = {
+      isSuccess: true,
+      rankList: [{
+        id: '7700000000000001', seriesId: '7700000000000001', rank: 1,
+        title: '榜单测试短剧', heatText: '1200万热度', scoreText: '评分8.8',
+        description: '榜单解析测试', episodeCount: 24, cover: 'https://example.com/cover.jpg',
+        tags: ['都市', '逆袭'],
+      }],
+      pagination: { pageNum: 1, totalPages: 3 },
+    };
+    const html = '<script>window._ROUTER_DATA = ' + JSON.stringify({
+      loaderData: { [route]: { rankKey: upstreamKey, pageNum: 1, updatedText: '刚刚更新', content: payload } },
+    }) + ';</script>';
+    const result = parser.parseRanking(html, { path, upstreamKey }, 1);
+    assert.equal(result.items.length, 1, id);
+    assert.equal(result.items[0].rank, 1, id);
+    assert.equal(result.items[0].drama.sourceId, '7700000000000001', id);
+    assert.equal(result.items[0].drama.title, '榜单测试短剧', id);
+    assert.equal(result.items[0].metric, '1200万热度', id);
+    assert.equal(result.hasMore, true, id);
+    assert.equal(result.totalPages, 3, id);
+    assert.equal(result.updatedText, '刚刚更新', id);
+  }
+});
+
+test('动态榜单：拒绝榜单类型错配和分页错配', () => {
+  const route = 'rank_hot-ai-drama/page';
+  const payload = { isSuccess: true, rankList: [], pagination: { pageNum: 1, totalPages: 1 } };
+  const html = '<script>window._ROUTER_DATA = ' + JSON.stringify({
+    loaderData: { [route]: { rankKey: 'comic', pageNum: 1, content: payload } },
+  }) + ';</script>';
+  assert.throws(() => parser.parseRanking(html, { path: 'hot-ai-drama', upstreamKey: 'ai' }, 1));
+  assert.throws(() => parser.parseRanking(html, { path: 'hot-ai-drama', upstreamKey: 'comic' }, 2));
 });
