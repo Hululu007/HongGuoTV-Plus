@@ -351,8 +351,8 @@ test('弹幕分页：保留服务端游标、时间窗口和总量', () => {
       common: { group_id: '8800000000000001', status: '1', content: { text: '测试弹幕' } },
       expand: { offset_time: 12000 },
     } }],
-    common_list_info: { cursor: JSON.stringify({ danmaku_count: 321, start_offset_time: 0, end_offset_time: 30000 }) },
-    extra: { next_query_danmaku_list_time: 30000 }, has_more: true,
+    common_list_info: { cursor: JSON.stringify({ danmaku_count: 321, start_offset_time: 0, end_offset_time: 30000 }), has_more: true },
+    extra: { next_query_danmaku_list_time: 30000 },
   } }, '8800000000000001', 0, 60000);
   assert.equal(page.items[0].text, '测试弹幕');
   assert.equal(page.nextMs, 30000);
