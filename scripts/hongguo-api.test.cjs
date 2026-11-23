@@ -3,7 +3,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync('hongguo.js', 'utf8') + '\nmodule.exports.__test = { parseActorRankResponse, parseActorWorksResponse };';
-const sandbox = { module: { exports: {} }, exports: {} };
+const sandbox = { module: { exports: {} }, exports: {}, host: { source: 'hongguo', dramaId: id => 'hongguo:' + id } };
 vm.runInNewContext(source, sandbox, { filename: 'hongguo.js' });
 const parser = sandbox.module.exports.__test;
 
