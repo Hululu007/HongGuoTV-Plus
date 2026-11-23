@@ -56,3 +56,10 @@ ContentKey 已并入 resolvePlayback，不单独计数。以上共 27 个公开�
 - `node --test scripts/hongguo-api.test.cjs`：4 项解析器测试通过。
 - GitHub Actions：[`45128923722`](https://github.com/xycvip/HongGuoTV/actions/runs/45128923722) 成功。
 - 本轮只完成演员榜和演员作品的解析器/参数层单元测试；尚未在真实宿主中执行网络请求，因此不能标记为真实接口验证通过。
+
+## 第二批核对：动态短剧榜单
+
+- 已有实现核对：`rankingPage(boardId, page)` 使用官网榜单页面，不是把四个榜单合并成一个固定列表。
+- 已核对四个榜单路由及上游类型：综合热播 `hot-drama/hongguo`、真人剧 `hot-real-drama/real`、漫剧 `hot-comic-drama/comic`、AI剧 `hot-ai-drama/ai`。
+- 本批补充四类榜单解析、排名、热度、总页数、更新时间，以及榜单类型/页码错配测试。
+- 这四个榜单是 HongGuoTV 现有网页榜单链路；不能据此声称已经移植了 SDK 的 `rankGroups`、`rankRows` 或活动榜单 `ranking` App 接口，它们仍单独待移植。
