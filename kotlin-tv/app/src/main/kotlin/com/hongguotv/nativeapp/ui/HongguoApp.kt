@@ -88,6 +88,8 @@ fun HongguoApp(vm: AppViewModel) {
     val context = LocalContext.current
     val apiStatus by vm.apiStatus.collectAsStateWithLifecycle()
     val update by vm.update.collectAsStateWithLifecycle()
+    // 启动选剧池：第一页快照先起播，剩余页由 VM 后台补齐后这里变长。
+    val filledStartupCandidates by vm.startupCandidates.collectAsStateWithLifecycle()
     val snapshot = remember(state.library.version, state.settingsRevision) { runCatching { vm.settingsSnapshot() }.getOrNull() }
 
     // 全新安装没有内置脚本：先下载再进主界面，避免空门面渲染出一堆错误态。
@@ -232,7 +234,12 @@ fun HongguoApp(vm: AppViewModel) {
         val index = pendingStartupSwitch ?: return@LaunchedEffect
         pendingStartupSwitch = null
         val player = route as? Route.Player ?: return@LaunchedEffect
-        val next = player.startupCandidates.getOrNull(index) ?: return@LaunchedEffect
+        // 切剧池用后台补齐后的列表：启动只等了第一页，后续页稍后到达，
+        // 这里若仍读 Route 里的首屏快照（只有第一页的 2 部），按到第 3 部就会落空。
+        val pool = if (player.startupCandidates.isNotEmpty()) {
+            filledStartupCandidates.ifEmpty { player.startupCandidates }
+        } else player.startupCandidates
+        val next = pool.getOrNull(index) ?: return@LaunchedEffect
         if (next.id == player.series.id) return@LaunchedEffect
         // 候选剧自带 feed 直出的分集，零网络秒切；不做 detail 兜底。
         val episodes = next.episodes
@@ -241,7 +248,7 @@ fun HongguoApp(vm: AppViewModel) {
                 series = next,
                 episodes = episodes,
                 episodeIndex = 0,
-                startupCandidates = player.startupCandidates,
+                startupCandidates = pool,
                 startupIndex = index,
             )
         }
@@ -494,7 +501,9 @@ fun HongguoApp(vm: AppViewModel) {
                     onLoadMore = vm::loadMoreSearch,
                     onClearHistory = vm::clearSearchHistory,
                     onClear = vm::clearSearch,
-                    onHistory = { q, type -> vm.submitSearch(q, type) },
+                    // 最近搜索只保留纯关键词，点击统一走综合搜索：当初综合搜人名被强制记成短剧，
+                    // 若带上 type 回去就会退化成只搜短剧而搜不到演员名。
+                    onHistory = { q -> vm.submitSearch(q, null) },
                     onDetail = { series -> vm.openDetail(series); route = Route.Detail(series.id, series) },
                     onBack = { route = Route.Main },
                 )
@@ -640,12 +649,20 @@ private fun PlayerRoute(
     onSwitchSeries: (Int) -> Unit,
 ) {
     val sleepState by vm.sleepState.collectAsStateWithLifecycle()
+    // 启动选剧池：首屏是第 1 页快照（已够起播），后续页在 VM 后台补齐后这里会跟着变长。
+    // 这样冷启动不必等 5 页 feed 拉齐才放行，切剧列表稍后自动丰富。
+    val filledCandidates by vm.startupCandidates.collectAsStateWithLifecycle()
+    val effectiveCandidates = if (route.startupCandidates.isNotEmpty()) {
+        filledCandidates.ifEmpty { route.startupCandidates }
+    } else route.startupCandidates
     val session = remember(route.series.id) {
         PlayerSession(
             context = vm.getApplication(),
             repository = vm.repository,
             library = vm.library,
             extras = vm.extras,
+            // 退出播放节点上报进度到云端（心跳不触发），换设备续播更及时。
+            onProgressReport = vm::reportPlaybackProgress,
             initialSeries = route.series,
             initialEpisodes = route.episodes,
             initialIndex = route.episodeIndex,
@@ -678,7 +695,7 @@ private fun PlayerRoute(
         settings = remember { vm.settingsSnapshot() },
         onBack = onBack,
         clock = clock,
-        startupCandidates = route.startupCandidates,
+        startupCandidates = effectiveCandidates,
         startupIndex = route.startupIndex,
         onSwitchSeries = onSwitchSeries,
         sleepState = sleepState,
@@ -787,9 +804,8 @@ private fun MainTabContent(
             // 片单页的「继续观看」与首页「接着看」同一行为：直接续播，不进详情页。
             onResume = { progress -> onResume(progress.series) },
             onRemoveHistory = vm::removeHistory,
-            onClearHistory = vm::clearHistory,
             onToggleFavorite = { vm.toggleFavorite(it) },
-            onToggleLater = { vm.toggleLater(it) },
+            onRemoveReservation = vm::removeReservation,
             onGoTheater = { onTab(Tab.THEATER) },
             version = state.library.version,
             initialTab = libraryTarget,
@@ -828,6 +844,7 @@ private fun MainTabContent(
             onDetail = onDetail,
             onResume = { series -> onResume(series) },
             onToggleSync = { enabled, mode -> vm.setSyncEnabled(enabled, mode) },
+            onSyncNow = vm::runSync,
             entryFocus = accountEntry,
             upFocus = upFocus,
         )

@@ -80,6 +80,11 @@ class PlayerSession(
     private val repository: ContentRepository,
     private val library: Library,
     private val extras: PlaybackExtras,
+    /**
+     * 退出播放节点（暂停/切后台/播完/切集/离开）的进度上报回调；心跳不触发。
+     * 本地进度已由 [save] 落盘，这里只做云端上行，避免每 5 秒心跳都起一个 JS Runtime。
+     */
+    private val onProgressReport: ((com.hongguotv.core.BackupProgress) -> Unit)? = null,
     initialSeries: Series,
     initialEpisodes: List<String>,
     initialIndex: Int,
@@ -501,13 +506,13 @@ class PlayerSession(
                     if (library.autoNext && queuedAppended && nextMediaIndex < owner.mediaItemCount &&
                         owner.getMediaItemAt(nextMediaIndex).mediaId == episodes.getOrNull(index + 1)
                     ) {
-                        save(completed = true)
+                        save(completed = true, report = true)
                         completedIndex = index
                         owner.seekToNextMediaItem()
                         return
                     }
                     ready = false
-                    save(completed = true)
+                    save(completed = true, report = true)
                     completedIndex = index
                     playing = false
                     // playlist 已包含下一集时由 Media3 自己过渡，不能再手动 prepare(index+1)。
@@ -538,7 +543,7 @@ class PlayerSession(
             if (newIndex < 0 || newIndex == index) return
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && index in episodes.indices) {
                 // AUTO transition 表示当前集自然播完；先保存完播，避免下一集开始后旧集仍未完成。
-                save(completed = true)
+                save(completed = true, report = true)
                 completedIndex = index
             }
             applyEpisodeTransition(newIndex)
@@ -2271,8 +2276,8 @@ class PlayerSession(
         }
         if (exo.isPlaying) {
             exo.pause()
-            // 暂停就落一次盘：用户停在这里切走/息屏，记录也不会丢。
-            save(completed = false)
+            // 暂停就落一次盘：用户停在这里切走/息屏，记录也不会丢；同时上报云端进度。
+            save(completed = false, report = true)
         } else exo.play()
     }
 
@@ -2296,8 +2301,8 @@ class PlayerSession(
         resumeOnForeground = playing
         if (resumeOnForeground) {
             runCatching { player?.pause() }
-            // 暂停即落盘：切后台/息屏时进度不丢。
-            save(completed = false)
+            // 暂停即落盘：切后台/息屏时进度不丢；同时上报云端进度。
+            save(completed = false, report = true)
         }
         // 备用播放器本就 playWhenReady=false，这里再兜底一次，避免后台偷偷解码。
         runCatching { standbyPlayer?.playWhenReady = false }
@@ -2488,25 +2493,29 @@ class PlayerSession(
      */
     private fun saveLeavingEpisode(nextIndex: Int = -1) {
         if (nextIndex != index && index == completedIndex) return
-        save(completed = false)
+        // 离开当前集/退出播放：落盘并把这份进度上报云端。
+        save(completed = false, report = true)
     }
 
-    fun save(completed: Boolean) {
+    /**
+     * 落盘当前进度。[report] 为 true 时额外把这份进度上报云端。
+     * 心跳（每 5 秒）走默认 false，只落本地；暂停/切后台/播完/切集/离开这些退出节点传 true，
+     * 让云端进度在用户停止观看时即时更新，又不必每 5 秒起一个 JS Runtime。
+     */
+    fun save(completed: Boolean, report: Boolean = false) {
         if (episodes.isEmpty()) return
         if (position <= 0 && !completed) return
-        runCatching {
-            library.save(
-                com.hongguotv.core.BackupProgress(
-                    series = series,
-                    episodeId = currentEpisodeId,
-                    episodeIndex = index,
-                    position = if (completed) 0L else position,
-                    duration = duration,
-                    completed = completed,
-                    updatedAt = System.currentTimeMillis(),
-                ),
-            )
-        }
+        val progress = com.hongguotv.core.BackupProgress(
+            series = series,
+            episodeId = currentEpisodeId,
+            episodeIndex = index,
+            position = if (completed) 0L else position,
+            duration = duration,
+            completed = completed,
+            updatedAt = System.currentTimeMillis(),
+        )
+        runCatching { library.save(progress) }
+        if (report) onProgressReport?.invoke(progress)
     }
 
     fun release() {

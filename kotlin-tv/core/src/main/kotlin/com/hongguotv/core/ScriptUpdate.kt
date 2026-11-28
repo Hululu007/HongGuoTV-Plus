@@ -54,7 +54,10 @@ enum class ScriptChannel(
 
         const val MANIFEST_PATH = "dist/index.json"
         const val SCRIPT_PATH = "dist/hongguoTV/HongGuoTV.js"
-        const val PACKAGE_NAME = "com.x.hongguotv.bate"
+        /** 正式版包名；与测试版包名一并放行，兼容两种清单。 */
+        const val PACKAGE_NAME = "com.x.hongguotv"
+        /** 测试版包名；当前 CI 清单使用此包名，历史清单也沿用。 */
+        const val LEGACY_PACKAGE_NAME = "com.x.hongguotv.bate"
 
         /** 竞速顺序：国内可达性优先，API 放最后（匿名易 403）。 */
         val ORDER: List<ScriptChannel> =
@@ -78,7 +81,9 @@ data class ScriptManifest(
         fun parse(raw: String): ScriptManifest {
             val root = JSONObject(raw)
             require(root.optInt("schema") == 1) { "清单格式不支持" }
-            require(root.optString("packageName") == ScriptChannel.PACKAGE_NAME) { "清单与当前应用不匹配" }
+            val packageName = root.optString("packageName")
+            require(packageName == ScriptChannel.PACKAGE_NAME ||
+                packageName == ScriptChannel.LEGACY_PACKAGE_NAME) { "清单与当前应用不匹配" }
             val script = root.optJSONObject("script") ?: throw IllegalArgumentException("清单缺少 script")
             val path = script.optString("path")
             val size = script.optLong("size")

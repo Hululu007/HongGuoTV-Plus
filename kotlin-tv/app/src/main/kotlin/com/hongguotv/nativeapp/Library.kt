@@ -200,7 +200,10 @@ class Library(context: Context) {
         val season = if (it.hasNewSeason) "《${it.newSeasonTitle ?: "新季"}》已上线" else ""
         val episodes = if (it.added > 0) "新增 ${it.added} 集 · 更新至 ${it.total} 集" else "更新至 ${it.total} 集"
         listOf(season, episodes).filter { it.isNotEmpty() }.joinToString(" · ")
-    } ?: "尚未检查更新"
+    } ?: ""
+    // 云端收藏没有本地「更新检查」概念，旧版这里返回「尚未检查更新」占位文案，
+    // 且 subtitle 非空导致 Media.kt 不会回退到 tags，于是每张云端收藏卡下方都挂着
+    // 一句像故障的「尚未检查更新」。无更新记录时返回空串，副标题行自然不渲染。
     fun toggle(series: Series) = state().toggle(series).also { persist("favorites", "favoriteUpdates") }
     fun toggleLater(series: Series) = state().toggleLater(series).also { persist("later") }
     fun save(progress: WatchProgress) { if (state().save(progress)) persist("progress") }

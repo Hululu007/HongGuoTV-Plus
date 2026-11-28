@@ -234,7 +234,7 @@ class RenderPreviewTest {
         render("05-search") {
             SearchScreen(
                 state = state, onQuery = {}, onSubmit = {}, onType = {}, onKeyboard = {}, onLoadMore = {},
-                onClearHistory = {}, onClear = {}, onHistory = { _, _ -> }, onDetail = {}, onBack = {},
+                onClearHistory = {}, onClear = {}, onHistory = { _ -> }, onDetail = {}, onBack = {},
             )
         }
     }

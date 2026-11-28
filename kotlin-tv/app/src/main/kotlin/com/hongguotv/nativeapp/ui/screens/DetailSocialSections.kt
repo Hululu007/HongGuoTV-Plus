@@ -79,11 +79,11 @@ import com.hongguotv.nativeapp.ui.theme.d
 import com.hongguotv.nativeapp.ui.theme.ui
 
 /**
- * 发布作者弹窗：详情页「作者信息」胶囊打开。
+ * 出品方弹窗：详情页「出品方」胶囊打开。
  *
- * 作者身份卡在上、TA 的作品网格在下；返回键关闭，焦点回到胶囊。
+ * 出品方身份卡在上、出品作品网格在下；返回键关闭，焦点回到胶囊。
  * 与演职员弹窗同一套深色卡片 + 顶栏，切剧时由上层重置 [CreatorState]，
- * 不会出现新详情继承旧作者的情况。
+ * 不会出现新详情继承旧出品方的情况。
  */
 @Composable
 fun CreatorSheet(
@@ -135,14 +135,14 @@ fun CreatorSheet(
                     .border(d(1f), Color(0x24FFFFFF), RoundedCornerShape(d(28)))
                     .padding(horizontal = d(34), vertical = d(28)),
             ) {
-                SheetTopBar(title = "作者信息", onClose = onClose, closeFocus = closeFocus)
+                SheetTopBar(title = "出品方", onClose = onClose, closeFocus = closeFocus)
                 Spacer(Modifier.height(d(22)))
 
                 val creator = state.creator
                 if (creator == null) {
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        if (state.loading) LoadingState(label = "正在加载作者信息")
-                        else EmptyState("暂无作者信息", "这部剧暂时没有收录到发布作者。")
+                        if (state.loading) LoadingState(label = "正在加载出品方")
+                        else EmptyState("暂无出品方", "这部剧暂时没有收录到出品方。")
                     }
                 } else {
                     CreatorIdentityCard(
@@ -153,7 +153,7 @@ fun CreatorSheet(
                     Spacer(Modifier.height(d(20)))
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
-                            "TA 的作品",
+                            "出品作品",
                             style = MaterialTheme.typography.headlineSmall,
                             color = Paper.Primary,
                             fontWeight = FontWeight.SemiBold,
@@ -176,7 +176,7 @@ fun CreatorSheet(
                                 ErrorState(state.error, onLoadMoreWorks)
 
                             state.works.isEmpty() ->
-                                EmptyState("暂无作品", "这位作者暂时没有收录到的作品。")
+                                EmptyState("暂无作品", "该出品方暂时没有收录到的作品。")
 
                             else -> LazyVerticalGrid(
                                 columns = GridCells.Fixed(columns),
@@ -359,7 +359,7 @@ private fun SheetTopBar(
     }
 }
 
-/** 作者身份卡：头像 / 昵称 / 作品数 / 关注按钮。 */
+/** 出品方身份卡：头像 / 昵称 / 作品数 / 关注按钮。 */
 @Composable
 private fun CreatorIdentityCard(
     creator: Creator,
@@ -392,12 +392,12 @@ private fun CreatorIdentityCard(
                 .size(d(72))
                 .clip(CircleShape)
                 .border(d(1.6f), Gold.Deep, CircleShape),
-            fallbackTitle = creator.name.take(1).ifBlank { "作" },
+            fallbackTitle = creator.name.take(1).ifBlank { "出" },
         )
         Spacer(Modifier.width(d(16)))
         Column(Modifier.weight(1f)) {
             Text(
-                creator.name.ifBlank { "红果作者" },
+                creator.name.ifBlank { "出品方" },
                 style = MaterialTheme.typography.titleMedium,
                 color = Paper.Pure,
                 fontWeight = FontWeight.SemiBold,
@@ -407,7 +407,7 @@ private fun CreatorIdentityCard(
             Spacer(Modifier.height(d(4)))
             val meta = buildList {
                 if (creator.worksCount > 0) add("${creator.worksCount} 部作品")
-                add(if (creator.relativeType == 3) "作者本人" else "关联创作者")
+                add("出品方")
             }.joinToString(" · ")
             Text(meta, style = MaterialTheme.typography.labelMedium, color = Paper.Secondary, maxLines = 1)
             if (creator.description.isNotBlank()) {

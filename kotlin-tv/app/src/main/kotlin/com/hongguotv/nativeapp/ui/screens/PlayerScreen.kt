@@ -1816,7 +1816,7 @@ private fun PersistentProgress(
     Box(
         modifier
             .fillMaxWidth()
-            .height(d(1.5f))
+            .height(d(1f))
             .background(Color(0x2EFFFFFF)),
     ) {
         Box(

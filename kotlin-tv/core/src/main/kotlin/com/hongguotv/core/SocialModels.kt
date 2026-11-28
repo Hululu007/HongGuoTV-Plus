@@ -10,11 +10,11 @@ package com.hongguotv.core
  */
 
 /**
- * 发布作者（红果里的创作者 / 达人号）。
+ * 出品方（红果 main_creator_user_list 里的 group_type=出品方 账号）。
  *
  * [id] 为纯数字用户编号，是 creatorProfile / creatorWorks 的入参；
- * [relativeType] 本应用口径：3 = 发布作者本人（主创作者 / 发布方 / 制作方）。
- * 接口里的热门演职员（演员）已在热更新脚本侧排除，不会进入作者列表；
+ * [name] 即官方展示的出品方名（兔火AI剧场 / 光宇出品 / 梦绘星界）。
+ * [relativeType] 本应用口径：3 = 出品方；热门演职员（演员）已在脚本侧排除，不会进入列表。
  * [following]/[canFollow] 仅在带登录态时才有意义，匿名调用时为 null/false。
  */
 data class Creator(

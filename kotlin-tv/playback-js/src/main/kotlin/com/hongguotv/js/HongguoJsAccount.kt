@@ -88,29 +88,27 @@ class HongguoJsAccount(
     }
 
     override fun profile(credentials: AccountCredentials): CloudProfile {
-        val direct = runCatching {
-            val data = call("profile", JSONObject(), credentials)
-            val id = data.optString("id")
-            if (id.isBlank()) {
-                null
-            } else {
-                CloudProfile(
-                    id = id,
-                    nickname = data.optString("nickname").ifBlank { "红果用户" },
-                    // 头像与剧集封面走同一套归一化：脚本可能下发 //p3-... 或 .heic，
-                    // TV 盒子解不出来就是「头像空白」，这里统一修好。
-                    avatarUrl = ImageUrls.normalize(data.optString("avatar")),
-                )
+        // 对齐权威 CloudAccount.profile：账号身份与展示资料都来自 /reading/user/info/v1/，
+        // 脚本已按 ProfileRules 归一出 nickname/avatar。profile 失败绝不能静默换成 webInfo——
+        // webInfo 的 id 不是账号身份，换源会造成「登录瞬间对、几秒后错」和错账号缓存。
+        val data = call("profile", JSONObject(), credentials)
+        val id = data.optString("id")
+        if (id.isBlank()) throw IOException("账号资料未返回有效身份，请重新登录")
+        var nickname = data.optString("nickname").trim()
+        var avatarUrl = ImageUrls.normalize(data.optString("avatar"))
+        // 权威语义：仅当 App 资料 nickName/头像为空时，才用官网资料补齐展示（不影响身份）。
+        // 官网接口对手机号登录可能不可用，补齐失败一律保留 App 资料原值，绝不清空。
+        if (nickname.isBlank() || avatarUrl.isBlank()) {
+            val website = runCatching { call("webInfo", JSONObject(), credentials) }.getOrNull()
+            if (website != null) {
+                if (nickname.isBlank()) nickname = website.optString("nickname").trim()
+                if (avatarUrl.isBlank()) avatarUrl = ImageUrls.normalize(website.optString("avatar"))
             }
-        }.getOrNull()
-        if (direct != null) return direct
-        // 官方资料接口偶尔改结构（id 字段换名即整条失败）。webInfo 同样返回昵称/头像，
-        // 且登录态有效时必定可用——宁可多一次请求，也不要让账号页只剩「红果用户 + 首字」。
-        val info = call("webInfo", JSONObject(), credentials)
+        }
         return CloudProfile(
-            id = info.optString("id"),
-            nickname = info.optString("nickname").ifBlank { "红果用户" },
-            avatarUrl = ImageUrls.normalize(info.optString("avatar")),
+            id = id,
+            nickname = nickname.ifBlank { "红果用户" },
+            avatarUrl = avatarUrl,
         )
     }
 
@@ -305,6 +303,20 @@ class HongguoJsAccount(
             lastCredentials = lastCredentials.copy(cookie = cookie)
         }
         data.optString("token").takeIf { it.isNotBlank() }?.let { currentToken = it }
+        // 对齐权威：后续 /reading/* 请求必须复用登录时那一台设备，不能每次临时注册新设备
+        // （否则账号资料/收藏/历史可能被判为异常设备而下发默认昵称或空数据）。
+        // 脚本在 verify/webInfo 成功后回传 _device = {"device":..,"installId":..}。
+        val deviceRaw = data.optString("_device")
+        if (deviceRaw.isNotBlank()) {
+            runCatching { JSONObject(deviceRaw) }.getOrNull()?.let { d ->
+                val deviceId = d.optString("device").ifBlank { d.optString("deviceId") }
+                val installId = d.optString("installId").ifBlank { d.optString("iid") }
+                lastCredentials = lastCredentials.copy(
+                    deviceId = deviceId.ifBlank { lastCredentials.deviceId },
+                    installId = installId.ifBlank { lastCredentials.installId },
+                )
+            }
+        }
     }
 
     private fun maskMobile(number: String): String {
@@ -379,7 +391,10 @@ class HongguoJsAccount(
         return Series(
             id = id,
             title = optString("title"),
-            cover = optString("cover"),
+            // 云端封面与其它图片字段一样走归一化：脚本可能下发 novel-pic/{hash}、.heic
+            // 或 //协议相对地址，TV 盒子解不出来就是「历史/收藏没有海报」。normalize 幂等，
+            // 已是合法 URL 的原样返回，不会破坏脚本已补好的封面。
+            cover = ImageUrls.normalize(optString("cover")),
             description = optString("description"),
             badge = if (optInt("episodes") > 0) "全 ${optInt("episodes")} 集" else "",
         )

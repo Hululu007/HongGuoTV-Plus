@@ -9,52 +9,42 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.ContentType
 import com.hongguotv.core.Series
-import com.hongguotv.nativeapp.ui.components.CornerBadge
 import com.hongguotv.nativeapp.ui.components.EmptyState
-import com.hongguotv.nativeapp.ui.components.FocusSurface
 import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.SelectChip
-import com.hongguotv.nativeapp.ui.components.SmartImage
-import com.hongguotv.nativeapp.ui.components.ThinProgress
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.data.LibraryState
 import com.hongguotv.nativeapp.ui.theme.Gold
-import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
 import com.hongguotv.nativeapp.ui.theme.d
@@ -70,7 +60,8 @@ enum class LibraryTab(val label: String) {
 /** 各分区的二级筛选，独立于主 Tab，切分区时各自保留。 */
 enum class HistoryFilter(val label: String) { ALL("全部"), UNFINISHED("未看完"), FINISHED("已看完") }
 enum class FavoriteFilter(val label: String) { ALL("全部"), REAL("真人剧"), COMIC("漫剧"), AI("AI剧") }
-enum class ReservationFilter(val label: String) { ALL("全部"), UPCOMING("未上线"), ONLINE("已上线") }
+// 已上线排在前：用户最关心能立即观看的预约；数量在 chip 上动态显示。
+enum class ReservationFilter(val label: String) { ALL("全部"), ONLINE("已上线"), UPCOMING("未上线") }
 
 @Composable
 fun LibraryScreen(
@@ -78,9 +69,8 @@ fun LibraryScreen(
     onDetail: (Series) -> Unit,
     onResume: (BackupProgress) -> Unit,
     onRemoveHistory: (String) -> Unit,
-    onClearHistory: () -> Unit,
     onToggleFavorite: (Series) -> Unit,
-    onToggleLater: (Series) -> Unit,
+    onRemoveReservation: (Series) -> Unit,
     onGoTheater: () -> Unit,
     version: Int,
     modifier: Modifier = Modifier,
@@ -93,7 +83,10 @@ fun LibraryScreen(
     // 「观看历史」排在前且为默认入口：进入追剧页先看历史。
     // 计数/落点全部按枚举类型判断，避免依赖顺序；entryFocus 也绑到历史标签。
     val historyIndex = LibraryTab.entries.indexOf(LibraryTab.HISTORY)
-    var tab by remember(version) { mutableIntStateOf(historyIndex) }
+    // 分区是页面内导航状态，不能跟数据 version 绑定：进入本页时父级会 refreshLibraryState()
+    // 使 version+1，若用 remember(version) 会把 initialTab 刚定位好的分区重置回历史，
+    // 导致从账号中心点「我的收藏 / 我的预约」却总落在「观看历史」。
+    var tab by remember { mutableIntStateOf(historyIndex) }
     // 账号中心指定分区：覆盖当前选择并立刻回报已消费，防止切换回来时重复生效。
     LaunchedEffect(initialTab) {
         if (initialTab != null) {
@@ -105,6 +98,13 @@ fun LibraryScreen(
     val favorites = state.favorites
     val history = state.history
     val reservations = state.reservations
+    // 多选删除（三个分区通用）：菜单键进入/退出，勾选 id 集合。切分区自动退出，避免勾选串区。
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(tab) {
+        selectMode = false
+        selectedIds = emptySet()
+    }
     // 二级筛选状态：每个分区独立记住，切走再回来不用重选。
     var historyFilter by remember(version) { mutableIntStateOf(HistoryFilter.entries.indexOf(HistoryFilter.ALL)) }
     var favoriteFilter by remember(version) { mutableIntStateOf(FavoriteFilter.entries.indexOf(FavoriteFilter.ALL)) }
@@ -124,14 +124,50 @@ fun LibraryScreen(
     }
     val shownReservations = when (ReservationFilter.entries[reservationFilter.coerceIn(0, ReservationFilter.entries.lastIndex)]) {
         ReservationFilter.ALL -> reservations
-        ReservationFilter.UPCOMING -> reservations.filterNot { it.online }
         ReservationFilter.ONLINE -> reservations.filter { it.online }
+        ReservationFilter.UPCOMING -> reservations.filterNot { it.online }
+    }
+    // 预约筛选 chip 的数量：已上线 / 未上线分列，与「已上线优先」的顺序对应。
+    val onlineCount = reservations.count { it.online }
+    val upcomingCount = reservations.size - onlineCount
+
+    // 多选删除的三个分区通用数据：当前可见项 id、单项删除动作。
+    val visibleIds: List<String> = when (current) {
+        LibraryTab.HISTORY -> shownHistory.map { it.series.id }
+        LibraryTab.FAVORITES -> shownFavorites.map { it.id }
+        LibraryTab.RESERVATIONS -> shownReservations.map { it.series.id }
+    }
+    val removeOne: (String) -> Unit = when (current) {
+        LibraryTab.HISTORY -> { id -> onRemoveHistory(id) }
+        // 收藏用 toggle：只对当前未勾选集合里的项取消（toggle 会增删，需确保是"删"）。
+        LibraryTab.FAVORITES -> { id -> shownFavorites.firstOrNull { it.id == id }?.let { onToggleFavorite(it) } }
+        LibraryTab.RESERVATIONS -> { id -> shownReservations.firstOrNull { it.series.id == id }?.let { onRemoveReservation(it.series) } }
     }
 
     Box(modifier.fillMaxSize()) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(if (ui.compact) 5 else 6),
-            modifier = Modifier.fillMaxSize().focusGroup().focusRestorer(),
+            modifier = Modifier
+                .fillMaxSize()
+                .focusGroup()
+                .focusRestorer()
+                // 菜单键（TV 遥控器）在三个分区统一切换多选模式。列表为空时无意义，不拦截。
+                .onPreviewKeyEvent { event ->
+                    val hasItems = when (current) {
+                        LibraryTab.HISTORY -> shownHistory.isNotEmpty()
+                        LibraryTab.FAVORITES -> shownFavorites.isNotEmpty()
+                        LibraryTab.RESERVATIONS -> shownReservations.isNotEmpty()
+                    }
+                    if (!hasItems || event.type != KeyEventType.KeyDown) {
+                        false
+                    } else if (event.nativeKeyEvent.keyCode == android.view.KeyEvent.KEYCODE_MENU) {
+                        selectMode = !selectMode
+                        selectedIds = emptySet()
+                        true
+                    } else {
+                        false
+                    }
+                },
             contentPadding = PaddingValues(start = ui.gutter, end = ui.gutter, top = d(96), bottom = d(60)),
             horizontalArrangement = Arrangement.spacedBy(d(16)),
             verticalArrangement = Arrangement.spacedBy(d(24)),
@@ -149,8 +185,31 @@ fun LibraryScreen(
                             )
                         }
                         Spacer(Modifier.weight(1f))
-                        if (current == LibraryTab.HISTORY && history.isNotEmpty()) {
-                            TvButton("清空历史", onClearHistory, tone = ButtonTone.Ghost)
+                        // 三个分区通用：菜单键唤出「全选 / 删除(N)」。
+                        // 收藏/预约的清空分别走详情页取消预约、toggle 收藏，不复用设置页的清空历史。
+                        if (selectMode && visibleIds.isNotEmpty()) {
+                            TvButton(
+                                if (selectedIds.size == visibleIds.size) "取消全选" else "全选",
+                                {
+                                    selectedIds = if (selectedIds.size == visibleIds.size) {
+                                        emptySet()
+                                    } else {
+                                        visibleIds.toSet()
+                                    }
+                                },
+                                tone = ButtonTone.Ghost,
+                            )
+                            Spacer(Modifier.width(d(10)))
+                            TvButton(
+                                "删除 (${selectedIds.size})",
+                                {
+                                    selectedIds.forEach(removeOne)
+                                    selectedIds = emptySet()
+                                    selectMode = false
+                                },
+                                tone = ButtonTone.Ghost,
+                                enabled = selectedIds.isNotEmpty(),
+                            )
                         }
                     }
                     Spacer(Modifier.height(d(16)))
@@ -193,8 +252,14 @@ fun LibraryScreen(
                                 )
                             }
                             LibraryTab.RESERVATIONS -> ReservationFilter.entries.forEachIndexed { index, f ->
+                                // 已上线 / 未上线 chip 带数量，如「已上线 · 18」「未上线 · 3」。
+                                val chipText = when (f) {
+                                    ReservationFilter.ALL -> f.label
+                                    ReservationFilter.ONLINE -> "${f.label} · $onlineCount"
+                                    ReservationFilter.UPCOMING -> "${f.label} · $upcomingCount"
+                                }
                                 SelectChip(
-                                    text = f.label, selected = reservationFilter == index,
+                                    text = chipText, selected = reservationFilter == index,
                                     onClick = { reservationFilter = index }, accent = Gold.Core,
                                 )
                             }
@@ -219,13 +284,20 @@ fun LibraryScreen(
                         }
                     } else {
                         items(shownFavorites, key = { it.id }) { series ->
+                            val id = series.id
                             PosterCard(
                                 series = series,
-                                onClick = { onDetail(series) },
-                                onLongClick = { onToggleFavorite(series) },
+                                onClick = {
+                                    if (selectMode) {
+                                        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                    } else {
+                                        onDetail(series)
+                                    }
+                                },
                                 fillWidth = true,
                                 subtitle = state.favoriteLabels[series.id],
                                 completed = series.id in state.completedIds,
+                                selection = if (selectMode) id in selectedIds else null,
                             )
                         }
                     }
@@ -243,11 +315,33 @@ fun LibraryScreen(
                             )
                         }
                     } else {
-                        items(shownHistory, key = { it.series.id }, span = { GridItemSpan(maxLineSpan) }) { progress ->
-                            HistoryRow(
-                                progress = progress,
-                                onClick = { onResume(progress) },
-                                onRemove = { onRemoveHistory(progress.series.id) },
+                        // 与其它分区视觉统一：观看历史用竖版海报卡，进度/看到第几集/已看完角标都保留。
+                        // 菜单键进入多选：确定键由「续播」切换为「勾选」，右上角显示勾选框。
+                        items(shownHistory, key = { it.series.id }) { progress ->
+                            val playPercent = if (progress.duration > 0) {
+                                (progress.position.toFloat() / progress.duration).coerceIn(0f, 1f)
+                            } else {
+                                0f
+                            }
+                            val id = progress.series.id
+                            PosterCard(
+                                series = progress.series,
+                                onClick = {
+                                    if (selectMode) {
+                                        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                    } else {
+                                        onResume(progress)
+                                    }
+                                },
+                                fillWidth = true,
+                                progress = playPercent,
+                                subtitle = if (progress.completed) {
+                                    "看到第 ${progress.episodeIndex + 1} 集 · 已看完"
+                                } else {
+                                    "看到第 ${progress.episodeIndex + 1} 集 · ${formatSeconds(progress.position)}"
+                                },
+                                completed = progress.completed,
+                                selection = if (selectMode) id in selectedIds else null,
                             )
                         }
                     }
@@ -266,111 +360,27 @@ fun LibraryScreen(
                         }
                     } else {
                         items(shownReservations, key = { it.series.id }) { reservation ->
+                            val id = reservation.series.id
                             PosterCard(
                                 series = reservation.series,
-                                onClick = { onDetail(reservation.series) },
+                                onClick = {
+                                    if (selectMode) {
+                                        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                    } else {
+                                        onDetail(reservation.series)
+                                    }
+                                },
                                 fillWidth = true,
                                 subtitle = if (reservation.online) "已上线 · 点击观看"
                                     else if (reservation.publishText.isNotBlank()) reservation.publishText
                                     else "未上线 · 已预约",
                                 completed = false,
+                                selection = if (selectMode) id in selectedIds else null,
                             )
                         }
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun HistoryRow(
-    progress: BackupProgress,
-    onClick: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    val percent = if (progress.duration > 0) (progress.position.toFloat() / progress.duration).coerceIn(0f, 1f) else 0f
-    // 整行是外层焦点，两个按钮各自可聚焦。显式指定横向焦点链，避免外层 combinedClickable
-    // 与内层按钮焦点竞争导致「继续观看 / 移除」按遥控器选不中。
-    val rowFocus = remember { FocusRequester() }
-    val playFocus = remember { FocusRequester() }
-    val removeFocus = remember { FocusRequester() }
-    FocusSurface(
-        onClick = onClick,
-        shape = RoundedCornerShape(d(16)),
-        focusScale = 1.012f,
-        borderWidth = d(1.2f),
-        focusRequester = rowFocus,
-        modifier = Modifier.focusProperties { right = playFocus },
-    ) { focused ->
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(d(12)),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier
-                    .width(d(196))
-                    .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(d(10)))
-                    .background(Ink.SurfaceHigh),
-            ) {
-                SmartImage(progress.series.cover, Modifier.fillMaxSize(), fallbackTitle = progress.series.title)
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(Brush.verticalGradient(0.45f to Color.Transparent, 1f to Color(0xAA000000))),
-                )
-                // 已看完角标：completed 表示本集播完、续播跳下一集，与首页「看下一集」口径一致。
-                if (progress.completed) {
-                    Box(Modifier.align(Alignment.TopStart).padding(d(6))) {
-                        CornerBadge("已看完", background = Color(0xCC1B8A4C))
-                    }
-                }
-                ThinProgress(
-                    percent,
-                    Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
-                    height = d(3),
-                )
-            }
-            Spacer(Modifier.width(d(18)))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    progress.series.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (focused) Paper.Pure else Paper.Primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(d(6)))
-                Text(
-                    if (progress.completed) {
-                        "看到第 ${progress.episodeIndex + 1} 集 · 已看完"
-                    } else {
-                        "看到第 ${progress.episodeIndex + 1} 集 · ${formatSeconds(progress.position)}" +
-                            if (progress.duration > 0) " / ${formatSeconds(progress.duration)}" else ""
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Paper.Tertiary,
-                )
-                Spacer(Modifier.height(d(10)))
-                ThinProgress(percent, Modifier.width(d(280)), height = d(3))
-            }
-            Spacer(Modifier.width(d(16)))
-            TvButton(
-                "继续观看", onClick, tone = ButtonTone.Ghost,
-                modifier = Modifier
-                    .focusRequester(playFocus)
-                    .focusProperties { right = removeFocus; left = rowFocus },
-            )
-            Spacer(Modifier.width(d(10)))
-            TvButton(
-                "移除", onRemove, tone = ButtonTone.Quiet,
-                modifier = Modifier
-                    .focusRequester(removeFocus)
-                    .focusProperties { left = playFocus },
-            )
         }
     }
 }

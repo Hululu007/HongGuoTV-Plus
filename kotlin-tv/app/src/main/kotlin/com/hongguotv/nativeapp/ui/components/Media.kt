@@ -81,6 +81,8 @@ fun PosterCard(
     focusRequester: FocusRequester? = null,
     upFocus: FocusRequester? = null,
     completed: Boolean = false,
+    /** 多选勾选态：null=不显示勾选框；true/false=显示已勾选/未勾选圆圈（右上角）。 */
+    selection: Boolean? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -149,7 +151,23 @@ fun PosterCard(
                     CornerBadge("已看完", background = Color(0xCC1B8A4C))
                 }
             }
-            if (!series.badge.isNullOrBlank() && rank == null) {
+            // 多选态：右上角显示勾选框（优先于 badge，避免重叠）；确定键勾选由外层 onClick 处理。
+            if (selection != null) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(d(8))
+                        .size(d(30))
+                        .clip(CircleShape)
+                        .background(if (selection) Gold.Core else Color(0x990B0D12))
+                        .border(d(2), if (selection) Gold.Bright else Color.White.copy(alpha = 0.7f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selection) {
+                        Icon(Icons.Rounded.Check, null, tint = Color(0xFF1A1206), modifier = Modifier.size(d(20)))
+                    }
+                }
+            } else if (!series.badge.isNullOrBlank() && rank == null) {
                 Box(Modifier.align(Alignment.TopEnd).padding(d(8))) {
                     CornerBadge(series.badge, background = Color(0xCC0B0D12))
                 }

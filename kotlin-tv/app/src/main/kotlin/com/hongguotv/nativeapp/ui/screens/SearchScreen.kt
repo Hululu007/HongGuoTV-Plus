@@ -96,7 +96,7 @@ fun SearchScreen(
     onLoadMore: () -> Unit,
     onClearHistory: () -> Unit,
     onClear: () -> Unit,
-    onHistory: (String, ContentType) -> Unit,
+    onHistory: (String) -> Unit,
     onDetail: (Series) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -331,7 +331,7 @@ private fun SearchField(
 @Composable
 private fun IdleSearchBody(
     state: SearchState,
-    onHistory: (String, ContentType) -> Unit,
+    onHistory: (String) -> Unit,
     onSubmit: (String) -> Unit,
     onClearHistory: () -> Unit,
 ) {
@@ -362,10 +362,12 @@ private fun IdleSearchBody(
                 Spacer(Modifier.height(d(12)))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(d(10))) {
                     items(state.history) { entry ->
+                        // 只显示纯关键词，不再拼接「短剧 ·」「漫剧 ·」前缀。
+                        // 前缀既让搜索词看起来变了，点击时又会把 type 带回导致搜不到人名/演员。
                         SelectChip(
-                            text = "${entry.type.label} · ${entry.query}",
+                            text = entry.query,
                             selected = false,
-                            onClick = { onHistory(entry.query, entry.type) },
+                            onClick = { onHistory(entry.query) },
                         )
                     }
                 }

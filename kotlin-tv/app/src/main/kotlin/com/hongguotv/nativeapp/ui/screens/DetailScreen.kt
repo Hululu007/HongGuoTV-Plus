@@ -129,7 +129,7 @@ fun DetailScreen(
     onCreatorLoadMoreWorks: () -> Unit = {},
     onReviewLoadMore: () -> Unit = {},
 ) {
-    // 作者 / 剧评弹窗：0 关闭，1 作者，2 剧评。入口按钮在 hero 内，关掉弹窗要把焦点还给对应按钮。
+    // 出品方 / 剧评弹窗：0 关闭，1 出品方，2 剧评。入口按钮在 hero 内，关掉弹窗要把焦点还给对应按钮。
     val seriesKey = state.detail?.series?.id
     var socialSheet by remember(seriesKey) { mutableIntStateOf(0) }
     var lastSocialSheet by remember(seriesKey) { mutableIntStateOf(0) }
@@ -150,7 +150,7 @@ fun DetailScreen(
     }
     val openCreator = { lastSocialSheet = 1; socialSheet = 1 }
     val openReview = { lastSocialSheet = 2; socialSheet = 2 }
-    // 作者数据到位才显示「作者信息」按钮；没有发布方/制作方就不占按钮位。
+    // 出品方数据到位才显示「出品方」按钮；没有出品方就不占按钮位。
     // 剧评几乎每部剧都有，按钮常驻。
     val hasCreator = creator.creator != null
 
@@ -499,7 +499,7 @@ private fun DetailHero(
                     )
                     if (hasCreator) {
                         TvButton(
-                            text = "作者信息",
+                            text = "出品方",
                             onClick = onOpenCreator,
                             tone = ButtonTone.Ghost,
                             focusRequester = creatorChipFocus,

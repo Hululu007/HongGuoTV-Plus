@@ -206,7 +206,7 @@ private fun CastCopy(state: CastState, modifier: Modifier = Modifier) {
         )
         Spacer(Modifier.height(d(16)))
         Text(
-            "整段粘贴红果 / 抖音的分享文案，电视自动识别。\n个别特殊的分享链接可能暂时无法识别播放。",
+            "整段粘贴红果 / 抖音的分享文案，电视自动识别\n部分特殊的分享链接可能暂时无法识别播放",
             style = MaterialTheme.typography.bodyLarge,
             color = Paper.Secondary,
             modifier = Modifier.widthIn(max = d(560)),

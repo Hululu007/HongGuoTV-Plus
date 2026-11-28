@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -134,6 +135,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _sleepFire = MutableSharedFlow<SleepAction>(extraBufferCapacity = 1)
     val sleepFire: SharedFlow<SleepAction> = _sleepFire.asSharedFlow()
     private var sleepJob: Job? = null
+
+    /**
+     * 启动自动播放的切剧池。冷启动只等第 1 页（1 次运行时 + 网络）即起播，
+     * 剩余页在后台静默拉齐后追加进来，切剧列表随之变长。
+     * 首屏用 Route 里的快照立即起播，这个 flow 只负责「上下键切剧」的可选范围。
+     */
+    private val _startupCandidates = MutableStateFlow<List<Series>>(emptyList())
+    val startupCandidates: StateFlow<List<Series>> = _startupCandidates.asStateFlow()
+    private var startupFillJob: Job? = null
 
     /**
      * 播放页是否可见。热更新在播放中不切换脚本：
@@ -796,17 +806,51 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!force && cloudReservationsJob?.isActive == true) return
         cloudReservationsJob?.cancel()
         cloudReservationsJob = viewModelScope.launch {
+            // 对齐权威：任一态拉取失败就保留上次成功的预约缓存，绝不用空列表覆盖
+            // （旧代码 getOrDefault(emptyList) 会把「网络失败」误判成「没有预约」）。
             val (online, upcoming) = coroutineScope {
-                val onlineDeferred = async(Dispatchers.IO) {
-                    runCatching { jsAccount.reservations(credentials, true) }.getOrDefault(emptyList())
-                }
-                val upcomingDeferred = async(Dispatchers.IO) {
-                    runCatching { jsAccount.reservations(credentials, false) }.getOrDefault(emptyList())
-                }
+                val onlineDeferred = async(Dispatchers.IO) { runCatching { jsAccount.reservations(credentials, true) } }
+                val upcomingDeferred = async(Dispatchers.IO) { runCatching { jsAccount.reservations(credentials, false) } }
                 onlineDeferred.await() to upcomingDeferred.await()
             }
-            cloudReservations = (online + upcoming).distinctBy { it.series.id }
+            if (online.isFailure || upcoming.isFailure) return@launch
+            cloudReservations = (online.getOrThrow() + upcoming.getOrThrow()).distinctBy { it.series.id }
             refreshLibraryState()
+        }
+    }
+
+    /**
+     * 取消云端预约：走官方 reserveUpdate 的 op_type=2（[jsAccount.reserve] 传 upcoming=false）。
+     * 先本地移除并刷新 UI（乐观更新），后台提交；失败则恢复缓存并提示，避免"删了又回来"或误删。
+     */
+    fun removeReservation(series: com.hongguotv.core.Series) {
+        val credentials = currentCredentials()
+        if (credentials == null) {
+            toast("请先登录账号")
+            return
+        }
+        val before = cloudReservations
+        val target = before.firstOrNull { it.series.id == series.id } ?: return
+        // 乐观移除：立即从缓存与页面状态删掉。
+        cloudReservations = before.filterNot { it.series.id == series.id }
+        refreshLibraryState()
+        viewModelScope.launch {
+            val ok = runCatching {
+                withContext(Dispatchers.IO) {
+                    jsAccount.reserve(
+                        credentials,
+                        com.hongguotv.core.RelatedWork(series = target.series, season = "", upcoming = false),
+                    )
+                }
+            }.isSuccess
+            if (!ok) {
+                // 云端失败：恢复这条预约，避免用户以为删成功但下次同步又出现。
+                cloudReservations = cloudReservations + target
+                refreshLibraryState()
+                toast("取消预约失败，请稍后重试")
+            } else {
+                toast("已取消预约")
+            }
         }
     }
 
@@ -847,9 +891,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 syncEnabled = enabled,
                 syncStatus = when {
                     !enabled -> "已关闭，本机与账号数据恢复隔离"
-                    resolved == SyncMode.CLOUD_WINS -> "已开启，正在以账号为准覆盖本机…"
-                    resolved == SyncMode.LOCAL_WINS -> "已开启，正在上传本机覆盖账号…"
-                    else -> "已开启，正在合并云端数据…"
+                    resolved == SyncMode.CLOUD_WINS -> "首次同步：正在用云端数据覆盖本机…"
+                    resolved == SyncMode.LOCAL_WINS -> "首次同步：正在用本机数据覆盖云端…"
+                    else -> "正在合并云端数据…"
                 },
             ))
         }
@@ -876,10 +920,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     // 云端两项互不依赖，并发拉取。
-                    val cloudFavDeferred = async { runCatching { jsAccount.favorites(credentials) }.getOrDefault(emptyList()) }
-                    val cloudHistDeferred = async { runCatching { jsAccount.history(credentials) }.getOrDefault(emptyList()) }
-                    val cloudFav = cloudFavDeferred.await()
-                    val cloudHist = cloudHistDeferred.await()
+                    // 关键：必须区分「拉取失败」与「云端确实为空」。旧代码用 getOrDefault(emptyList())
+                    // 把两者混为一谈——一旦网络/风控/解析抖动导致拉取抛异常，就会得到空列表；
+                    // 在 CLOUD_WINS 模式下 cloudWins() 会用这个空列表替换本机，把收藏/历史清空
+                    // （表现为「登录/启动一次，收藏和历史就全没了」，而预约走独立路径不受影响）。
+                    // 任何一项拉取失败都放弃本次同步，绝不写回本机数据。
+                    val cloudFavDeferred = async { runCatching { jsAccount.favorites(credentials) } }
+                    val cloudHistDeferred = async { runCatching { jsAccount.history(credentials) } }
+                    val favResult = cloudFavDeferred.await()
+                    val histResult = cloudHistDeferred.await()
+                    if (favResult.isFailure || histResult.isFailure) {
+                        val why = favResult.exceptionOrNull()?.message ?: histResult.exceptionOrNull()?.message ?: "未知错误"
+                        throw IllegalStateException("云端收藏/历史读取失败，已保留本机数据（$why）")
+                    }
+                    val cloudFav = favResult.getOrNull().orEmpty()
+                    val cloudHist = histResult.getOrNull().orEmpty()
 
                     val activeMode = syncStore.record().mode
                     val merged = SyncEngine.merge(
@@ -974,6 +1029,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /**
+     * 播放器退出节点（暂停/切后台/播完/切集/离开）的进度上报入口。
+     * 由 PlayerSession 通过回调触发；心跳不调这里，避免每 5 秒起一个 JS Runtime。
+     */
+    fun reportPlaybackProgress(progress: BackupProgress) = onSyncProgress(progress)
 
     /** 同步开启时，播放进度增量上行。 */
     private fun onSyncProgress(progress: BackupProgress) {
@@ -1395,19 +1456,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     ),
                 )
             }
-            // 只认作者本人（主创作者 / 发布方 / 制作方，relativeType=3）。
-            // 绝不退回列表第一个——那可能是演职员，会把演员错当成「作者信息」。
+            // 只认出品方（main_creator_user_list，group_type=出品方，relativeType=3）。
+            // 绝不退回列表第一个——那可能是演职员，会把演员错当成「出品方」。
             val author = creators.firstOrNull { it.relativeType == 3 }
             if (author == null) {
                 _state.update { it.copy(creator = CreatorState(loading = false)) }
                 return@launch
             }
-            // 带登录态时再补一次档案，拿到头像 / 简介 / 关注状态。
+            // 带登录态时再补一次档案，拿关注状态 / 作品数。
+            // 名字与头像以 creatorList 的出品方为准（脚本已带 user_avatar），
+            // profile 只补空字段，绝不覆盖——避免 profile 返回异常账号时把出品方换成别人。
             val profile = withContext(Dispatchers.IO) {
                 runCatching { jsAccount.creatorProfile(author.id, credentialsIfSignedIn()) }.getOrNull()
             }
             if (generation != socialGeneration) return@launch
-            val full = profile?.creator ?: author
+            val p = profile?.creator
+            val full = if (p == null) author else author.copy(
+                name = author.name.ifBlank { p.name },
+                avatar = author.avatar.ifBlank { p.avatar },
+                description = author.description.ifBlank { p.description },
+                following = p.following ?: author.following,
+                canFollow = author.canFollow || p.canFollow,
+                worksCount = if (author.worksCount > 0) author.worksCount else p.worksCount,
+            )
             _state.update { it.copy(creator = CreatorState(creator = full, loading = false)) }
             if (full.worksCapable) loadCreatorWorks(full.id, generation)
         }
@@ -2020,7 +2091,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     url = server.url,
                     port = port,
                     message = "投播通道已开启",
-                    detail = "手机与电视连同一个 Wi-Fi，扫码后粘贴分享文案。",
+                    detail = "手机与电视连同一个 Wi-Fi，扫码后粘贴分享文案",
                     candidates = emptyList(),
                 ),
             )
@@ -2704,7 +2775,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 每次冷启动都重新拉当下最新的信息流（不落盘），所以不会每次播同一批旧剧。
      * 只保留带分集的剧：feed 没带 vid 的（旧脚本/异常）跳过，保证拿到就能播。
      *
-     * 单页过滤后常只剩 2 条，故合并前若干页、按 id 去重凑够一屏。
+     * 冷启动只等第 1 页（约 2 部、都带分集）即返回起播；剩余页交由后台 Job 拉齐并
+     * 追加到 [startupCandidates]，切剧池随之变长，但启动门控不再为凑候选干等。
      * 只消费一次：取到内容才落 [startupConsumed]，失败留给重组重试。
      */
     suspend fun consumeStartupRecommendations(): List<Series> = withContext(Dispatchers.IO) {
@@ -2713,19 +2785,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             startupConsumed = true
             return@withContext emptyList()
         }
-        val series = LinkedHashMap<String, Series>()
-        for (page in 1..STARTUP_FEED_PAGES) {
-            val items: List<Series> = runCatching { repository.feed(page, "startup").items }
-                .getOrDefault(emptyList())
-            items.forEach { if (it.id.isNotBlank()) series.putIfAbsent(it.id, it) }
-            if (series.size >= STARTUP_TARGET_CANDIDATES) break
-        }
-        // 只保留 feed 直出分集的剧：拿到即可起播，切剧零网络。
-        // 不做旧脚本兼容兜底：feed 没带 vid 就跳过，全部为空则本次启动直接回首页。
-        val candidates = series.values.filter { it.episodes.isNotEmpty() }
+        // 冷启动只等第 1 页（1 次 JS 运行时 + 1 次网络，约 2 秒）就放行起播。
+        // 实测 feed 单页虽只有 2 部剧，但都带完整分集、拿到即可起播；
+        // 旧的「串行拉满 5 页凑 12 个候选」把 5 次运行时 + 网络的耗时全压在启动门控上，
+        // 表现为「打开 app 要等十几秒」，完全不合理。剩余候选改为起播后后台补齐。
+        val firstPage: List<Series> = runCatching { repository.feed(1, "startup").items }
+            .getOrDefault(emptyList())
+        val firstCandidates = firstPage.filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+            .distinctBy { it.id }
             .take(STARTUP_TARGET_CANDIDATES)
-        if (candidates.isNotEmpty()) startupConsumed = true
-        candidates
+        if (firstCandidates.isEmpty()) {
+            // 第一页没有能播的剧：放行到首页，后台也不必再补。
+            return@withContext emptyList()
+        }
+        startupConsumed = true
+        _startupCandidates.value = firstCandidates
+        // 后台补齐：从第 2 页继续拉，去重后追加。切剧池随后台结果变长，首屏不等它。
+        startupFillJob?.cancel()
+        startupFillJob = viewModelScope.launch(Dispatchers.IO) {
+            val pool = LinkedHashMap<String, Series>()
+            _startupCandidates.value.forEach { pool.putIfAbsent(it.id, it) }
+            for (page in 2..STARTUP_FEED_PAGES) {
+                if (!isActive) break
+                val items: List<Series> = runCatching { repository.feed(page, "startup").items }
+                    .getOrDefault(emptyList())
+                items.forEach { if (it.id.isNotBlank() && it.episodes.isNotEmpty()) pool.putIfAbsent(it.id, it) }
+                _startupCandidates.value = pool.values.take(STARTUP_TARGET_CANDIDATES)
+                if (pool.size >= STARTUP_TARGET_CANDIDATES) break
+            }
+        }
+        firstCandidates
     }
 
     // ---- 画面 ----
@@ -3181,15 +3270,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             bindSyncAccount(profile?.id?.takeIf { it.isNotBlank() }
                 ?: credentials.deviceId.ifBlank { credentials.cookie.take(32) })
-            _state.update {
-                it.copy(
-                    account = it.account.copy(
+            _state.update { current ->
+                // 对齐冷启动恢复的兜底：profile 失败时保留上一份正确资料（state + 缓存），
+                // 绝不用「红果用户」+空头像覆盖——那是「登录瞬间对、几秒后错」的直接元凶。
+                // profile 成功但头像为空时也保留旧头像，昵称同理。
+                val keepNickname = current.account.nickname
+                val keepAvatar = current.account.avatar
+                current.copy(
+                    account = current.account.copy(
                         signedIn = true,
                         busy = false,
-                        nickname = profile?.nickname ?: "红果用户",
-                        avatar = profile?.avatarUrl?.takeIf { url -> url.isNotBlank() }.orEmpty(),
-                        cloudFavorites = favorites?.size ?: 0,
-                        cloudHistory = history?.size ?: 0,
+                        nickname = profile?.nickname?.takeIf { n -> n.isNotBlank() }
+                            ?: keepNickname.ifBlank { "红果用户" },
+                        avatar = profile?.avatarUrl?.takeIf { url -> url.isNotBlank() }
+                            ?: keepAvatar,
+                        cloudFavorites = favorites?.size ?: current.account.cloudFavorites,
+                        cloudHistory = history?.size ?: current.account.cloudHistory,
                         message = "登录成功，云端数据已同步",
                     ),
                 )
@@ -3523,7 +3619,10 @@ private const val MANUAL_SCRIPT_HINT_MS = 2_500L
 /** 新脚本就绪时等首屏收尾的上限；超时就直接切，不等首页。 */
 private const val SCRIPT_SWITCH_WAIT_MS = 20_000L
 
-/** 启动播放候选：合并 feed 前几页凑数（单页常只剩 2 条），目标一屏候选。 */
+/**
+ * 启动播放候选：第 1 页只等 1 次运行时 + 网络即起播（约 2 部、都带分集）；
+ * 第 2..N 页由 VM 后台补齐切剧池。单页常只有 2 条带分集的剧，故凑前几页到一屏。
+ */
 private const val STARTUP_FEED_PAGES = 5
 private const val STARTUP_TARGET_CANDIDATES = 12
 

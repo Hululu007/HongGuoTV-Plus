@@ -156,9 +156,10 @@ data class ActorRankState(
 )
 
 /**
- * 详情页「发布作者」区块状态。
+ * 详情页「出品方」区块状态。
  *
- * 从 creatorList 里挑出作者本人（relativeType=3），再按需拉 creatorProfile 补全档案，
+ * 从 creatorList 里挑出品方（main_creator_user_list，relativeType=3），
+ * 名字/头像以 creatorList 为准，creatorProfile 只补关注状态/作品数；
  * 作品列表来自 creatorWorks，游标 [nextCursor] 原样回传。
  */
 data class CreatorState(
