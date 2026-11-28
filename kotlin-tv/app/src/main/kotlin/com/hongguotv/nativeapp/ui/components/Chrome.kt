@@ -115,6 +115,10 @@ fun TopBar(
     val logoFocus = remember { FocusRequester() }
     var logoWasFocused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    // 顶栏「上」键防抖：遥控器长按会以高频重复发 KeyDown，每次都 launch 一个
+    // repeat(8)+withFrameNanos 协程会瞬间堆积成百上千个并发请求，与焦点搜索竞态。
+    // 用时间戳节流，250ms 内的重复按键只处理第一次。
+    var lastUpAt by remember { mutableStateOf(0L) }
     fun reachLogo() {
         if (logoReachable) return
         logoReachable = true
@@ -136,14 +140,15 @@ fun TopBar(
             // 这里在顶栏容器层统一兜住「上」键，钉回当前选中项，保证焦点始终留在导航栏。
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp) {
+                    // 节流：长按/快速连按的高频 KeyDown 只放行第一次，杜绝协程堆积。
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (now - lastUpAt < 250L) return@onPreviewKeyEvent true
+                    lastUpAt = now
                     val target = tabFocus[current]
                     if (target != null) {
-                        scope.launch {
-                            repeat(8) {
-                                if (target.tryRequestFocus()) return@launch
-                                withFrameNanos { }
-                            }
-                        }
+                        // 同步请求一次；顶栏导航项常驻已 attach，绝大多数当场命中，
+                        // 不再为每次按键 launch 一个 repeat+withFrameNanos 协程。
+                        target.tryRequestFocus()
                         true
                     } else false
                 } else false

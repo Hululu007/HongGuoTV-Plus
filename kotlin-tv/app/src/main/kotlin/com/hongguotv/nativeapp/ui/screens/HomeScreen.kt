@@ -124,6 +124,10 @@ fun HomeScreen(
     // 光标停在主视觉（播放/详情/收藏按钮）时暂停轮播：换图会重建 AnimatedContent 子树，
     // 正在聚焦的按钮被销毁，焦点就会掉到顶栏。
     var heroFocused by remember { mutableStateOf(false) }
+    // 回顶滚动去重：快速向上移动焦点时，焦点反复进出 hero 组会连发多次 onFocusChanged，
+    // 每次都 launch 一个 scrollToItem 会与焦点自动滚动（bringIntoView）打架导致闪退。
+    // 先取消上一次未完成的回顶，只保留最后一次请求。
+    var heroScrollJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     // 主视觉自动轮播：7 秒换一张，用户从详情返回时仍停留在原来的位置。
     LaunchedEffect(hero.map { it.id }, heroFocused, state.heroIndex) {
         if (hero.size <= 1 || heroFocused) return@LaunchedEffect
@@ -189,8 +193,10 @@ fun HomeScreen(
                                       // Hero 高度可能超过当前可视区域。子按钮获焦时，
                                       // BringIntoView 会把按钮滚入屏幕，导致 Hero 顶部被推出去。
                                       // 无论列表停在后续 item，还是停在第 0 项的中途，都强制回到完整首屏。
-                                      // scrollToItem 会取消正在进行的滚动，避免与焦点自动滚动互相拉扯。
-                                      scope.launch { listState.scrollToItem(0) }
+                                      // 关键：快速移焦会连发本次回调，先取消上一次回顶协程，
+                                      // 保证同一时刻只有一个 scrollToItem，不与焦点自动滚动互相拉扯。
+                                      heroScrollJob?.cancel()
+                                      heroScrollJob = scope.launch { listState.scrollToItem(0) }
                                   }
                               }
                               // 把浏览锚点与三个操作按钮作为同一焦点组观察，
