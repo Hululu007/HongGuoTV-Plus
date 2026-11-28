@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "bee477a92ff3b3bc8ba078c4338fdbbccc61a419",
-  "versionCode": 117,
-  "versionName": "0.0.117",
+  "sourceCommit": "d90ea4dc3c4b6834d70e4ead525bda6ecc280b37",
+  "versionCode": 119,
+  "versionName": "0.0.119",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.117",
+  "tag": "hongguotv-bate-v0.0.119",
   "apk": {
-    "name": "HongguoTV-0.0.117.apk",
-    "size": 5711760,
-    "sha256": "2c38c74bfca35ba782ab09917baded2933e24baca755d6a90cac74c1d23b270b",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.117/HongguoTV-0.0.117.apk"
+    "name": "HongguoTV-0.0.119.apk",
+    "size": 5728144,
+    "sha256": "5df3fb413d51e6912cc72b9fba07d0fb77552ff26436d4401bea9fb9bae587b9",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.119/HongguoTV-0.0.119.apk"
   },
-  "notes": "【播放与播放器】\n- 重构接口版本显示与首次安装引导页，修复播放设置多项交互问题\n【其他功能与问题修复】\n- Restore app icon dialog text to official 2.1.0\n- Revert launcher icon fixes to official 2.1.0"
+  "notes": "【播放与播放器】\n- 账号协议对齐与多项播放/搜索/投播体验优化"
 }
