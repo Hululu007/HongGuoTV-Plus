@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "d90ea4dc3c4b6834d70e4ead525bda6ecc280b37",
-  "versionCode": 119,
-  "versionName": "0.0.119",
+  "sourceCommit": "7775a4f6a4777d34ca4694102d0979f2d73afb26",
+  "versionCode": 120,
+  "versionName": "0.0.120",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.119",
+  "tag": "hongguotv-bate-v0.0.120",
   "apk": {
-    "name": "HongguoTV-0.0.119.apk",
+    "name": "HongguoTV-0.0.120.apk",
     "size": 5728144,
-    "sha256": "5df3fb413d51e6912cc72b9fba07d0fb77552ff26436d4401bea9fb9bae587b9",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.119/HongguoTV-0.0.119.apk"
+    "sha256": "17503e339948298c9229e67d368695be21e27f2ac8d3a2b414e1569fc623b90d",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.120/HongguoTV-0.0.120.apk"
   },
-  "notes": "【播放与播放器】\n- 账号协议对齐与多项播放/搜索/投播体验优化"
+  "notes": "【其他功能与问题修复】\n- 修复首页上键快速连按闪退：顶栏上键节流与 hero 回顶滚动去重\n- 账号云端缓存落盘与同步隔离重构：预约纳入墓碑防复活、三排海报与空态"
 }
