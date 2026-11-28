@@ -166,6 +166,7 @@ class HongguoJsAccount(
                 online = onlineFlag,
                 publishAt = row.optLong("publishAt"),
                 publishText = row.optString("note"),
+                reservationId = row.optString("reservationId"),
             )
         }
         return out.distinctBy { it.series.id }
@@ -173,8 +174,12 @@ class HongguoJsAccount(
 
     override fun reserve(credentials: AccountCredentials, work: RelatedWork) {
         // op_type: 1 = 预约/加入片单，2 = 取消预约。
+        // item_id 必须是「预约记录 id」（row.item_id），不是剧集 id；否则服务端按记录 id
+        // 匹配不上，返回 code=0 却没真删，重拉时预约又出现。取消时优先用 reservationId，
+        // 缺失则回退剧集 id（兼容旧缓存数据）。
+        val itemId = work.reservationId.ifBlank { work.series.id }
         val payload = JSONObject()
-            .put("id", work.series.id)
+            .put("id", itemId)
             .put("opType", if (work.upcoming) 1 else 2)
         call("reserveUpdate", payload, credentials)
     }

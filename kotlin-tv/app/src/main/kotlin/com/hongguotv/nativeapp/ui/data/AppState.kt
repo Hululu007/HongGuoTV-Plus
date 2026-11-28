@@ -259,6 +259,15 @@ data class AccountState(
     val message: String? = null,
     val cloudFavorites: Int = 0,
     val cloudHistory: Int = 0,
+    /** 账号云端预约数量：登录即拉取，仅用于账号页数字展示，与云同步开关无关。 */
+    val cloudReservationCount: Int = 0,
+    // ---- 云端缓存 ----
+    // 登录即加载、与本机追剧库隔开的一份云端数据，仅供账号页数字与海报展示。
+    // 与云同步开关无关：即使同步关闭，账号页也展示账号真实数据；每次进账号页刷新。
+    val cloudCacheFavorites: List<Series> = emptyList(),
+    val cloudCacheHistory: List<BackupProgress> = emptyList(),
+    /** 云端预约缓存：登录即加载，供账号页预约海报展示，与本机 library.reservations 隔开。 */
+    val cloudCacheReservations: List<com.hongguotv.core.CloudReservation> = emptyList(),
     // ---- 云同步 ----
     /** 同步开关：默认关闭，账号数据与本机隔离；开启后双向合并。 */
     val syncEnabled: Boolean = false,

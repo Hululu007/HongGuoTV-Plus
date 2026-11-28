@@ -460,6 +460,7 @@ fun HongguoApp(vm: AppViewModel) {
                         elevated = false,
                         clock = if (snapshot?.showClock == true) clock else "",
                         accountName = state.account.nickname.takeIf { state.account.signedIn },
+                        accountAvatar = state.account.avatar.takeIf { state.account.signedIn }.orEmpty(),
                         onAccount = {
                             tab = Tab.ACCOUNT
                             if (!state.account.signedIn && state.account.mode == LoginMode.QR &&
@@ -743,13 +744,19 @@ private fun MainTabContent(
                 vm.loadRanking(state.ranking.board, state.ranking.kind)
             Tab.LIBRARY -> {
                 vm.refreshLibraryState()
-                // 预约片单在云端，进入追剧页时按需拉取（未登录会自动跳过）。
+                // 预约纳入数据隔离：进入追剧页按需拉取（未登录 / 云同步关闭时内部自动跳过）。
                 vm.loadCloudReservations()
             }
             // 已登录进账号中心要看到真实的收藏/历史数量，先把本地库映射进页面状态；
             // 未登录则维持原来的「进页即出扫码」行为。
             Tab.ACCOUNT -> if (state.account.signedIn) {
                 vm.refreshLibraryState()
+                // 同步关闭（隔离模式）才刷新云端缓存：账号页读缓存，手机端新增内容回电视即可见。
+                // 同步开启时账号页读本机库（runSync 结果），绝不能再刷缓存——否则会把开同步时
+                // 清空的缓存重新填回并落盘，违背"开同步清缓存、等下次登录再填充"。
+                if (!state.account.syncEnabled) vm.refreshCloudCache()
+                // 预约无条件刷新：函数内部按开关决定写缓存（关）还是本机库（开），保持预约最新。
+                vm.loadCloudReservations(force = true)
             } else if (state.account.mode == LoginMode.QR && state.account.qrBitmap == null) {
                 vm.startQrLogin()
             }

@@ -34,6 +34,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -61,10 +63,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -912,99 +916,6 @@ private fun SyncSwitchEntry(
     }
 }
 
-/** 右侧内容区顶部的同步状态条：常驻显示开关语义与最近一次同步结果。 */
-@Composable
-private fun SyncStatusBar(enabled: Boolean, busy: Boolean, status: String, modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(d(14))
-    Row(
-        modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(Brush.horizontalGradient(listOf(Color(0xFF171B25), Color(0xFF0E1118))))
-            .border(d(1f), Color(0x14FFFFFF), shape)
-            .padding(horizontal = d(18), vertical = d(12)),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            Modifier
-                .size(d(8))
-                .clip(CircleShape)
-                .background(if (enabled) Signal.Jade else Paper.Tertiary),
-        )
-        Spacer(Modifier.width(d(12)))
-        Text(
-            text = if (busy) "云同步进行中…" else if (status.isNotBlank()) status
-            else if (enabled) "云同步已开启 · 本机与账号数据保持一致" else "云同步已关闭 · 本机数据独立保存",
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (enabled) Paper.Primary else Paper.Secondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.weight(1f))
-        if (busy) PulseDots(Gold.Bright)
-    }
-}
-
-/**
- * 立即同步入口：与「云同步」开关分开，点一次就从云端拉取收藏/历史并与本机合并。
- * 未开启同步时禁用并给出提示；同步进行中显示忙碌，避免重复触发。
- */
-@Composable
-private fun SyncNowEntry(
-    enabled: Boolean,
-    busy: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    FocusSurface(
-        onClick = onClick,
-        enabled = enabled && !busy,
-        shape = RoundedCornerShape(d(16)),
-        focusScale = 1.02f,
-        borderWidth = d(1.2f),
-        modifier = modifier.fillMaxWidth(),
-    ) { focused ->
-        Row(
-            Modifier.fillMaxWidth().height(d(64)).padding(horizontal = d(16)),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier
-                    .size(d(42))
-                    .clip(RoundedCornerShape(d(12)))
-                    .background(if (focused) Rouge.Veil else Color(0x0AFFFFFF)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Rounded.Refresh, null,
-                    tint = if (focused) Rouge.Bright else Paper.Secondary,
-                    modifier = Modifier.size(d(20)),
-                )
-            }
-            Spacer(Modifier.width(d(14)))
-            Column(Modifier.weight(1f)) {
-                Text("立即同步", style = MaterialTheme.typography.titleSmall, color = Paper.Primary)
-                Spacer(Modifier.height(d(3)))
-                Text(
-                    if (busy) "正在同步…" else if (enabled) "从云端拉取最新收藏与进度" else "开启云同步后可用",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Paper.Tertiary,
-                    maxLines = 1,
-                )
-            }
-            if (busy) {
-                PulseDots(Gold.Bright)
-            } else {
-                Icon(
-                    Icons.Rounded.ChevronRight, null,
-                    tint = if (focused) Paper.Pure else Paper.Tertiary,
-                    modifier = Modifier.size(d(18)),
-                )
-            }
-        }
-    }
-}
-
 /**
  * 登录后的账号中心：左侧身份卡 + 收藏/历史入口 + 退出，右侧直接铺开「继续观看」与「我的收藏」。
  * 数据全部来自本地库 [LibraryState]，入口点击后跳追剧页对应分区，不再只显示两个干巴巴的数字。
@@ -1026,6 +937,25 @@ private fun AccountCenter(
     // 开启同步前弹确认三种「首次同步」方案；首次成功后一律降级为 MERGE，之后恒为双向同步。
     var showSyncConfirm by remember { mutableStateOf(false) }
     var selectedSyncMode by remember { mutableStateOf(SyncMode.MERGE) }
+    // 未开云同步时点账号数据入口，弹这个提示而不是跳转——云同步是数据隔离总开关，
+    // 关闭时本机追剧与账号数据完全隔开，账号侧的收藏/历史/预约入口暂不可用。
+    var showSyncGateTip by remember { mutableStateOf(false) }
+    // 缓存 ⟺ 同步开关：同步开启 → 读本机库（同步后的真实数据）；同步关闭 → 读云端缓存。
+    val useLocalData = state.syncEnabled
+    // 云同步关闭 = 数据隔离：左栏三个账号数据入口统一置灰、点击只弹提示。
+    val dataGated = !state.syncEnabled
+    // 右栏海报数据源随开关切换。同步开时本机库即同步结果，开同步那一刻缓存已清空。
+    val mirrorHistory = if (useLocalData) library.history else state.cloudCacheHistory
+    val mirrorFavorites = if (useLocalData) library.favorites else state.cloudCacheFavorites
+    val mirrorReservations = if (useLocalData) library.reservations else state.cloudCacheReservations
+    // remember 必须无条件调用，缓存的已看完集合单独算；同步开时直接用本机库现成的 completedIds。
+    val cloudCompletedIds = remember(state.cloudCacheHistory) {
+        state.cloudCacheHistory.sortedByDescending { it.updatedAt }
+            .distinctBy { it.series.id }
+            .filter { it.completed }
+            .mapTo(HashSet()) { it.series.id }
+    }
+    val mirrorCompletedIds = if (useLocalData) library.completedIds else cloudCompletedIds
     Row(
         modifier
             .fillMaxSize()
@@ -1034,41 +964,47 @@ private fun AccountCenter(
     ) {
         Column(
             Modifier.width(d(384)).fillMaxHeight(),
-            // 收紧行间距：左侧现在有身份卡 + 6 个入口，TV 字体/密度偏大时容易超过可用高度；
-            // 这里用较小间距 + 每项固定高度，保证退出按钮在任何缩放下都不会被挤成一条线。
-            verticalArrangement = Arrangement.spacedBy(d(6)),
+            // 立即同步与退出登录已并入上方身份卡，左栏只剩身份卡 + 三个入口 + 云同步开关，
+            // 高度充裕，任何字体/密度下都能完整展示，退出登录不会再被挤出屏幕。
+            verticalArrangement = Arrangement.spacedBy(d(10)),
         ) {
-            // 账号状态文案（原右侧顶部的 SyncStatusBar）移入身份卡，放在「红果账号」说明下方。
             IdentityCard(
                 state = state,
+                onSyncNow = onSyncNow,
+                onSignOut = onSignOut,
                 modifier = Modifier.fillMaxWidth(),
             )
-            // 左侧入口顺序：历史 → 收藏 → 预约 → 云同步 → 立即同步 → 退出登录。
+            // 左侧入口顺序：历史 → 收藏 → 预约 → 云同步（立即同步与退出登录在身份卡内）。
             AccountStatEntry(
                 icon = Icons.Rounded.History,
                 title = "历史记录",
-                caption = "从上次看到的位置接着看",
-                count = library.history.size,
+                caption = if (dataGated) "开启云同步后可查看" else "从上次看到的位置接着看",
+                // 数字随开关切换：同步开读本机库（同步结果），同步关读云端缓存计数。
+                // 两条口径都是账号真实数量，不会出现「已登录却显示 0」。
+                count = if (useLocalData) library.history.size else state.cloudHistory,
                 unit = "部",
-                onClick = { onOpenLibrary(LibraryTab.HISTORY) },
+                gated = dataGated,
+                onClick = { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibraryTab.HISTORY) },
                 focusRequester = entryFocus,
                 upFocus = upFocus,
             )
             AccountStatEntry(
                 icon = Icons.Rounded.FavoriteBorder,
                 title = "我的收藏",
-                caption = "追的剧都在这里",
-                count = library.favorites.size,
+                caption = if (dataGated) "开启云同步后可查看" else "追的剧都在这里",
+                count = if (useLocalData) library.favorites.size else state.cloudFavorites,
                 unit = "部",
-                onClick = { onOpenLibrary(LibraryTab.FAVORITES) },
+                gated = dataGated,
+                onClick = { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibraryTab.FAVORITES) },
             )
             AccountStatEntry(
                 icon = Icons.Rounded.BookmarkBorder,
                 title = "我的预约",
-                caption = "手机端预约的作品，自动同步到这里",
-                count = library.reservations.size,
+                caption = if (dataGated) "开启云同步后可查看" else "手机端预约的作品，自动同步到这里",
+                count = if (useLocalData) library.reservations.size else state.cloudReservationCount,
                 unit = "部",
-                onClick = { onOpenLibrary(LibraryTab.RESERVATIONS) },
+                gated = dataGated,
+                onClick = { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibraryTab.RESERVATIONS) },
             )
             SyncSwitchEntry(
                 enabled = state.syncEnabled,
@@ -1077,44 +1013,30 @@ private fun AccountCenter(
                     if (state.syncEnabled) onToggleSync(false, SyncMode.OFF) else showSyncConfirm = true
                 },
             )
-            SyncNowEntry(
-                enabled = state.syncEnabled,
-                busy = state.syncBusy,
-                onClick = onSyncNow,
-            )
+            // 底部留一点弹性空间，让入口区在宽屏上不至于全挤在顶部；窄屏时自动收缩为 0。
             Spacer(Modifier.weight(1f))
-            TvButton(
-                text = "退出登录",
-                onClick = onSignOut,
-                tone = ButtonTone.Ghost,
-                // 固定高度：wrap_content 在左侧列高度不足时会被压成一条横线（胶囊背景 + 极淡色），
-                // 表现为「退出登录只剩一条杠」。给明确高度后，任何字体/密度下都保持完整按钮。
-                modifier = Modifier.fillMaxWidth().height(d(48)),
-            )
         }
 
-        // 右栏三排要占满与左栏相同的可用高度，且上下与左栏齐平。用 BoxWithConstraints
-        // 拿到实际可用高度后三等分，再由每排高度反推竖版海报宽度（图片 2:3 + 标题/副标题），
-        // 这样三排总高恰好等于可用高度，不再因海报自然高度过高而底部溢出。
-        BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
-            val gap = d(14)
-            val rowHeight = (maxHeight - gap * 2) / 3
-            // 每排 = 标题行约 d(30) + 排内间距 d(10) + 海报卡（图片 h=1.5w + 文字区约 d(48)）。
-            // 反推 w ≈ (rowHeight - 30 - 10 - 48) / 1.5，并夹在合理区间避免过小/过大。
-            val posterW = ((rowHeight - d(88)) / 1.5f).coerceIn(d(72), d(150))
-            Column(
-                Modifier.fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(gap),
-            ) {
+        // 右栏三排海报：继续观看 / 我的收藏 / 我的预约。海报用固定大尺寸，不随排数缩小；
+        // 整栏可上下滚动（verticalScroll），三排放不下时往下滚即可，海报始终保持大图。
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(d(22)),
+        ) {
+            // 固定大尺寸海报：与两排时的大图一致，不因新增预约排而缩小。
+            val posterW = d(190)
             AccountShelf(
                 title = "继续观看",
-                caption = if (library.history.isEmpty()) "还没有播放记录" else "共 ${library.history.size} 部",
-                empty = library.history.isEmpty(),
-                emptyTitle = "还没有观看记录",
-                emptyHint = "随便点开一部剧，进度会自动记在这里",
-                modifier = Modifier.weight(1f),
+                caption = if (mirrorHistory.isEmpty()) "" else "共 ${mirrorHistory.size} 部",
+                empty = mirrorHistory.isEmpty(),
+                emptyTitle = "这里很干净",
+                emptyHint = "目前还没有观看记录哦",
+                emptyIcon = Icons.Rounded.History,
             ) {
-                items(library.history.take(10), key = { it.series.id }) { progress ->
+                items(mirrorHistory.take(10), key = { it.series.id }) { progress ->
                     PosterCard(
                         series = progress.series,
                         onClick = { onResume(progress.series) },
@@ -1133,44 +1055,40 @@ private fun AccountCenter(
             }
             AccountShelf(
                 title = "我的收藏",
-                caption = if (library.favorites.isEmpty()) "还没有收藏" else "共 ${library.favorites.size} 部",
-                empty = library.favorites.isEmpty(),
-                emptyTitle = "还没有收藏",
-                emptyHint = "在详情页按「加入收藏」，更新会第一时间出现",
-                modifier = Modifier.weight(1f),
+                caption = if (mirrorFavorites.isEmpty()) "" else "共 ${mirrorFavorites.size} 部",
+                empty = mirrorFavorites.isEmpty(),
+                emptyTitle = "这里很干净",
+                emptyHint = "目前还没有收藏作品哦",
+                emptyIcon = Icons.Rounded.FavoriteBorder,
             ) {
-                items(library.favorites.take(10), key = { it.id }) { series ->
+                items(mirrorFavorites.take(10), key = { it.id }) { series ->
                     PosterCard(
                         series = series,
                         onClick = { onDetail(series) },
                         width = posterW,
                         subtitle = library.favoriteLabels[series.id],
-                        completed = series.id in library.completedIds,
+                        completed = series.id in mirrorCompletedIds,
                     )
                 }
             }
             AccountShelf(
                 title = "我的预约",
-                caption = if (library.reservations.isEmpty()) "还没有预约" else "共 ${library.reservations.size} 部",
-                empty = library.reservations.isEmpty(),
-                emptyTitle = "还没有预约",
-                emptyHint = "手机端预约的作品，会自动同步到这里",
-                modifier = Modifier.weight(1f),
+                caption = if (mirrorReservations.isEmpty()) "" else "共 ${mirrorReservations.size} 部",
+                empty = mirrorReservations.isEmpty(),
+                emptyTitle = "这里很干净",
+                emptyHint = "目前还没有预约作品哦",
+                emptyIcon = Icons.Rounded.BookmarkBorder,
             ) {
-                items(library.reservations.take(10), key = { it.series.id }) { reservation ->
+                items(mirrorReservations.take(10), key = { it.series.id }) { reservation ->
                     PosterCard(
                         series = reservation.series,
                         onClick = { onDetail(reservation.series) },
                         width = posterW,
-                        subtitle = if (reservation.online) "已上线 · 点击观看"
-                            else if (reservation.publishText.isNotBlank()) reservation.publishText
-                            else "未上线 · 已预约",
-                        completed = false,
+                        subtitle = reservation.publishText.ifBlank { "即将上线" },
                     )
                 }
             }
-            } // Column
-        } // BoxWithConstraints
+        } // Column
     }
 
     if (showSyncConfirm) {
@@ -1229,11 +1147,39 @@ private fun AccountCenter(
             },
         )
     }
+
+    // 数据隔离门控提示：云同步关闭时点历史/收藏/预约入口，说明为什么不能进、怎么开。
+    if (showSyncGateTip) {
+        AlertDialog(
+            onDismissRequest = { showSyncGateTip = false },
+            containerColor = Color(0xFF141821),
+            title = { Text("需要先开启云同步", color = Paper.Pure, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "云同步关闭时，本机追剧与账号数据完全隔开，历史 / 收藏 / 预约暂不可用。\n请在左侧打开「云同步」开关后，即可查看和管理账号数据。",
+                    color = Paper.Secondary,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TvButton(
+                    text = "知道了",
+                    tone = ButtonTone.Primary,
+                    onClick = { showSyncGateTip = false },
+                )
+            },
+        )
+    }
 }
 
-/** 身份卡：真实头像（失败回落昵称首字）、昵称、同步状态，沿用票根的鎏金细线与红光。 */
+/** 身份卡：真实头像（失败回落昵称首字）、昵称、同步状态 + 立即同步/退出登录动作，沿用票根鎏金细线与红光。 */
 @Composable
-private fun IdentityCard(state: AccountState, modifier: Modifier = Modifier) {
+private fun IdentityCard(
+    state: AccountState,
+    onSyncNow: () -> Unit,
+    onSignOut: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val shape = RoundedCornerShape(d(22))
     Box(
         modifier
@@ -1285,6 +1231,30 @@ private fun IdentityCard(state: AccountState, modifier: Modifier = Modifier) {
                             color = Signal.Jade,
                         )
                     }
+                    Spacer(Modifier.height(d(3)))
+                    // 云同步状态与「已登录 · 数据已加载」同属状态描述，紧挨着放在昵称下方，
+                    // 形成一块连贯状态区；原来它被「红果账号」说明隔开，两块状态显得零碎。
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier
+                                .size(d(7))
+                                .clip(CircleShape)
+                                .background(if (state.syncEnabled) Signal.Jade else Paper.Tertiary),
+                        )
+                        Spacer(Modifier.width(d(6)))
+                        Text(
+                            text = when {
+                                state.syncBusy -> "云同步进行中…"
+                                state.syncStatus.isNotBlank() -> state.syncStatus
+                                state.syncEnabled -> "云同步已开启 · 本机与账号数据保持一致"
+                                else -> "云同步已关闭 · 本机数据独立保存"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (state.syncEnabled) Signal.Jade else Paper.Tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(d(14)))
@@ -1301,32 +1271,92 @@ private fun IdentityCard(state: AccountState, modifier: Modifier = Modifier) {
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            // 账号状态文案：从原右侧顶部 SyncStatusBar 移入这里，位于「红果账号」说明下方，
-            // 让身份卡信息更完整，右侧顶部不再空挂一条状态栏。
-            Spacer(Modifier.height(d(8)))
+            // 「立即同步」「退出登录」并入身份卡：放在身份卡下方，两个按钮同一套紧凑样式，
+            // 退出登录恒定可见，左栏不再需要为它们单独占位。
+            Spacer(Modifier.height(d(14)))
+            Box(Modifier.fillMaxWidth().height(d(1f)).background(Color(0x14FFFFFF)))
+            Spacer(Modifier.height(d(12)))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(d(10)),
+            ) {
+                IdentityActionButton(
+                    icon = Icons.Rounded.Refresh,
+                    title = "立即同步",
+                    hint = if (state.syncEnabled) "拉取云端收藏与进度" else "开启云同步后可用",
+                    enabled = state.syncEnabled && !state.syncBusy,
+                    busy = state.syncBusy,
+                    onClick = onSyncNow,
+                    modifier = Modifier.weight(1f),
+                )
+                IdentityActionButton(
+                    icon = Icons.Rounded.Lock,
+                    title = "退出登录",
+                    hint = "退出当前红果账号",
+                    enabled = true,
+                    busy = false,
+                    onClick = onSignOut,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+/** 身份卡内的紧凑动作按钮：立即同步 / 退出登录共用同一套样式，聚焦时点亮描边。 */
+@Composable
+private fun IdentityActionButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    hint: String,
+    enabled: Boolean,
+    busy: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(d(12))
+    FocusSurface(
+        onClick = onClick,
+        enabled = enabled && !busy,
+        shape = shape,
+        focusScale = 1.03f,
+        borderWidth = d(1.2f),
+        modifier = modifier.height(d(66)),
+    ) { focused ->
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = d(12), vertical = d(8)),
+            verticalArrangement = Arrangement.Center,
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier
-                        .size(d(7))
-                        .clip(CircleShape)
-                        .background(
-                            if (state.syncEnabled) Signal.Jade else Paper.Tertiary,
-                        ),
-                )
-                Spacer(Modifier.width(d(7)))
+                        .size(d(26))
+                        .clip(RoundedCornerShape(d(8)))
+                        .background(if (focused) Rouge.Veil else Color(0x0AFFFFFF)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        icon, null,
+                        tint = if (focused) Rouge.Bright else Paper.Secondary,
+                        modifier = Modifier.size(d(15)),
+                    )
+                }
+                Spacer(Modifier.width(d(8)))
                 Text(
-                    text = when {
-                        state.syncBusy -> "云同步进行中…"
-                        state.syncStatus.isNotBlank() -> state.syncStatus
-                        state.syncEnabled -> "云同步已开启 · 本机与账号数据保持一致"
-                        else -> "云同步已关闭 · 本机数据独立保存"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (state.syncEnabled) Signal.Jade else Paper.Tertiary,
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (focused) Paper.Pure else Paper.Primary,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
+            Spacer(Modifier.height(d(4)))
+            Text(
+                if (busy) "正在同步…" else hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = Paper.Tertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1369,6 +1399,7 @@ private fun AccountStatEntry(
     count: Int,
     unit: String,
     onClick: () -> Unit,
+    gated: Boolean = false,
     focusRequester: FocusRequester? = null,
     upFocus: FocusRequester? = null,
 ) {
@@ -1383,7 +1414,13 @@ private fun AccountStatEntry(
             .then(if (upFocus != null) Modifier.focusProperties { up = upFocus } else Modifier),
     ) { focused ->
         Row(
-            Modifier.fillMaxWidth().height(d(74)).padding(horizontal = d(16)),
+            Modifier
+                .fillMaxWidth()
+                .height(d(74))
+                .padding(horizontal = d(16))
+                // 门控态整体压暗但仍可聚焦/点击（点击弹「需开启云同步」提示），
+                // 让用户看得出入口暂时不可用，又不会误以为入口消失。
+                .alpha(if (gated) 0.5f else 1f),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -1431,6 +1468,7 @@ private fun AccountShelf(
     empty: Boolean,
     emptyTitle: String,
     emptyHint: String,
+    emptyIcon: ImageVector = Icons.Rounded.BookmarkBorder,
     modifier: Modifier = Modifier,
     content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit,
 ) {
@@ -1460,7 +1498,7 @@ private fun AccountShelf(
                     Modifier.size(d(44)).clip(CircleShape).background(Rouge.Veil),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Rounded.BookmarkBorder, null, tint = Rouge.Bright, modifier = Modifier.size(d(20)))
+                    Icon(emptyIcon, null, tint = Rouge.Bright, modifier = Modifier.size(d(20)))
                 }
                 Spacer(Modifier.width(d(16)))
                 Column {

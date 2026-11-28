@@ -12,6 +12,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -51,8 +52,12 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.hongguotv.nativeapp.ui.data.ApiStatusState
 import com.hongguotv.nativeapp.ui.nav.Tab
 import com.hongguotv.nativeapp.ui.theme.Gold
@@ -91,6 +96,8 @@ fun TopBar(
     elevated: Boolean = false,
     clock: String = "",
     accountName: String? = null,
+    /** 已登录账号的真实头像 URL；为空时 AccountChip 退回昵称首字。 */
+    accountAvatar: String = "",
     onAccount: () -> Unit = {},
     apiStatus: ApiStatusState = ApiStatusState(),
     onApiStatus: () -> Unit = {},
@@ -124,6 +131,23 @@ fun TopBar(
     Row(
         modifier = modifier
             .fillMaxWidth()
+            // 顶栏处在屏幕最上方：焦点落到任意导航项/工具位（含登录后的账号 chip）后，
+            // 若再按「上」，系统几何搜索找不到更上方的落点，焦点会整块丢失（屏幕无高亮）。
+            // 这里在顶栏容器层统一兜住「上」键，钉回当前选中项，保证焦点始终留在导航栏。
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp) {
+                    val target = tabFocus[current]
+                    if (target != null) {
+                        scope.launch {
+                            repeat(8) {
+                                if (target.tryRequestFocus()) return@launch
+                                withFrameNanos { }
+                            }
+                        }
+                        true
+                    } else false
+                } else false
+            }
             .background(
                 if (elevated) Brush.verticalGradient(listOf(Ink.Deep.copy(alpha = 0.96f), Ink.Deep.copy(alpha = 0.78f), Color.Transparent))
                 else Brush.verticalGradient(listOf(Ink.Deep.copy(alpha = 0.72f), Color.Transparent)),
@@ -213,6 +237,7 @@ fun TopBar(
             AccountChip(
                 accountName,
                 onAccount,
+                avatar = accountAvatar,
                 focusRequester = tabFocus[Tab.ACCOUNT],
             )
         }
@@ -331,10 +356,12 @@ private fun CastEntry(onClick: () -> Unit) {
 private fun AccountChip(
     name: String?,
     onClick: () -> Unit,
+    avatar: String = "",
     focusRequester: FocusRequester? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val context = LocalContext.current
     Row(
         Modifier
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
@@ -352,11 +379,20 @@ private fun AccountChip(
                 .background(Brush.linearGradient(listOf(Color(0xFF3A4152), Color(0xFF1D2230)))),
             contentAlignment = Alignment.Center,
         ) {
+            // 首字兜底始终垫在底层：真实头像未登录/未加载/加载失败时自然露出。
             Text(
                 name?.take(1) ?: "客",
                 style = MaterialTheme.typography.labelSmall,
                 color = Paper.Secondary,
             )
+            if (avatar.isNotBlank()) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context).data(avatar).crossfade(true).build(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
         Spacer(Modifier.width(d(8)))
         Text(

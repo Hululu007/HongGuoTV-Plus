@@ -84,6 +84,8 @@ import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * 全应用唯一的数据入口。网络与解析在 IO 线程完成，本地片单在主线程读写，
@@ -209,6 +211,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 云端预约片单缓存：TV 端只读展示，写入/取消在手机端完成。 */
     private var cloudReservations: List<com.hongguotv.core.CloudReservation> = emptyList()
     private var cloudReservationsJob: Job? = null
+    /** 云端缓存刷新请求；进账号页时重新拉取，避免旧结果盖住新结果。 */
+    private var cloudCacheJob: Job? = null
     private val jsAccount get() = JsAccount.required()
 
     val isTelevision: Boolean
@@ -392,6 +396,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // profile 回来后会用最新值覆盖；失败则保留缓存，头像不因一次网络抖动消失。
         val cachedNickname = accountPrefs.getString("nickname", "").orEmpty()
         val cachedAvatar = accountPrefs.getString("avatar", "").orEmpty()
+        // 冷启动先读落盘缓存上屏：账号页数字/三排海报秒显，不等网络。
+        // 网络拉取回来后会正常覆盖刷新；无缓存或换了账号则退回"等网络"。
+        val diskCache = restoreCloudCacheFromDisk(credentials)
         _state.update {
             it.copy(
                 account = it.account.copy(
@@ -399,6 +406,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     busy = true,
                     nickname = cachedNickname.ifBlank { it.account.nickname },
                     avatar = cachedAvatar.ifBlank { it.account.avatar },
+                    cloudCacheFavorites = diskCache?.favorites ?: it.account.cloudCacheFavorites,
+                    cloudCacheHistory = diskCache?.history ?: it.account.cloudCacheHistory,
+                    cloudCacheReservations = diskCache?.reservations ?: it.account.cloudCacheReservations,
+                    cloudFavorites = diskCache?.cloudFavorites ?: it.account.cloudFavorites,
+                    cloudHistory = diskCache?.cloudHistory ?: it.account.cloudHistory,
+                    cloudReservationCount = diskCache?.cloudReservationCount ?: it.account.cloudReservationCount,
                 ),
             )
         }
@@ -430,13 +443,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         avatar = profile?.avatarUrl?.takeIf { url -> url.isNotBlank() } ?: it.account.avatar,
                         cloudFavorites = favorites?.size ?: it.account.cloudFavorites,
                         cloudHistory = history?.size ?: it.account.cloudHistory,
+                        // 云端缓存：登录即把云端收藏/历史完整列表加载到本地，
+                        // 仅供账号页数字与海报展示，与本机追剧库、云同步开关无关。
+                        cloudCacheFavorites = favorites?.map { fav -> fav.series } ?: it.account.cloudCacheFavorites,
+                        cloudCacheHistory = history?.map { it.toMirrorProgress() } ?: it.account.cloudCacheHistory,
                     ),
                 )
             }
-            // 上次是开启状态：本次登录自动续同步，把这段时间的云端变化拉下来。
-            // 预约片单始终以云端为准（TV 端只读），登录成功即拉取。
+            // 拉取到最新收藏/历史即落盘；随后预约拉取成功会带着这三者一起再写一次。
+            persistCloudCache()
+            // 预约按开关决定去向：登录一律强制归关，此刻写云端缓存供账号页展示；
+            // 不做"自动续同步"。用户手动开启同步时由 setSyncEnabled 触发 runSync。
             loadCloudReservations(force = true)
-            if (_state.value.account.syncEnabled) runSync()
         }
     }
 
@@ -789,6 +807,157 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast(if (added) "已加入稍后看" else "已从稍后看移除")
     }
 
+    // 云端进度转为账号页缓存所需的本机进度类型；completed 口径与同步引擎一致。
+    private fun com.hongguotv.core.CloudProgress.toMirrorProgress() = com.hongguotv.core.BackupProgress(
+        series = series,
+        episodeId = episodeId,
+        episodeIndex = episodeIndex,
+        position = position,
+        duration = duration,
+        completed = duration > 0 && position >= duration * 0.95,
+        updatedAt = updatedAt,
+    )
+
+    // ---- 云端缓存落盘 ----
+    // 与图片缓存同理：登录期间拉到的云端数据写进本地磁盘，冷启动先读盘上屏（账号页秒显），
+    // 网络拉取回来后正常覆盖刷新。仅按 cookie 派生 key 做隔离——cookie 变了就读不到旧缓存，
+    // 最多退回"等网络"，绝不串账号数据。
+
+    private fun cacheKeyOf(credentials: com.hongguotv.core.AccountCredentials) =
+        "c" + credentials.cookie.hashCode().toString()
+
+    /** 把当前账号缓存（收藏/历史/预约 + 计数）落盘；由各拉取成功的调用点触发。 */
+    private fun persistCloudCache() {
+        val credentials = currentCredentials() ?: return
+        val a = _state.value.account
+        runCatching {
+            val favs = JSONArray(a.cloudCacheFavorites.map { it.toJson() })
+            val hist = JSONArray(a.cloudCacheHistory.map { p ->
+                JSONObject()
+                    .put("series", p.series.toJson())
+                    .put("episodeId", p.episodeId)
+                    .put("episodeIndex", p.episodeIndex)
+                    .put("position", p.position)
+                    .put("duration", p.duration)
+                    .put("completed", p.completed)
+                    .put("updatedAt", p.updatedAt)
+            })
+            val res = JSONArray(a.cloudCacheReservations.map { r ->
+                JSONObject()
+                    .put("series", r.series.toJson())
+                    .put("online", r.online)
+                    .put("publishAt", r.publishAt)
+                    .put("publishText", r.publishText)
+                    .put("reservationId", r.reservationId)
+            })
+            val root = JSONObject()
+                .put("accountKey", cacheKeyOf(credentials))
+                .put("favorites", favs)
+                .put("history", hist)
+                .put("reservations", res)
+                .put("cloudFavorites", a.cloudFavorites)
+                .put("cloudHistory", a.cloudHistory)
+                .put("cloudReservationCount", a.cloudReservationCount)
+            accountPrefs.edit().putString("cloudCacheV1", root.toString()).apply()
+        }
+    }
+
+    /**
+     * 从磁盘恢复账号缓存：仅当缓存归属当前账号时才上屏。返回 null 表示无可用缓存。
+     * 计数与列表一起存，避免重启瞬间出现"有海报却显示 0"。
+     */
+    private fun restoreCloudCacheFromDisk(credentials: com.hongguotv.core.AccountCredentials): com.hongguotv.core.CloudCacheSnapshot? {
+        val raw = accountPrefs.getString("cloudCacheV1", null) ?: return null
+        return runCatching {
+            val root = JSONObject(raw)
+            if (root.optString("accountKey") != cacheKeyOf(credentials)) return null
+            fun seriesArray(key: String) = runCatching { JSONArray(root.getString(key)) }
+                .getOrDefault(JSONArray())
+            val favorites = seriesArray("favorites").let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    runCatching { com.hongguotv.core.Series.fromJson(arr.getJSONObject(i)) }.getOrNull()
+                }
+            }
+            val history = seriesArray("history").let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    runCatching {
+                        val o = arr.getJSONObject(i)
+                        com.hongguotv.core.BackupProgress(
+                            com.hongguotv.core.Series.fromJson(o.getJSONObject("series")),
+                            o.optString("episodeId"),
+                            o.optInt("episodeIndex"),
+                            o.optLong("position"),
+                            o.optLong("duration"),
+                            o.optBoolean("completed"),
+                            o.optLong("updatedAt"),
+                        )
+                    }.getOrNull()
+                }
+            }
+            val reservations = seriesArray("reservations").let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    runCatching {
+                        val o = arr.getJSONObject(i)
+                        com.hongguotv.core.CloudReservation(
+                            com.hongguotv.core.Series.fromJson(o.getJSONObject("series")),
+                            o.optBoolean("online"),
+                            o.optLong("publishAt"),
+                            o.optString("publishText"),
+                            o.optString("reservationId"),
+                        )
+                    }.getOrNull()
+                }
+            }
+            com.hongguotv.core.CloudCacheSnapshot(
+                favorites = favorites,
+                history = history,
+                reservations = reservations,
+                cloudFavorites = root.optInt("cloudFavorites", favorites.size),
+                cloudHistory = root.optInt("cloudHistory", history.size),
+                cloudReservationCount = root.optInt("cloudReservationCount", reservations.size),
+            )
+        }.getOrNull()
+    }
+
+    /** 清空落盘缓存：退出登录、开同步、切账号时调用。 */
+    private fun clearCloudCacheDisk() {
+        accountPrefs.edit().remove("cloudCacheV1").apply()
+    }
+
+    /**
+     * 刷新云端缓存：拉取账号云端收藏/历史的完整列表，写入 AccountState 仅供账号页展示。
+     * 与本机追剧库、云同步开关完全无关——缓存素描"账号里有什么"，不参与合并、不改写 library。
+     * 进入账号页时调用，这样手机上新增的收藏/进度，回到电视账号页即可看到。
+     * 预约缓存由 [loadCloudReservations] 在同步关闭时一并写入，两者互补。
+     * 任一态拉取失败就保留上次缓存，不用空列表覆盖（避免网络抖动时海报全空）。
+     */
+    fun refreshCloudCache() {
+        val credentials = currentCredentials() ?: return
+        if (cloudCacheJob?.isActive == true) return
+        cloudCacheJob = viewModelScope.launch {
+            val (favResult, histResult) = coroutineScope {
+                val fav = async(Dispatchers.IO) { runCatching { jsAccount.favorites(credentials) } }
+                val hist = async(Dispatchers.IO) { runCatching { jsAccount.history(credentials) } }
+                fav.await() to hist.await()
+            }
+            val favList = favResult.getOrNull()
+            val histList = histResult.getOrNull()
+            if (favList == null && histList == null) return@launch
+            _state.update { s ->
+                s.copy(
+                    account = s.account.copy(
+                        cloudFavorites = favList?.size ?: s.account.cloudFavorites,
+                        cloudHistory = histList?.size ?: s.account.cloudHistory,
+                        cloudCacheFavorites = favList?.map { it.series } ?: s.account.cloudCacheFavorites,
+                        cloudCacheHistory = histList?.map { it.toMirrorProgress() } ?: s.account.cloudCacheHistory,
+                    ),
+                )
+            }
+            // 拉取成功即落盘，冷启动/断网时这份数据就是账号页的秒显来源。
+            persistCloudCache()
+        }
+    }
+
     /**
      * 拉取云端预约片单：TV 端只读展示，不提供预约/取消。
      * 分「已上线 / 未上线」两态并发请求，合并后写入缓存并刷新追剧页。
@@ -801,6 +970,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 cloudReservations = emptyList()
                 refreshLibraryState()
             }
+            _state.update { it.copy(account = it.account.copy(cloudReservationCount = 0)) }
             return
         }
         if (!force && cloudReservationsJob?.isActive == true) return
@@ -814,14 +984,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 onlineDeferred.await() to upcomingDeferred.await()
             }
             if (online.isFailure || upcoming.isFailure) return@launch
-            cloudReservations = (online.getOrThrow() + upcoming.getOrThrow()).distinctBy { it.series.id }
+            // 预约与收藏/历史同构：拉取后按 RESERVATION 墓碑过滤掉本机已删的项，
+            // 避免「删了又回来」。墓碑在取消预约推云端成功后才清除，此处过滤只是防复活兜底。
+            val tombstones = syncStore.record().tombstones
+                .filter { it.kind == com.hongguotv.core.SyncTombstone.Kind.RESERVATION }
+                .mapTo(HashSet()) { it.seriesId }
+            val all = (online.getOrThrow() + upcoming.getOrThrow())
+                .distinctBy { it.series.id }
+                .filterNot { it.series.id in tombstones }
+            // 云端缓存只在同步关闭（隔离模式）时维护：账号页读缓存的预约计数与海报列表，
+            // 避免用户误以为没登录成功。同步开启后账号页改读本机库，缓存已清空，不能再回写。
+            if (!_state.value.account.syncEnabled) {
+                _state.update {
+                    it.copy(account = it.account.copy(
+                        cloudReservationCount = all.size,
+                        cloudCacheReservations = all,
+                    ))
+                }
+                // 预约拉取成功即落盘（连同当前收藏/历史缓存一起写），冷启动可秒显。
+                persistCloudCache()
+            }
+            // 数据隔离：仅云同步开启时把云端预约写入本机追剧库；关闭时确保追剧页预约 tab 为空。
+            if (_state.value.account.syncEnabled) {
+                cloudReservations = all
+            } else if (cloudReservations.isNotEmpty()) {
+                cloudReservations = emptyList()
+            }
             refreshLibraryState()
         }
     }
 
     /**
      * 取消云端预约：走官方 reserveUpdate 的 op_type=2（[jsAccount.reserve] 传 upcoming=false）。
-     * 先本地移除并刷新 UI（乐观更新），后台提交；失败则恢复缓存并提示，避免"删了又回来"或误删。
+     * 与收藏/历史删除完全同构：先记 RESERVATION 墓碑，再本地移除（乐观更新），后台提交；
+     * 推云端真删成功才清墓碑，失败则保留墓碑——这样下次拉取仍按墓碑过滤，绝不会"删了又回来"。
      */
     fun removeReservation(series: com.hongguotv.core.Series) {
         val credentials = currentCredentials()
@@ -831,6 +1027,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val before = cloudReservations
         val target = before.firstOrNull { it.series.id == series.id } ?: return
+        // 先记墓碑：即使云端提交失败或延迟，后续拉取也会按墓碑过滤，不会再复活。
+        syncStore.addTombstone(series.id, com.hongguotv.core.SyncTombstone.Kind.RESERVATION)
         // 乐观移除：立即从缓存与页面状态删掉。
         cloudReservations = before.filterNot { it.series.id == series.id }
         refreshLibraryState()
@@ -839,18 +1037,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) {
                     jsAccount.reserve(
                         credentials,
-                        com.hongguotv.core.RelatedWork(series = target.series, season = "", upcoming = false),
+                        com.hongguotv.core.RelatedWork(
+                            series = target.series,
+                            season = "",
+                            upcoming = false,
+                            reservationId = target.reservationId,
+                        ),
                     )
                 }
             }.isSuccess
-            if (!ok) {
-                // 云端失败：恢复这条预约，避免用户以为删成功但下次同步又出现。
-                cloudReservations = cloudReservations + target
-                refreshLibraryState()
-                toast("取消预约失败，请稍后重试")
-            } else {
-                toast("已取消预约")
+            if (ok) {
+                // 云端已确认删除，墓碑使命完成；清掉后不影响日后重新预约。
+                syncStore.clearTombstone(series.id, com.hongguotv.core.SyncTombstone.Kind.RESERVATION)
             }
+            // 与收藏/历史同构：删了就是删了，本机不做"失败回滚"。
+            // 云端失败时墓碑保留，下次拉取继续过滤，绝不复活；提示统一，避免"回来又消失"。
+            toast("已取消预约")
         }
     }
 
@@ -873,9 +1075,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             accountPrefs.edit().putString("syncAccountKey", profileId).apply()
         }
         syncStore.bindAccount(key)
-        val record = syncStore.record()
+        // 缓存 ⟺ 同步开关：每次登录（含冷启动恢复、扫码登录）开关都强制归关。
+        // 账号数据以云端缓存形式展示；只有用户主动打开同步，才清空缓存并改读本机库。
+        // 注意只改 mode，不动墓碑——同步期间未推成功的删除意图仍需保留，下次开同步再推。
+        syncStore.setMode(SyncMode.OFF)
         _state.update {
-            it.copy(account = it.account.copy(syncEnabled = record.mode != SyncMode.OFF))
+            it.copy(account = it.account.copy(syncEnabled = false))
         }
     }
 
@@ -897,7 +1102,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 },
             ))
         }
-        if (enabled) runSync()
+        if (enabled) {
+            // 打开同步 = 缓存使命结束：清空云端缓存与计数，账号页此后改读本机库
+            // （runSync 合并后的真实数据）。缓存要等下次登录才重新拉取填充。
+            _state.update {
+                it.copy(account = it.account.copy(
+                    cloudFavorites = 0,
+                    cloudHistory = 0,
+                    cloudReservationCount = 0,
+                    cloudCacheFavorites = emptyList(),
+                    cloudCacheHistory = emptyList(),
+                    cloudCacheReservations = emptyList(),
+                ))
+            }
+            clearCloudCacheDisk()
+            // 打通两端：预约片单先拉回本机，再做收藏/历史的双向同步。
+            loadCloudReservations(force = true)
+            runSync()
+        } else {
+            // 关闭同步 = 数据隔离：云端预约退出本机（预约无本地持久化），立即清空缓存。
+            if (cloudReservations.isNotEmpty()) {
+                cloudReservations = emptyList()
+                refreshLibraryState()
+            }
+            // 切回隔离模式：立刻重拉云端缓存，账号页恢复展示账号真实数据，无需等下次登录。
+            refreshCloudCache()
+            loadCloudReservations(force = true)
+        }
     }
 
     /**
@@ -2791,9 +3022,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 表现为「打开 app 要等十几秒」，完全不合理。剩余候选改为起播后后台补齐。
         val firstPage: List<Series> = runCatching { repository.feed(1, "startup").items }
             .getOrDefault(emptyList())
+        // 首屏严格只取 2 部（够起播 + 1 部备选）：feed(1) 现在常返回 3 部，
+        // 把整页都当首屏快照会让起播前的解析/去重多花时间，也和「约 2 部即起播」不符。
+        // 更大的切剧池交给下面的后台 Job 补齐，不占首屏门控。
         val firstCandidates = firstPage.filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
             .distinctBy { it.id }
-            .take(STARTUP_TARGET_CANDIDATES)
+            .take(STARTUP_FIRST_PAGE_TAKE)
         if (firstCandidates.isEmpty()) {
             // 第一页没有能播的剧：放行到首页，后台也不必再补。
             return@withContext emptyList()
@@ -3251,6 +3485,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun finishLogin(credentials: com.hongguotv.core.AccountCredentials) {
+        // 换账号：先清掉上一个账号的落盘缓存，避免冷启动误读到旧数据（accountKey 校验也会兜底）。
+        clearCloudCacheDisk()
         accountPrefs.edit().putString("credentials", credentials.toJson()).apply()
         _state.update { it.copy(account = it.account.copy(signedIn = true, qrBitmap = null, busy = true, qrHint = "登录成功")) }
         viewModelScope.launch {
@@ -3286,13 +3522,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             ?: keepAvatar,
                         cloudFavorites = favorites?.size ?: current.account.cloudFavorites,
                         cloudHistory = history?.size ?: current.account.cloudHistory,
+                        // 云端缓存：登录即加载云端收藏/历史完整列表，供账号页展示。
+                        cloudCacheFavorites = favorites?.map { fav -> fav.series } ?: current.account.cloudCacheFavorites,
+                        cloudCacheHistory = history?.map { it.toMirrorProgress() } ?: current.account.cloudCacheHistory,
                         message = "登录成功，云端数据已同步",
                     ),
                 )
             }
-            // 预约片单始终以云端为准（TV 端只读），登录成功即拉取。
+            // 拉取到最新收藏/历史即落盘；预约拉取成功会带着这三者一起再写一次。
+            persistCloudCache()
+            // 预约按开关决定去向：登录一律强制归关，此刻写云端缓存供账号页展示；
+            // 不做"自动续同步"。用户手动开启同步时由 setSyncEnabled 触发 runSync。
             loadCloudReservations(force = true)
-            if (_state.value.account.syncEnabled) runSync()
         }
     }
 
@@ -3306,7 +3547,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { runCatching { jsAccount.signOut() } }
             accountPrefs.edit().clear().apply()
-            syncStore.unbind() // 仅解绑命名空间，开关/墓碑按账号保留
+            syncStore.unbind() // 解绑命名空间；开关下次登录强制归关，墓碑按账号保留待下次同步推
             cloudReservationsJob?.cancel()
             cloudReservations = emptyList()
             _state.update { it.copy(account = AccountState(), library = it.library.copy(reservations = emptyList())) }
@@ -3625,6 +3866,8 @@ private const val SCRIPT_SWITCH_WAIT_MS = 20_000L
  */
 private const val STARTUP_FEED_PAGES = 5
 private const val STARTUP_TARGET_CANDIDATES = 12
+/** 首屏起播快照只取 2 部：够起播 + 1 部备选，其余由后台补齐，不占门控时间。 */
+private const val STARTUP_FIRST_PAGE_TAKE = 2
 
 /** 手机号区号循环列表：首项 +86 为默认，其余为常用国际区号。 */
 private val COUNTRY_CODES = listOf("+86", "+852", "+886", "+1", "+44", "+81", "+82")

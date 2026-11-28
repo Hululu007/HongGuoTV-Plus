@@ -78,4 +78,19 @@ data class CloudReservation(
     val online: Boolean,
     val publishAt: Long,
     val publishText: String = "",
+    /** 预约记录 id（官方 row.item_id），取消预约时作为 item_id 提交；为空时回退 series.id。 */
+    val reservationId: String = "",
+)
+
+/**
+ * 账号云端缓存的磁盘快照：收藏/历史/预约列表 + 三个计数。
+ * 冷启动先读它上屏（账号页秒显），网络拉取回来后再覆盖刷新；与本机 library 完全隔离。
+ */
+data class CloudCacheSnapshot(
+    val favorites: List<Series>,
+    val history: List<BackupProgress>,
+    val reservations: List<CloudReservation>,
+    val cloudFavorites: Int,
+    val cloudHistory: Int,
+    val cloudReservationCount: Int,
 )

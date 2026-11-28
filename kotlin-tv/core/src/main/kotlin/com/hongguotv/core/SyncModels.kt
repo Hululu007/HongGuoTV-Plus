@@ -42,7 +42,9 @@ data class SyncTombstone(
 ) {
     enum class Kind(val value: String) {
         FAVORITE("favorite"),
-        HISTORY("history");
+        HISTORY("history"),
+        /** 预约删除墓碑：与收藏/历史同构，删除先记一笔，云端拉取时过滤，推云端真删成功才清除。 */
+        RESERVATION("reservation");
 
         companion object {
             fun from(value: String?) = entries.firstOrNull { it.value == value } ?: HISTORY

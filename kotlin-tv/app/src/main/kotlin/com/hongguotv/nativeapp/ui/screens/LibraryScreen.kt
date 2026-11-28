@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
@@ -102,6 +103,13 @@ fun LibraryScreen(
     var selectMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(emptySet<String>()) }
     LaunchedEffect(tab) {
+        selectMode = false
+        selectedIds = emptySet()
+    }
+    // 多选时返回键分层：先只退出多选模式（清空勾选），再由下一次返回交给顶层回首页。
+    // LibraryScreen 的 BackHandler 位于组合树更深处、注册更晚，会优先于 HongguoApp 顶层
+    // 那个「tab!=HOME 就回首页」的 BackHandler 消费返回键，所以这里拦得住。
+    BackHandler(enabled = selectMode) {
         selectMode = false
         selectedIds = emptySet()
     }
