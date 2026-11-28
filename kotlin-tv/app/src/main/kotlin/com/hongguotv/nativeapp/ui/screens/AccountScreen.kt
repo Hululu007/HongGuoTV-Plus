@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -968,13 +969,21 @@ private fun AccountCenter(
             // 高度充裕，任何字体/密度下都能完整展示，退出登录不会再被挤出屏幕。
             verticalArrangement = Arrangement.spacedBy(d(10)),
         ) {
+            // 立即同步/退出登录纳入左栏焦点链：入口焦点落在「立即同步」，右键到「退出登录」，
+            // 下键顺势进入历史记录。此前入口挂在历史记录上，导航下键直接跳过身份卡，
+            // 两个按钮遥控器永远到不了。禁用态也保持可聚焦，点击时再判断是否响应。
+            val signOutFocus = remember { FocusRequester() }
             IdentityCard(
                 state = state,
                 onSyncNow = onSyncNow,
                 onSignOut = onSignOut,
+                syncNowFocus = entryFocus,
+                signOutFocus = signOutFocus,
+                upFocus = upFocus,
                 modifier = Modifier.fillMaxWidth(),
             )
             // 左侧入口顺序：历史 → 收藏 → 预约 → 云同步（立即同步与退出登录在身份卡内）。
+            // 历史记录上方已有身份卡两个按钮，去掉显式 up，让它几何回到「退出登录」。
             AccountStatEntry(
                 icon = Icons.Rounded.History,
                 title = "历史记录",
@@ -985,8 +994,6 @@ private fun AccountCenter(
                 unit = "部",
                 gated = dataGated,
                 onClick = { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibraryTab.HISTORY) },
-                focusRequester = entryFocus,
-                upFocus = upFocus,
             )
             AccountStatEntry(
                 icon = Icons.Rounded.FavoriteBorder,
@@ -1178,6 +1185,9 @@ private fun IdentityCard(
     state: AccountState,
     onSyncNow: () -> Unit,
     onSignOut: () -> Unit,
+    syncNowFocus: FocusRequester? = null,
+    signOutFocus: FocusRequester? = null,
+    upFocus: FocusRequester? = null,
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(d(22))
@@ -1282,20 +1292,20 @@ private fun IdentityCard(
             ) {
                 IdentityActionButton(
                     icon = Icons.Rounded.Refresh,
-                    title = "立即同步",
-                    hint = if (state.syncEnabled) "拉取云端收藏与进度" else "开启云同步后可用",
-                    enabled = state.syncEnabled && !state.syncBusy,
-                    busy = state.syncBusy,
-                    onClick = onSyncNow,
+                    title = if (state.syncBusy) "同步中…" else "立即同步",
+                    enabled = state.syncEnabled,
+                    onClick = { if (state.syncEnabled && !state.syncBusy) onSyncNow() },
+                    focusRequester = syncNowFocus,
+                    upFocus = upFocus,
                     modifier = Modifier.weight(1f),
                 )
                 IdentityActionButton(
                     icon = Icons.Rounded.Lock,
                     title = "退出登录",
-                    hint = "退出当前红果账号",
                     enabled = true,
-                    busy = false,
                     onClick = onSignOut,
+                    focusRequester = signOutFocus,
+                    upFocus = upFocus,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1303,59 +1313,60 @@ private fun IdentityCard(
     }
 }
 
-/** 身份卡内的紧凑动作按钮：立即同步 / 退出登录共用同一套样式，聚焦时点亮描边。 */
+/**
+ * 身份卡内的紧凑动作按钮：立即同步 / 退出登录共用同一套样式，聚焦时点亮描边。
+ * 去掉了原先下方的说明行，改成单行图标+标题；禁用态仍可聚焦（遥控器必须能到达），
+ * 只是视觉压暗，真正是否响应点击由 onClick 内部判断。
+ */
 @Composable
 private fun IdentityActionButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
-    hint: String,
     enabled: Boolean,
-    busy: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    focusRequester: FocusRequester? = null,
+    upFocus: FocusRequester? = null,
 ) {
     val shape = RoundedCornerShape(d(12))
     FocusSurface(
         onClick = onClick,
-        enabled = enabled && !busy,
+        // 恒为 enabled：TV 上禁用态也必须能被光标选中，否则「焦点无法到达」。
+        enabled = true,
         shape = shape,
         focusScale = 1.03f,
         borderWidth = d(1.2f),
-        modifier = modifier.height(d(66)),
+        focusRequester = focusRequester,
+        modifier = modifier
+            .height(d(52))
+            .then(if (upFocus != null) Modifier.focusProperties { up = upFocus } else Modifier),
     ) { focused ->
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = d(12), vertical = d(8)),
-            verticalArrangement = Arrangement.Center,
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = d(12))
+                .alpha(if (enabled) 1f else 0.5f),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier
-                        .size(d(26))
-                        .clip(RoundedCornerShape(d(8)))
-                        .background(if (focused) Rouge.Veil else Color(0x0AFFFFFF)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        icon, null,
-                        tint = if (focused) Rouge.Bright else Paper.Secondary,
-                        modifier = Modifier.size(d(15)),
-                    )
-                }
-                Spacer(Modifier.width(d(8)))
-                Text(
-                    title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (focused) Paper.Pure else Paper.Primary,
-                    maxLines = 1,
+            Box(
+                Modifier
+                    .size(d(26))
+                    .clip(RoundedCornerShape(d(8)))
+                    .background(if (focused) Rouge.Veil else Color(0x0AFFFFFF)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    icon, null,
+                    tint = if (focused) Rouge.Bright else Paper.Secondary,
+                    modifier = Modifier.size(d(15)),
                 )
             }
-            Spacer(Modifier.height(d(4)))
+            Spacer(Modifier.width(d(8)))
             Text(
-                if (busy) "正在同步…" else hint,
-                style = MaterialTheme.typography.labelSmall,
-                color = Paper.Tertiary,
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (focused) Paper.Pure else Paper.Primary,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1472,8 +1483,12 @@ private fun AccountShelf(
     modifier: Modifier = Modifier,
     content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit,
 ) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(d(10))) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(d(8))) {
+        // 标题与海报左右对齐：海报区加了 contentPadding 留出放大缓冲，标题同步缩进。
+        Row(
+            Modifier.padding(horizontal = d(32)),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 title,
                 style = MaterialTheme.typography.titleMedium,
@@ -1508,7 +1523,17 @@ private fun AccountShelf(
                 }
             }
         } else {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(d(14))) { content() }
+            // 海报聚焦放大 1.04 倍 + 22dp 外发光，贴边会被 LazyRow 裁掉红框。
+            // 首尾两张（第一张左侧 / 最后一张右侧）都会贴边，必须留够缓冲。
+            // 放大单侧外扩约 (1.04-1)*190/2≈4dp，加 22dp 发光扩散，共约 30dp，
+            // 故横向取 32dp 兜底。缩放/发光特效本身不动。
+            LazyRow(
+                contentPadding = PaddingValues(
+                    horizontal = d(32),
+                    vertical = d(10),
+                ),
+                horizontalArrangement = Arrangement.spacedBy(d(14)),
+            ) { content() }
         }
     }
 }

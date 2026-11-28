@@ -107,6 +107,8 @@ fun TopBar(
     tabFocus: Map<Tab, FocusRequester> = emptyMap(),
     /** 当前页面的内容入口暂不可聚焦时，请求上层记住进入意图并在 attach 后重试。 */
     onEnterContent: (Tab) -> Unit = {},
+    /** 焦点是否落在顶栏（含 logo/导航/工具位）：首页返回键据此决定「先回导航栏」还是「退出」。 */
+    onNavFocusChanged: (Boolean) -> Unit = {},
 ) {
     // logo 默认不参与焦点搜索：canFocus=false 时几何搜索命中不了它，
     // 只有用户在最左侧的「首页」上再按一次左键，才临时打开入口并请求焦点。
@@ -135,6 +137,9 @@ fun TopBar(
     Row(
         modifier = modifier
             .fillMaxWidth()
+            // 上报焦点是否在顶栏：首页内容区按返回先把光标钉回导航栏，再按一次才退出。
+            // hasFocus 在顶栏任意子项（logo/导航/搜索/账号）聚焦时为 true。
+            .onFocusChanged { onNavFocusChanged(it.hasFocus) }
             // 顶栏处在屏幕最上方：焦点落到任意导航项/工具位（含登录后的账号 chip）后，
             // 若再按「上」，系统几何搜索找不到更上方的落点，焦点会整块丢失（屏幕无高亮）。
             // 这里在顶栏容器层统一兜住「上」键，钉回当前选中项，保证焦点始终留在导航栏。

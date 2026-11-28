@@ -182,7 +182,11 @@ fun CreatorSheet(
                                 columns = GridCells.Fixed(columns),
                                 state = grid,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(bottom = d(8)),
+                                // 顶部 32dp：第一排聚焦放大 1.04 倍 + 22dp 发光，否则上边被裁。
+                                // 底部 56dp：焦点节点只覆盖海报 Box，剧名在它下方的独立 Column 里；
+                                // bringIntoView 只把海报滚进视口，底部留白不够时剧名被截在视口外，
+                                // 最后一排海报也会贴边显示不全。留出约一整行剧名高度让焦点卡片完整可见。
+                                contentPadding = PaddingValues(top = d(32), bottom = d(56)),
                                 verticalArrangement = Arrangement.spacedBy(d(20)),
                                 horizontalArrangement = Arrangement.spacedBy(d(14)),
                             ) {

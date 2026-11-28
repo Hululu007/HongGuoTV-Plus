@@ -959,8 +959,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 拉取云端预约片单：TV 端只读展示，不提供预约/取消。
-     * 分「已上线 / 未上线」两态并发请求，合并后写入缓存并刷新追剧页。
+     * 拉取云端预约片单：分「已上线 / 未上线」两态并发请求，合并后写入缓存并刷新追剧页。
+     * 取消预约走 [removeReservation]（含云端校验与墓碑防复活），不再只读。
      * 未登录时清空缓存，避免切账号后串数据。
      */
     fun loadCloudReservations(force: Boolean = false) {
@@ -1004,11 +1004,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // 预约拉取成功即落盘（连同当前收藏/历史缓存一起写），冷启动可秒显。
                 persistCloudCache()
             }
-            // 数据隔离：仅云同步开启时把云端预约写入本机追剧库；关闭时确保追剧页预约 tab 为空。
+            // 与收藏/历史同构：仅云同步开启时把云端预约写入本机追剧库；
+            // 关闭同步后保留已拉回的预约（不清空），和收藏/历史关闭后仍留在追剧页一致。
+            // 只有退出登录/未登录才会清空（见 signOut 与开头的 credentials 判空）。
             if (_state.value.account.syncEnabled) {
                 cloudReservations = all
-            } else if (cloudReservations.isNotEmpty()) {
-                cloudReservations = emptyList()
             }
             refreshLibraryState()
         }
@@ -1033,26 +1033,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         cloudReservations = before.filterNot { it.series.id == series.id }
         refreshLibraryState()
         viewModelScope.launch {
-            val ok = runCatching {
-                withContext(Dispatchers.IO) {
-                    jsAccount.reserve(
-                        credentials,
-                        com.hongguotv.core.RelatedWork(
-                            series = target.series,
-                            season = "",
-                            upcoming = false,
-                            reservationId = target.reservationId,
-                        ),
-                    )
+            // 不能只凭 reserveUpdate 返回 code=0 就认成功：官方该接口存在「返回 0 却没真删」
+            // 的情况，此前墓碑被提前清掉，重拉预约就「又出现了」。
+            // 这里改为删除后重新拉云端校验是否真删；并用「预约记录 id / 剧集 id」两种口径兜底，
+            // 覆盖不同版本接口对 item_id 的要求。只有确认云端没了才清墓碑。
+            val idCandidates = listOfNotNull(
+                target.reservationId.takeIf { it.isNotBlank() },
+                series.id.takeIf { it.isNotBlank() },
+            ).distinct()
+            var removed = false
+            for (id in idCandidates) {
+                val submitted = runCatching {
+                    withContext(Dispatchers.IO) {
+                        jsAccount.reserve(
+                            credentials,
+                            com.hongguotv.core.RelatedWork(
+                                series = target.series,
+                                season = "",
+                                upcoming = false,
+                                reservationId = id,
+                            ),
+                        )
+                    }
+                }.isSuccess
+                if (!submitted) continue
+                // 重新拉两态云端预约，确认这条确实不在了才算真正同步删除。
+                removed = withContext(Dispatchers.IO) {
+                    val online = runCatching { jsAccount.reservations(credentials, true) }.getOrNull()
+                    val upcoming = runCatching { jsAccount.reservations(credentials, false) }.getOrNull()
+                    online != null && upcoming != null &&
+                        (online + upcoming).none { it.series.id == series.id }
                 }
-            }.isSuccess
-            if (ok) {
-                // 云端已确认删除，墓碑使命完成；清掉后不影响日后重新预约。
-                syncStore.clearTombstone(series.id, com.hongguotv.core.SyncTombstone.Kind.RESERVATION)
+                if (removed) break
             }
-            // 与收藏/历史同构：删了就是删了，本机不做"失败回滚"。
-            // 云端失败时墓碑保留，下次拉取继续过滤，绝不复活；提示统一，避免"回来又消失"。
-            toast("已取消预约")
+            if (removed) {
+                // 云端确认删除：墓碑使命完成，清掉后不影响日后重新预约。
+                syncStore.clearTombstone(series.id, com.hongguotv.core.SyncTombstone.Kind.RESERVATION)
+                toast("已取消预约")
+            } else {
+                // 云端未能确认删除：保留墓碑，下次拉取仍按墓碑过滤，本机绝不复活。
+                toast("已在本机取消预约，云端同步稍后重试")
+            }
         }
     }
 
@@ -1120,12 +1141,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             loadCloudReservations(force = true)
             runSync()
         } else {
-            // 关闭同步 = 数据隔离：云端预约退出本机（预约无本地持久化），立即清空缓存。
-            if (cloudReservations.isNotEmpty()) {
-                cloudReservations = emptyList()
-                refreshLibraryState()
-            }
+            // 关闭同步 = 数据隔离，但预约与收藏/历史同构：同步开时拉回本机的预约继续留在追剧页，
+            // 不清空 cloudReservations。只有退出登录/未登录才清空。
             // 切回隔离模式：立刻重拉云端缓存，账号页恢复展示账号真实数据，无需等下次登录。
+            // loadCloudReservations 在同步关分支只维护账号页缓存、不再动本机预约列表。
             refreshCloudCache()
             loadCloudReservations(force = true)
         }

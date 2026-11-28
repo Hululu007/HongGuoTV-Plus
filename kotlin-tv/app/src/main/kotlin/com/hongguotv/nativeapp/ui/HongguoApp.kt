@@ -78,6 +78,9 @@ fun HongguoApp(vm: AppViewModel) {
     // 覆盖三个阶段：门控期间（feed 加载中）、启动播放器、feed 为空已放行。
     // 用掉后置 false，之后在首页按返回才正常退出，符合标准返回栈。
     var startupBackGuard by remember { mutableStateOf(vm.extras.startupAutoplay) }
+    // 首页焦点是否在顶栏：内容区按返回先把光标钉回导航栏（不退出），
+    // 已在导航栏再按返回才退出 app。由 TopBar 的 onFocusChanged 实时上报。
+    var navFocused by remember { mutableStateOf(true) }
     var clock by remember { mutableStateOf("") }
     var showApiStatus by remember { mutableStateOf(false) }
     // 启动选剧第一层的上下键切剧请求（索引）；由下方 LaunchedEffect 拉取新剧分集并重建播放器。
@@ -394,6 +397,12 @@ fun HongguoApp(vm: AppViewModel) {
         if (startupBackGuard) {
             startupBackGuard = false
             startupGate = false
+        } else if (!navFocused) {
+            // 焦点还在内容区（hero/海报等）：先把光标钉回当前导航项，不退出。
+            // navFocused 只由 TopBar 的 onFocusChanged 按真实焦点回置：
+            // 焦点成功回到导航栏后变 true，再按一次才退出；请求失败则保持 false，
+            // 下次返回继续尝试钉回，绝不会「光标没回去却直接退出」。
+            tabAnchors[Tab.HOME]?.tryRequestFocus()
         } else {
             (context as? Activity)?.finish()
         }
@@ -473,6 +482,7 @@ fun HongguoApp(vm: AppViewModel) {
                         onApiStatus = { showApiStatus = true },
                         contentEntry = entryOf(tab)?.takeIf { contentReady },
                         tabFocus = tabAnchors,
+                        onNavFocusChanged = { navFocused = it },
                         onEnterContent = { selected ->
                             // 仅记录当前选中页的进入意图；不因焦点所在的导航项切换页面。
                             // 即使即时 requestFocus 失败，也由 pendingContent 等待 attach 后重试。
