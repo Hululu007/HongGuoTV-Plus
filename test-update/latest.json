@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "7775a4f6a4777d34ca4694102d0979f2d73afb26",
-  "versionCode": 120,
-  "versionName": "0.0.120",
+  "sourceCommit": "14f437e71358fcb5c34fdfe14fe46de19e7fef05",
+  "versionCode": 121,
+  "versionName": "0.0.121",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.120",
+  "tag": "hongguotv-bate-v0.0.121",
   "apk": {
-    "name": "HongguoTV-0.0.120.apk",
-    "size": 5728144,
-    "sha256": "17503e339948298c9229e67d368695be21e27f2ac8d3a2b414e1569fc623b90d",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.120/HongguoTV-0.0.120.apk"
+    "name": "HongguoTV-0.0.121.apk",
+    "size": 5744528,
+    "sha256": "46512f424d69fc8b3c3c237ab1300a4ca84cec64ddb46f58b7c19f50dd814b88",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.121/HongguoTV-0.0.121.apk"
   },
-  "notes": "【其他功能与问题修复】\n- 修复首页上键快速连按闪退：顶栏上键节流与 hero 回顶滚动去重\n- 账号云端缓存落盘与同步隔离重构：预约纳入墓碑防复活、三排海报与空态"
+  "notes": "【焦点与遥控器】\n- 账户页按钮焦点与海报边距、预约同步保留、首页返回键修复\n【其他功能与问题修复】\n- 全局层级返回栈重构、feed 绝对优先与元数据落盘，合入 PR28 详情生命周期修复"
 }
