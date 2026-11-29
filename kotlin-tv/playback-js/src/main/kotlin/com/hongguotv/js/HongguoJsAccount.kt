@@ -197,6 +197,13 @@ class HongguoJsAccount(
             out += Creator(
                 id = id,
                 name = row.optString("name"),
+                // 脚本已在 creatorList 里下发 avatar（见 buildAccountRequest 的注释），
+                // 这里必须读出来：否则列表头像恒空，只能等 creatorProfile 二次请求补，
+                // 一旦那次失败/超时出品方就没头像，表现为「有的有有的没有」。
+                // 同 toCreator 走一遍归一化，兼容 avatar/avatarUrl 两种字段名。
+                avatar = ImageUrls.normalize(
+                    row.optString("avatar").ifBlank { row.optString("avatarUrl") },
+                ),
                 relativeType = row.optInt("relativeType"),
                 following = if (row.has("following") && !row.isNull("following")) row.optBoolean("following") else null,
                 canFollow = row.optBoolean("canFollow"),
