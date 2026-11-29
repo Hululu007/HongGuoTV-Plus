@@ -28,7 +28,7 @@ class JsCallResult(
  * 为什么是池而不是「一次调用一个 runtime」：quickjs-kt 1.0.18 的 native 层把 jclass
  * 全局引用放在进程级 static、全程无锁，运行期 create/close 并发会触发 native SIGABRT。
  * 池把全部 create 集中到预热阶段（[runtimeGate] 下串行完成），运行期只借还不创建，
- * static 槽冻结后 evaluate 可安全并发——既保住稳定性，又恢复脚本并发、省掉每次新建开销。
+ * static 槽冻结后 evaluate 可安全并发——既保住稳定性，又恢复任务并发、省掉每次新建开销。
  *
  * 状态隔离：每次借出都会重装 host 绑定、注入设备身份、重新 evaluate(main.js 字节码)，
  * 把 globalThis 上的 HongguoAPI 等导出重建一遍，语义等同「全新 runtime」；调用结束归还。

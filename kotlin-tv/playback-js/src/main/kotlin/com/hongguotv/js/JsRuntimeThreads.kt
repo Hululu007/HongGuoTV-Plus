@@ -2,12 +2,16 @@
 package com.hongguotv.js
 
 import com.dokar.quickjs.QuickJs
+import com.hongguotv.core.JsConcurrency
+import com.hongguotv.core.JsConcurrencySettings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.ArrayDeque
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -38,7 +42,7 @@ internal object JsRuntimeThreads {
      *
      * 稳定与并发如何兼得：create 全部集中在池预热阶段、在这把锁下串行完成；
      * 预热结束后进程级 static 槽不再变化，运行期只从池借还 runtime、不再 create/close，
-     * evaluate 阶段对这些槽只读，于是 [POOL_SIZE] 个 runtime 可以真正并发执行脚本。
+     * evaluate 阶段对这些槽只读，于是 [MAX_POOL_SIZE] 个 runtime 可以真正并发执行脚本。
      * 库内 jsMutex/interruptMutex 是实例级的，正好保护每个借出的 runtime。
      *
      * 锁的持有者必须是 [dispatcher] 上的协程：create 要在同一线程上下文，
@@ -47,18 +51,20 @@ internal object JsRuntimeThreads {
     val runtimeGate = Mutex()
 
     /**
-     * 常驻 runtime 池大小 = 脚本并发上限。
+     * 常驻 runtime 池大小 = 支持的**最大**并发（对应「极致」档）。
      *
-     * 取 4 而不是拉满 [THREAD_COUNT]：一个脚本调用在 evaluate 里 await 时，QuickJs 会往
-     * dispatcher 派发微任务/promise 回调，需要空闲线程接手；4 个并发 + 2 个余量最稳，
-     * 也避免一次性常驻过多 runtime 抬高内存（每个 runtime 上限 96MB，实际常驻远小于此）。
+     * 池按最大档一次预热到位，运行期不再 create/close（native static 槽冻结）。实际并发
+     * 由 [gate] 动态闸门按 [JsConcurrencySettings] 的档位限制，因此改档位无需重建 runtime。
+     * 取 8 且不更高：一个脚本调用在 evaluate 里 await 时，QuickJs 会往 dispatcher 派发
+     * 微任务/promise 回调，需要空闲线程接手；8 个并发 + 2 个余量，避免常驻过多 runtime
+     * 抬高内存（每个 runtime 上限 96MB，实际常驻远小于此）。
      */
-    const val POOL_SIZE = 4
+    private const val MAX_POOL_SIZE = 8
 
     /**
-     * 线程池大小：需大于 [POOL_SIZE]，给 QuickJs 内部派发的任务留余量，避免自我阻塞。
+     * 线程池大小：需大于 [MAX_POOL_SIZE]，给 QuickJs 内部派发的任务留余量，避免自我阻塞。
      */
-    private const val THREAD_COUNT = 6
+    private const val THREAD_COUNT = 10
     private const val STACK_SIZE = 8L * 1024 * 1024
     private const val KEEP_ALIVE_SECONDS = 30L
 
@@ -88,14 +94,86 @@ internal object JsRuntimeThreads {
      * 池内 runtime 全程不 close（进程生命周期常驻），因此 instance_count 永远 > 0，
      * native 的 clear_jni_refs_cache 从不触发，static 槽在预热后完全冻结。
      */
-    private val pool = Channel<QuickJs>(POOL_SIZE)
+    private val pool = Channel<QuickJs>(MAX_POOL_SIZE)
+
+    /**
+     * 动态并发闸门：许可上限 = 当前档位的 [JsConcurrency.permits]，运行期可调。
+     * 借 runtime 前先 acquire 一个许可，归还时 release。降档时把上限调小，已借出的调用
+     * 不受影响（归还时 release 会按新上限收敛），新调用排队等待。
+     */
+    private val gate = DynamicGate(JsConcurrencySettings.get().permits)
 
     /** 进程内所有 QuickJs.create 只发生在 ensurePool 里、且在此锁与 runtimeGate 下串行。 */
     private val initGate = Mutex()
     @Volatile private var poolReady = false
 
+    /** 当前生效的并发档位 key，仅在变化时同步给闸门并打日志。 */
+    @Volatile private var appliedConcurrencyKey: String? = null
+
     /**
-     * 预热池：一次性串行创建 [POOL_SIZE] 个 runtime。
+     * 把设置页的档位同步到闸门。每次借 runtime 前调用，因此设置页改档后下一次调用即生效，
+     * 无需重建 runtime 或重启 App。
+     */
+    private fun applyConcurrency() {
+        val desired = JsConcurrencySettings.get()
+        if (desired.key == appliedConcurrencyKey) return
+        appliedConcurrencyKey = desired.key
+        gate.setPermits(desired.permits)
+        JsRuntimeDiagnostics.event(
+            "JS_CONCURRENCY_APPLIED",
+            mapOf("level" to desired.key, "permits" to desired.permits),
+        )
+    }
+
+    /**
+     * 许可上限可变的挂起式闸门，语义等同 [kotlinx.coroutines.sync.Semaphore]，但 permits
+     * 可在运行期增减。挂起等待而非阻塞线程（线程池要留给 QuickJs 的微任务回调）。
+     */
+    internal class DynamicGate(initial: Int) {
+        private val lock = Any()
+        private var permits = initial.coerceAtLeast(1)
+        private var inUse = 0
+        private val waiters = ArrayDeque<CompletableDeferred<Unit>>()
+
+        suspend fun acquire() {
+            val waiter: CompletableDeferred<Unit> = synchronized(lock) {
+                if (inUse < permits && waiters.isEmpty()) {
+                    inUse++
+                    CompletableDeferred<Unit>().also { it.complete(Unit) }
+                } else {
+                    CompletableDeferred<Unit>().also { waiters.addLast(it) }
+                }
+            }
+            waiter.await()
+        }
+
+        fun release() {
+            synchronized(lock) {
+                // 先冲减持有数；降档后 inUse 可能短暂超过 permits，这里逐次收敛。
+                // 再统一放行等待者：仅当 inUse < permits（放行后不超上限）时唤醒。
+                inUse = (inUse - 1).coerceAtLeast(0)
+                drainWaitersLocked()
+            }
+        }
+
+        fun setPermits(value: Int) {
+            synchronized(lock) {
+                permits = value.coerceAtLeast(1)
+                drainWaitersLocked()
+            }
+        }
+
+        /** 许可变宽时唤醒等待者，直到用满许可或无人等待。 */
+        private fun drainWaitersLocked() {
+            while (inUse < permits && waiters.isNotEmpty()) {
+                inUse++
+                waiters.pollFirst().complete(Unit)
+            }
+        }
+    }
+
+    /**
+     * 预热池：一次性串行创建 [MAX_POOL_SIZE] 个 runtime。
      *
      * 双重锁：runtimeGate 防止与任何其它 create 路径（如旧的 canCompile）交错；
      * initGate + poolReady 保证只预热一次。全部 create 完成后 static 槽稳定，
@@ -107,7 +185,7 @@ internal object JsRuntimeThreads {
             if (poolReady) return
             withContext(dispatcher) {
                 runtimeGate.withLock {
-                    repeat(POOL_SIZE) {
+                    repeat(MAX_POOL_SIZE) {
                         val js = QuickJs.create(dispatcher)
                         js.memoryLimit = MEMORY_LIMIT
                         js.maxStackSize = 4L * 1024 * 1024
@@ -116,18 +194,22 @@ internal object JsRuntimeThreads {
                 }
             }
             poolReady = true
-            JsRuntimeDiagnostics.event("JS_POOL_READY", mapOf("size" to POOL_SIZE))
+            applyConcurrency()
+            JsRuntimeDiagnostics.event("JS_POOL_READY", mapOf("size" to MAX_POOL_SIZE))
         }
     }
 
     /** 借一个 runtime；借用者对它有独占使用权，用完必须 [recycle]。 */
     suspend fun borrow(): QuickJs {
         ensurePool()
+        applyConcurrency()
+        gate.acquire()
         return pool.receive()
     }
 
     /** 归还 runtime。超时/异常同样归还——官方支持中断后复用，下次借出会重建 globalThis。 */
     fun recycle(js: QuickJs) {
         pool.trySend(js)
+        gate.release()
     }
 }

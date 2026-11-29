@@ -240,6 +240,8 @@ data class SettingsSnapshot(
     // ---- 网络 ----
     val dnsProvider: String = "tencent",
     val dnsCustom: String = "",
+    /** QuickJS 任务并发档位，见 [com.hongguotv.core.JsConcurrency]。 */
+    val jsConcurrency: String = "balanced",
 ) {
     /** 0 表示跟随屏幕宽度自动计算。 */
     val effectivePosterColumns: Int get() = posterColumns.coerceIn(0, 8)

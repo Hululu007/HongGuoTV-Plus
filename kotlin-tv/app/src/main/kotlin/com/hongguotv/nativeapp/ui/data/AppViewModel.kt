@@ -44,6 +44,8 @@ import com.hongguotv.core.AppUpdateRepository
 import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.DnsProvider
 import com.hongguotv.core.DnsSettings
+import com.hongguotv.core.JsConcurrency
+import com.hongguotv.core.JsConcurrencySettings
 import com.hongguotv.core.NetworkTuning
 import com.hongguotv.js.HongguoJs
 import com.hongguotv.js.HongguoJsAccount
@@ -368,6 +370,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val provider = prefs.getString("dnsProvider", DnsProvider.TENCENT.key)
         val custom = prefs.getString("dnsCustom", "")
         DnsSettings.update(provider, custom)
+        // 并发档位在脚本门面加载前恢复，保证第一次脚本调用就按用户档位限流。
+        JsConcurrencySettings.set(prefs.getString("jsConcurrency", JsConcurrency.BALANCED.key))
     }
 
     fun setDnsProvider(key: String) {
@@ -390,6 +394,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         DnsSettings.update(prefs.getString("dnsProvider", DnsProvider.TENCENT.key), servers.joinToString(", "))
         touchSettings()
         toast(if (servers.isEmpty()) "自定义 DNS 已清空" else "DNS · ${servers.joinToString(", ")}")
+    }
+
+    fun setJsConcurrency(key: String) {
+        val level = JsConcurrency.of(key)
+        prefs.edit().putString("jsConcurrency", level.key).apply()
+        JsConcurrencySettings.set(level.key)
+        touchSettings()
+        toast("任务并发 · ${level.label}（${level.hint}）")
     }
 
     private fun bootstrapPreferences() {
@@ -3013,6 +3025,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         remoteMenu = extras.remoteMenuAction,
         dnsProvider = DnsSettings.provider().key,
         dnsCustom = DnsSettings.customText(),
+        jsConcurrency = JsConcurrencySettings.get().key,
     )
 
     fun setQuality(value: Int) {

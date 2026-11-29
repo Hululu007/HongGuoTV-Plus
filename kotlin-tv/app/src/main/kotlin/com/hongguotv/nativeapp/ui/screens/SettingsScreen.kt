@@ -85,6 +85,7 @@ import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.DnsProvider
 import com.hongguotv.core.DnsSettings
+import com.hongguotv.core.JsConcurrency
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.core.VideoFrameMode
@@ -812,6 +813,23 @@ private fun androidx.compose.foundation.lazy.LazyListScope.networkPanel(
         }
     }
     item { InfoRow("当前 DNS", DnsSettings.describe()) }
+    item {
+        val level = JsConcurrency.of(snapshot.jsConcurrency)
+        SettingRow(
+            title = "任务并发",
+            description = "同时请求接口的路数；保守最稳，极致最快，切换后立即生效",
+            value = level.label,
+            onClick = {
+                onChoice(
+                    ChoiceRequest(
+                        title = "任务并发",
+                        choices = JsConcurrency.entries.map { Choice(it.key, it.label, it.hint) },
+                        selected = level.key,
+                    ) { key -> vm.setJsConcurrency(key) },
+                )
+            },
+        )
+    }
     item {
         SettingRow(
             title = "接口状态",
