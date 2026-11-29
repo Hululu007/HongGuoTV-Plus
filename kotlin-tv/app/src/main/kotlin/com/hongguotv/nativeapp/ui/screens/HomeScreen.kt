@@ -101,21 +101,22 @@ fun HomeScreen(
     entryFocus: FocusRequester? = null,
     /** 内容区最上行的「上」目标：本页导航项，避免几何搜索跑到别页/工具位。 */
     upFocus: FocusRequester? = null,
+    /** 焦点回到顶栏时递增：把列表滚回顶部，让 hero 完整显示、顶栏按下可重新进 hero。 */
+    returnToTopTick: Int = 0,
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val hero = state.hero
     // Hero 分成两个遥控器焦点层：浏览层负责左右切换海报，确定键进入按钮层。
     // 导航栏下移优先落在稳定的浏览焦点；海报为空时才回退到第一排内容。
+    // 注意：这个锚点挂在 LazyColumn 的 item("hero") 上，滚到深处片单时会被回收 dispose。
+    // 因此绝不能让下方片单的 focusProperties{up} 指回它——否则焦点引擎请求一个已解绑的
+    // requester，抛 "FocusRequester is not initialized"（从深处海报快速上移必然闪退）。
     val heroBrowseFocus = remember(entryFocus) { entryFocus ?: FocusRequester() }
     // 只有第一排片单真实存在时才创建下移目标；没有片单时不能把一个未挂载的
     // FocusRequester 塞进 focusProperties，否则按下可能请求一个不存在的焦点节点。
-    val firstShelfFocus = remember(entryFocus, hero.isEmpty(), state.visibleShelves.isNotEmpty()) {
-        when {
-            state.visibleShelves.isEmpty() -> null
-            hero.isEmpty() -> entryFocus ?: FocusRequester()
-            else -> FocusRequester()
-        }
+    val firstShelfFocus = remember(state.visibleShelves.isNotEmpty()) {
+        if (state.visibleShelves.isEmpty()) null else FocusRequester()
     }
     val playFocus = remember { FocusRequester() }
     val favoriteFocus = remember { FocusRequester() }
@@ -128,6 +129,17 @@ fun HomeScreen(
     // 每次都 launch 一个 scrollToItem 会与焦点自动滚动（bringIntoView）打架导致闪退。
     // 先取消上一次未完成的回顶，只保留最后一次请求。
     var heroScrollJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // 焦点回到顶栏时把列表滚回顶部，让 hero 完整显示。
+    // 复用 heroScrollJob 去重：与 hero 自身 onFocusChanged 的回顶共用，同一时刻只留一个滚动。
+    // 只在确实偏离顶部时滚，避免每次回顶都无谓触发滚动。
+    LaunchedEffect(returnToTopTick) {
+        if (returnToTopTick > 0 &&
+            (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0)
+        ) {
+            heroScrollJob?.cancel()
+            heroScrollJob = launch { listState.scrollToItem(0) }
+        }
+    }
     // 主视觉自动轮播：7 秒换一张，用户从详情返回时仍停留在原来的位置。
     LaunchedEffect(hero.map { it.id }, heroFocused, state.heroIndex) {
         if (hero.size <= 1 || heroFocused) return@LaunchedEffect
@@ -361,7 +373,12 @@ fun HomeScreen(
                         onResume = onResume,
                         onCollection = onCollection,
                         firstFocus = if (index == 0) firstShelfFocus else null,
-                        upFocus = if (index == 0) heroBrowseFocus else null,
+                        // 闪退修复：第一排的「上」绝不指向 hero 瞄点（heroBrowseFocus）。
+                        // 它挂在 LazyColumn item("hero") 上，滚到深处片单时会被回收解绑；
+                        // 从深处快速上移到第一排后，焦点引擎沿 up 请求这个已解绑的 requester
+                        // 就抛 "FocusRequester is not initialized"。改用导航项锚点（常驻 attach），
+                        // 从任意深度上移都安全。
+                        upFocus = if (index == 0) upFocus else null,
                     )
                 }
                 item(key = "footer") {

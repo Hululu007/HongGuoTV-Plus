@@ -80,6 +80,8 @@ fun RankingScreen(
     modifier: Modifier = Modifier,
     entryFocus: FocusRequester? = null,
     upFocus: FocusRequester? = null,
+    /** 焦点回到顶栏时递增：把列表滚回顶部初始位置。 */
+    returnToTopTick: Int = 0,
 ) {
     val listState = rememberLazyListState()
     // 无限滚动：订阅布局信息而不是用 derivedStateOf 当 key——
@@ -113,6 +115,14 @@ fun RankingScreen(
 
     // 换榜/换内容都回顶部：旧榜的滚动位置留在这里会让人以为「榜单没切换」。
     LaunchedEffect(state.kind, state.board) { listState.scrollToItem(0) }
+    // 焦点回到顶栏时回顶：只在确实偏离顶部时滚，避免无谓触发。
+    LaunchedEffect(returnToTopTick) {
+        if (returnToTopTick > 0 &&
+            (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0)
+        ) {
+            listState.scrollToItem(0)
+        }
+    }
 
     Box(modifier.fillMaxSize()) {
         when {

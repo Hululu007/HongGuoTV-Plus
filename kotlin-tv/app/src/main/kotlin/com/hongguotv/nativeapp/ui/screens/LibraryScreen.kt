@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -80,7 +81,11 @@ fun LibraryScreen(
     onInitialTabConsumed: () -> Unit = {},
     entryFocus: FocusRequester? = null,
     upFocus: FocusRequester? = null,
+    /** 焦点回到顶栏时递增：把列表滚回顶部初始位置。 */
+    returnToTopTick: Int = 0,
 ) {
+    // 网格滚动状态：聚焦回顶栏时需要把列表滚回顶部初始位置。
+    val gridState = rememberLazyGridState()
     // 「观看历史」排在前且为默认入口：进入追剧页先看历史。
     // 计数/落点全部按枚举类型判断，避免依赖顺序；entryFocus 也绑到历史标签。
     val historyIndex = LibraryTab.entries.indexOf(LibraryTab.HISTORY)
@@ -96,6 +101,16 @@ fun LibraryScreen(
         }
     }
     val current = LibraryTab.entries[tab.coerceIn(0, LibraryTab.entries.lastIndex)]
+    // 焦点回到顶栏时回顶：只在确实偏离顶部时滚，避免无谓触发。
+    LaunchedEffect(returnToTopTick) {
+        if (returnToTopTick > 0 &&
+            (gridState.firstVisibleItemIndex != 0 || gridState.firstVisibleItemScrollOffset != 0)
+        ) {
+            gridState.scrollToItem(0)
+        }
+    }
+    // 切换分区后回到顶部：避免上一个分区的滚动位置残留在新分区里。
+    LaunchedEffect(current) { gridState.scrollToItem(0) }
     val favorites = state.favorites
     val history = state.history
     val reservations = state.reservations
@@ -106,9 +121,9 @@ fun LibraryScreen(
         selectMode = false
         selectedIds = emptySet()
     }
-    // 多选时返回键分层：先只退出多选模式（清空勾选），再由下一次返回交给顶层回首页。
+    // 多选时返回键分层：先只退出多选模式（清空勾选），下一次返回才交给顶层走正常层级。
     // LibraryScreen 的 BackHandler 位于组合树更深处、注册更晚，会优先于 HongguoApp 顶层
-    // 那个「tab!=HOME 就回首页」的 BackHandler 消费返回键，所以这里拦得住。
+    // 那个主页面分层 BackHandler 消费返回键，所以这里拦得住。
     BackHandler(enabled = selectMode) {
         selectMode = false
         selectedIds = emptySet()
@@ -154,6 +169,7 @@ fun LibraryScreen(
 
     Box(modifier.fillMaxSize()) {
         LazyVerticalGrid(
+            state = gridState,
             columns = GridCells.Fixed(if (ui.compact) 5 else 6),
             modifier = Modifier
                 .fillMaxSize()

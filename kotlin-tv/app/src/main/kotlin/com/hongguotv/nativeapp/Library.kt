@@ -73,6 +73,17 @@ class Library(context: Context) {
     private var index: LibraryIndex? = null
     private val homes = mutableMapOf<ContentType, CatalogPage>()
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
+    // 启动播放 feed 候选快照：与首页缓存分开存放，命中即零网络起播。
+    private var startupFeed: List<Series> = emptyList()
+    private var startupFeedSavedAt = 0L
+
+    private data class LoadedState(
+        val index: LibraryIndex,
+        val homes: Map<ContentType, CatalogPage>,
+        val stamps: Map<ContentType, Long>,
+        val feed: List<Series>,
+        val feedAt: Long,
+    )
     private var loading = false
     private var closed = false
     private val readyCallbacks = mutableListOf<() -> Unit>()
@@ -146,15 +157,23 @@ class Library(context: Context) {
                 if (homeWritesReady && oldKeys.isNotEmpty() && migration.commit()) {
                     prefs.edit().also { edit -> oldKeys.forEach(edit::remove) }.commit()
                 }
-                Triple(loaded, cached, stamps)
+                // 启动 feed 快照：独立 key，坏数据/过期由 StartupFeedSnapshot.decode 挡掉。
+                val feedRaw = homeValues["startup-feed"] as? String
+                val feed = feedRaw?.let { StartupFeedSnapshot.decode(it, now) }.orEmpty()
+                val feedAt = feedRaw?.let { raw ->
+                    if (feed.isNotEmpty()) runCatching { org.json.JSONObject(raw).getLong("savedAt") }.getOrDefault(0L) else 0L
+                } ?: 0L
+                LoadedState(loaded, cached, stamps, feed, feedAt)
             }
             main.post {
                 loading = false
                 if (closed) { readyCallbacks.clear(); errorCallbacks.clear(); return@post }
                 val ready = readyCallbacks.toList(); readyCallbacks.clear()
                 val errors = errorCallbacks.toList(); errorCallbacks.clear()
-                result.onSuccess { (loaded, cached, stamps) ->
-                    index = loaded; homes.putAll(cached); homeSavedAt.putAll(stamps)
+                result.onSuccess { state ->
+                    index = state.index
+                    homes.putAll(state.homes); homeSavedAt.putAll(state.stamps)
+                    startupFeed = state.feed; startupFeedSavedAt = state.feedAt
                     ready.forEach { it() }
                 }.onFailure { failure -> errors.forEach { it(failure) } }
             }
@@ -241,6 +260,31 @@ class Library(context: Context) {
         homes[type] = CatalogPage(retained, hasMore)
         homeSavedAt[type] = now
         homeWrites.submit(mapOf("home-${type.storedValue}" to { CatalogSnapshot.encode(retained, hasMore, now) }))
+    }
+
+    /** 启动播放 feed 候选：命中返回带分集的剧，未加载/过期/坏数据返回空。 */
+    fun cachedStartupFeed(): List<Series> {
+        state()
+        val age = System.currentTimeMillis() - startupFeedSavedAt
+        return startupFeed.takeIf { it.isNotEmpty() && age in 0..7 * 24 * 60 * 60 * 1000L } ?: emptyList()
+    }
+
+    /** 起播后把最新 feed 快照落盘，下次启动即可零网络起播。 */
+    fun cacheStartupFeed(items: List<Series>) {
+        state()
+        if (items.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val retained = items.take(30)
+        startupFeed = retained
+        startupFeedSavedAt = now
+        homeWrites.submit(mapOf("startup-feed" to { StartupFeedSnapshot.encode(retained, now) }))
+    }
+
+    /** 脚本切换后剧 ID / 分集 vid 可能对不上，清掉快照避免下次起播旧剧失败。 */
+    fun clearStartupFeed() {
+        startupFeed = emptyList()
+        startupFeedSavedAt = 0L
+        homeWrites.submit(mapOf("startup-feed" to { null }))
     }
     var maxQuality: Int
         get() = state().settings.quality

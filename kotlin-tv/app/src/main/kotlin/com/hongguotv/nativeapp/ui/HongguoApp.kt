@@ -78,9 +78,21 @@ fun HongguoApp(vm: AppViewModel) {
     // 覆盖三个阶段：门控期间（feed 加载中）、启动播放器、feed 为空已放行。
     // 用掉后置 false，之后在首页按返回才正常退出，符合标准返回栈。
     var startupBackGuard by remember { mutableStateOf(vm.extras.startupAutoplay) }
-    // 首页焦点是否在顶栏：内容区按返回先把光标钉回导航栏（不退出），
-    // 已在导航栏再按返回才退出 app。由 TopBar 的 onFocusChanged 实时上报。
+    // 焦点是否在顶栏：内容区按返回先把光标钉回导航栏（不切页、不退出），
+    // 已在导航栏再按返回才回首页/退出。由 TopBar 的 onFocusChanged 实时上报。
     var navFocused by remember { mutableStateOf(true) }
+    // 焦点从内容区回到顶栏时递增：当前 tab 的列表据此滚回顶部初始位置，
+    // 让下次从顶栏按下能落到页面最上方、首屏完整显示（首页 hero / 剧场榜首等）。
+    // 用 navFocused 的 false→true 边沿覆盖所有回顶路径（按上到顶栏、内容区按返回），
+    // 对所有主 tab 一视同仁，不再只限首页。
+    var contentReturnTick by remember { mutableStateOf(0) }
+    var prevNavFocused by remember { mutableStateOf(true) }
+    LaunchedEffect(navFocused, tab, route) {
+        if (!prevNavFocused && navFocused && route == Route.Main) {
+            contentReturnTick++
+        }
+        prevNavFocused = navFocused
+    }
     var clock by remember { mutableStateOf("") }
     var showApiStatus by remember { mutableStateOf(false) }
     // 启动选剧第一层的上下键切剧请求（索引）；由下方 LaunchedEffect 拉取新剧分集并重建播放器。
@@ -258,13 +270,23 @@ fun HongguoApp(vm: AppViewModel) {
     }
 
     // 首页可见性：冷启动用缓存顶首屏，切走后静默补网络，回来就是新内容。
-    LaunchedEffect(tab, route, state.booted) {
-        vm.setHomeVisible(state.booted && tab == Tab.HOME && route == Route.Main)
+    // feed 绝对优先：启动门控期间（startupGate=true，feed 未起播）不把首页标记为可见，
+    // 首页数据保持未加载，不与之并发抢运行时/网络。起播后 route 切到 Player，
+    // 或 feed 失败/用户按返回放行到首页（startupGate=false、route 仍 Main），
+    // 这里会随依赖变化重算：真正落到首页时才 setHomeVisible(true) 触发加载。
+    LaunchedEffect(tab, route, state.booted, startupGate) {
+        vm.setHomeVisible(state.booted && !startupGate && tab == Tab.HOME && route == Route.Main)
     }
 
-    // 脚本热更新：播放中不切换（换集会重新取流），退出播放页后立刻补上。
+    // 脚本热更新与详情任务生命周期由同一路由驱动。
+    // Route.Player 与 Route.Detail 的同剧 ID 保持同一详情上下文，确保播放返回时不丢详情。
     LaunchedEffect(route) {
         vm.setPlayerVisible(route is Route.Player)
+        when (val current = route) {
+            is Route.Detail -> vm.setDetailContext(current.seriesId, current.seed)
+            is Route.Player -> vm.setDetailContext(current.series.id)
+            else -> vm.setDetailContext(null)
+        }
     }
 
     // 从播放器退回详情时，把播放器刚写进本地库的进度同步到详情页。
@@ -387,23 +409,30 @@ fun HongguoApp(vm: AppViewModel) {
         }
     }
 
-    BackHandler(enabled = route == Route.Main && tab != Tab.HOME) {
-        tab = Tab.HOME
-    }
-    BackHandler(enabled = route == Route.Main && tab == Tab.HOME) {
+    // 主页面统一分层返回（弹窗/浮层由各自更深的 BackHandler 先消费，不会走到这里）：
+    //   ① 焦点在内容区（任意 tab）→ 先把光标钉回该页导航项 + 列表回顶，不切页、不退出；
+    //   ② 焦点已在导航栏、但不在首页 → 这一层才回首页 tab；
+    //   ③ 已经在首页导航栏 → 退出 app。
+    // 这样任意主 tab 都遵循「内容 → 本页导航 → 首页 → 退出」的层序，不再一步跳回首页。
+    BackHandler(enabled = route == Route.Main) {
         // 启动播放模式下第一次按返回：放行到首页、不退出 app。
-        // 门控期间（startupGate=true）走这里，feed 空已放行（gate=false）也走这里，
+        // 门控期间（startupGate=true）与 feed 空已放行（gate=false）都走这里，
         // 统一做到「不管能不能读到 feed，开机按返回都回首页而不是回桌面」。
         if (startupBackGuard) {
             startupBackGuard = false
             startupGate = false
         } else if (!navFocused) {
-            // 焦点还在内容区（hero/海报等）：先把光标钉回当前导航项，不退出。
-            // navFocused 只由 TopBar 的 onFocusChanged 按真实焦点回置：
-            // 焦点成功回到导航栏后变 true，再按一次才退出；请求失败则保持 false，
-            // 下次返回继续尝试钉回，绝不会「光标没回去却直接退出」。
-            tabAnchors[Tab.HOME]?.tryRequestFocus()
+            // ① 焦点还在内容区（hero/海报/榜单/设置项等）：先钉回当前页导航项。
+            // navFocused 只由 TopBar 的 onFocusChanged 按真实焦点回置：焦点成功回到
+            // 顶栏后变 true 并经边沿递增 contentReturnTick 让本页列表回顶，再按一次
+            // 才进入下一层；请求失败则保持 false，下次返回继续尝试，绝不越级。
+            tabAnchors[tab]?.tryRequestFocus()
+        } else if (tab != Tab.HOME) {
+            // ② 焦点已在导航栏但当前不是首页：回首页 tab。
+            // 切页后 pendingFocus 会把光标钉到首页导航项，停留在本层等待下一次返回。
+            tab = Tab.HOME
         } else {
+            // ③ 已在首页导航栏：退出 app。
             (context as? Activity)?.finish()
         }
     }
@@ -460,6 +489,7 @@ fun HongguoApp(vm: AppViewModel) {
                         settingsEntry = settingsEntry,
                         accountEntry = accountEntry,
                         upFocus = tabAnchors[tab],
+                        contentReturnTick = contentReturnTick,
                     )
                     TopBar(
                         current = tab,
@@ -739,6 +769,8 @@ private fun MainTabContent(
     settingsEntry: FocusRequester? = null,
     accountEntry: FocusRequester? = null,
     upFocus: FocusRequester? = null,
+    /** 焦点回顶栏的边沿计数，透传给当前 tab 列表做回顶滚动。 */
+    contentReturnTick: Int = 0,
 ) {
     val favoriteIds = remember(state.library.version) { state.library.favorites.map { it.id }.toSet() }
     val progressById = remember(state.library.version) { state.library.history.associateBy { it.series.id } }
@@ -788,6 +820,7 @@ private fun MainTabContent(
             onHeroIndex = vm::setHeroIndex,
             entryFocus = homeEntry,
             upFocus = upFocus,
+            returnToTopTick = contentReturnTick,
         )
 
         Tab.THEATER -> TheaterScreen(
@@ -801,6 +834,7 @@ private fun MainTabContent(
             onRetry = { vm.loadTheater(state.theater.type) },
             entryFocus = theaterEntry,
             upFocus = upFocus,
+            returnToTopTick = contentReturnTick,
         )
 
         Tab.RANK -> RankingScreen(
@@ -813,6 +847,7 @@ private fun MainTabContent(
             onRetry = { vm.loadRanking(board = state.ranking.board, kind = state.ranking.kind) },
             entryFocus = rankEntry,
             upFocus = upFocus,
+            returnToTopTick = contentReturnTick,
         )
 
         Tab.LIBRARY -> LibraryScreen(
@@ -829,6 +864,7 @@ private fun MainTabContent(
             onInitialTabConsumed = { libraryTarget = null },
             entryFocus = libraryEntry,
             upFocus = upFocus,
+            returnToTopTick = contentReturnTick,
         )
 
         Tab.SETTINGS -> if (snapshot != null) {

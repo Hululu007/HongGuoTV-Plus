@@ -106,6 +106,8 @@ fun TheaterScreen(
     entryFocus: FocusRequester? = null,
     /** 控制带按「上」回本页导航项。 */
     upFocus: FocusRequester? = null,
+    /** 焦点回到顶栏时递增：把列表滚回顶部初始位置。 */
+    returnToTopTick: Int = 0,
 ) {
     val gridState = rememberLazyGridState()
     // 筛选默认收起：主页面只留一条控制带，海报第一时间就能看到。
@@ -126,6 +128,14 @@ fun TheaterScreen(
     // 换类型/换筛选后回到顶部，否则旧列表的滚动位置会留在半截，看起来像「跳到了别的页」。
     LaunchedEffect(state.type, state.selection) {
         gridState.scrollToItem(0)
+    }
+    // 焦点回到顶栏时回顶：与本页换筛选回顶同源，只在确实偏离顶部时滚，避免无谓触发。
+    LaunchedEffect(returnToTopTick) {
+        if (returnToTopTick > 0 &&
+            (gridState.firstVisibleItemIndex != 0 || gridState.firstVisibleItemScrollOffset != 0)
+        ) {
+            gridState.scrollToItem(0)
+        }
     }
 
     // 顶部已有主类型切换，筛选面板里不再重复「体裁」这一维。

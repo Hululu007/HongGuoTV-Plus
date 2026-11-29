@@ -29,6 +29,7 @@ import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RankKind
+import com.hongguotv.core.RequestScope
 import com.hongguotv.core.RecentSearch
 import com.hongguotv.core.Series
 import com.hongguotv.core.SyncEngine
@@ -59,6 +60,8 @@ import com.hongguotv.nativeapp.Library
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.playbackStreamSource
 import com.hongguotv.nativeapp.ui.ComposeActivity
+import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
+import com.hongguotv.js.JsRuntimeDiagnostics
 import com.hongguotv.nativeapp.ui.nav.CollectionKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -203,6 +206,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 详情页发布作者 / 剧评的请求；切剧时取消，避免旧剧结果盖住新剧。 */
     private var socialJob: Job? = null
     private var socialGeneration = 0
+    /** 当前详情请求及其补充任务共用一个生命周期；播放同一部剧时继续保留。 */
+    private var detailJob: Job? = null
+    private var detailGeneration = 0L
+    private var activeDetailId: String? = null
+    /** 分模块记录补充任务，某一模块失败不影响其他模块，也不会被误记为全部完成。 */
+    private var detailSeasonsReadyId: String? = null
+    private var detailRelatedReadyId: String? = null
+    private var detailPrefetchAttemptedId: String? = null
     /** 演员榜的请求；切榜或离开页面时取消，避免旧榜结果盖住新榜。 */
     private var actorRankJob: Job? = null
     private var actorRankGeneration = 0L
@@ -219,6 +230,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         get() = getApplication<Application>().packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
 
     init {
+        JsRuntimeDiagnostics.install { name, fields ->
+            PlaybackDiagnostics.event(name, "QuickJS runtime", fields)
+        }
         applyDnsSettings()
         scriptUpdater.clearPending()
         // APK 不再内置 main.js：本地有脚本才装门面进主界面，否则先走引导下载。
@@ -271,8 +285,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             onReady = {
                 _state.update { it.copy(booted = true, bootError = null, scriptSetup = ScriptSetupState()) }
                 refreshLibraryState()
-                // 首屏只上缓存，网络请求推迟到切走首页（或 45 秒兜底）。
-                loadHome(deferNetwork = true)
+                // 启动自动播放开启时 feed 绝对优先：门控阶段不预加载首页，
+                // 让 feed 独占首屏的脚本运行时与网络。首页数据推迟到起播后/放行到首页时，
+                // 由 setHomeVisible 触发加载。开关关闭时保持原行为（缓存顶首屏、网络后补）。
+                if (!extras.startupAutoplay) loadHome(deferNetwork = true)
                 restoreAccount()
                 bootstrapPreferences()
                 // 接口探针会并发发起多次脚本调用；延后到首屏渲染完成后再跑，首屏阶段只留首页那一个 runtime。
@@ -1479,19 +1495,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openDetail(series: Series) {
-        // 切剧：清掉上一部剧的作者 / 剧评，避免新详情短暂显示旧剧社交数据。
+        val current = _state.value.detail
+        if (current.series?.id == series.id && current.detail != null && !current.loading) {
+            // 从其他页面重新进入同一部剧时，先恢复当前详情上下文，避免路由 effect
+            // 把刚续跑的补充任务当成旧上下文再次取消。
+            if (activeDetailId != series.id) {
+                detailGeneration++
+                detailJob?.cancel()
+                activeDetailId = series.id
+            }
+            refreshDetailResume()
+            if (socialJob?.isActive != true) loadDetailSocial(series.id)
+            if ((detailSeasonsReadyId != series.id || detailRelatedReadyId != series.id || detailPrefetchAttemptedId != series.id) && detailJob?.isActive != true) {
+                val generation = ++detailGeneration
+                detailJob = viewModelScope.launch {
+                    try {
+                        enrichDetail(current.detail, current.resumeIndex, generation)
+                    } catch (error: CancellationException) {
+                        PlaybackDiagnostics.event("DETAIL_ENRICH_CANCEL", "详情补充任务取消", mapOf("seriesId" to series.id))
+                        throw error
+                    } catch (error: Throwable) {
+                        PlaybackDiagnostics.event("DETAIL_ENRICH_FAIL", "详情补充任务失败", mapOf("seriesId" to series.id, "error" to (error.message ?: error.javaClass.simpleName)))
+                    }
+                }
+            }
+            return
+        }
+        detailJob?.cancel()
+        val generation = ++detailGeneration
+        activeDetailId = series.id
+        detailSeasonsReadyId = null
+        detailRelatedReadyId = null
+        detailPrefetchAttemptedId = null
         clearDetailSocial()
         _state.update {
             it.copy(detail = DetailState(loading = true, series = series, favorite = library.favorite(series.id)))
         }
-        viewModelScope.launch {
-            val detail = withContext(Dispatchers.IO) { runCatching { repository.detail(series.id) } }
-            detail.onSuccess { data ->
+        PlaybackDiagnostics.event("DETAIL_OPEN", "开始打开详情", mapOf("seriesId" to series.id, "generation" to generation))
+        detailJob = viewModelScope.launch {
+            val startedAt = SystemClock.elapsedRealtime()
+            try {
+                PlaybackDiagnostics.event("DETAIL_REQUEST_START", "详情接口开始", mapOf("seriesId" to series.id))
+                val data = RequestScope().runSuspending {
+                    withContext(Dispatchers.IO) { repository.detail(series.id) }
+                }
+                if (generation != detailGeneration || _state.value.detail.series?.id != series.id) {
+                    PlaybackDiagnostics.event("DETAIL_RESULT_STALE", "忽略过期详情结果", mapOf("seriesId" to series.id))
+                    return@launch
+                }
                 val progress = library.progress(series.id)
                 val resumeIndex = (progress?.episodeIndex ?: 0)
                     .coerceIn(0, (data.episodes.size - 1).coerceAtLeast(0))
-                // 详情一到就先上屏：系列剧、相关推荐、播放地址都是「锦上添花」，
-                // 让它们把首屏卡住是以前点进详情要等两三秒的主要原因。
                 _state.update {
                     it.copy(
                         detail = DetailState(
@@ -1505,40 +1559,153 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         ),
                     )
                 }
-                // 作者 / 剧评是详情下方区块，首屏上屏后再异步补，不阻塞。
+                PlaybackDiagnostics.event(
+                    "DETAIL_REQUEST_READY", "详情首屏数据就绪",
+                    mapOf("seriesId" to series.id, "elapsedMs" to (SystemClock.elapsedRealtime() - startedAt), "episodes" to data.episodes.size),
+                )
                 loadDetailSocial(data.series.id)
-                // 播放地址最先排队：用户最可能马上点播放，让预取先占住脚本运行时。
-                val prefetchJob = async(Dispatchers.IO) {
-                    prefetchPlayback(data.series.id, data.episodes.getOrNull(resumeIndex))
+
+                enrichDetail(data, resumeIndex, generation)
+            } catch (error: CancellationException) {
+                PlaybackDiagnostics.event("DETAIL_CANCEL", "详情任务取消", mapOf("seriesId" to series.id, "generation" to generation))
+                throw error
+            } catch (error: Throwable) {
+                PlaybackDiagnostics.event(
+                    "DETAIL_FAIL", "详情请求失败",
+                    mapOf("seriesId" to series.id, "elapsedMs" to (SystemClock.elapsedRealtime() - startedAt), "error" to (error.message ?: error.javaClass.simpleName)),
+                )
+                if (generation == detailGeneration && _state.value.detail.series?.id == series.id) {
+                    _state.update { it.copy(detail = it.detail.copy(loading = false, error = error.message ?: "剧集详情加载失败")) }
                 }
-                // 系列剧与相关推荐随后补齐，不阻塞详情首屏。
-                val seasonsJob = async(Dispatchers.IO) {
-                    runCatching { repository.seasons(data.series.id) }.getOrDefault(emptyList())
+            } finally {
+                if (generation == detailGeneration && _state.value.detail.series?.id == series.id && _state.value.detail.loading) {
+                    _state.update { it.copy(detail = it.detail.copy(loading = false, error = "剧集详情加载未完成，请重试")) }
                 }
-                val relatedJob = async(Dispatchers.IO) {
-                    runCatching { repository.related(data.series.id, relatedGenre(data.series), 12) }
-                        .getOrDefault(emptyList())
+            }
+        }
+    }
+
+    /**
+     * 由路由同步详情生命周期。Route.Player 与 Route.Detail 的同剧 ID 视为同一段生命周期，
+     * 这样播放器返回详情不会取消正在补齐的详情数据，也不会清空已显示内容。
+     */
+    fun setDetailContext(seriesId: String?, fallbackSeries: Series? = null) {
+        val detailSnapshot = _state.value.detail
+        val stateSnapshot = _state.value
+        val needsReload = detailSnapshot.series?.id != seriesId ||
+            (detailSnapshot.detail == null && detailJob?.isActive != true) ||
+            (activeDetailId != seriesId && (
+                detailSeasonsReadyId != seriesId ||
+                    detailRelatedReadyId != seriesId ||
+                    detailPrefetchAttemptedId != seriesId ||
+                    (
+                        stateSnapshot.creator.loading ||
+                            stateSnapshot.creator.loadingWorks ||
+                            stateSnapshot.creator.loadingMore ||
+                            stateSnapshot.reviews.loading ||
+                            stateSnapshot.reviews.loadingMore
+                        ) && socialJob?.isActive != true
+                ))
+        if (seriesId != null && needsReload && fallbackSeries != null) {
+            if (activeDetailId != seriesId) {
+                val previous = activeDetailId
+                activeDetailId = seriesId
+                detailGeneration++
+                detailJob?.cancel()
+                socialJob?.cancel()
+                socialGeneration++
+                if (previous != null) PlaybackDiagnostics.event("DETAIL_SCOPE_END", "切换详情生命周期", mapOf("seriesId" to previous))
+            }
+            openDetail(fallbackSeries)
+            return
+        }
+        if (seriesId == activeDetailId) return
+        val previous = activeDetailId
+        activeDetailId = seriesId
+        if (previous != null && previous != seriesId || seriesId == null) {
+            detailGeneration++
+            detailJob?.cancel()
+            detailJob = null
+            socialJob?.cancel()
+            socialJob = null
+            socialGeneration++
+            PlaybackDiagnostics.event("DETAIL_SCOPE_END", "离开当前详情生命周期", mapOf("seriesId" to (previous ?: "")))
+        }
+    }
+
+    /**
+     * 详情补充模块并行、独立提交：分季、相关推荐、播放预取各自完成各自落状态。
+     * 单个接口失败只记录自己的失败，不会被当成空数据成功，也不会阻止其他模块上屏。
+     * 取消整个详情上下文时，子任务随父协程一起取消；重返详情时只重试未成功模块。
+     */
+    private suspend fun enrichDetail(data: Detail, resumeIndex: Int, generation: Long) {
+        val seriesId = data.series.id
+        coroutineScope {
+            if (detailSeasonsReadyId != seriesId) launch {
+                val seasons = try {
+                    RequestScope().runSuspending {
+                        withContext(Dispatchers.IO) { repository.seasons(seriesId) }
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    PlaybackDiagnostics.event(
+                        "DETAIL_SEASONS_FAIL", "系列剧数据加载失败",
+                        mapOf("seriesId" to seriesId, "error" to (error.message ?: error.javaClass.simpleName)),
+                    )
+                    null
                 }
-                val seasons = seasonsJob.await()
-                val related = relatedJob.await()
-                prefetchJob.await()
-                val sameName = seasons.map { it.series }.filter { it.id != data.series.id }
-                _state.update { current ->
-                    // 用户可能已经退到别的详情页：只更新仍在看的那一集。
-                    if (current.detail.series?.id != data.series.id || current.detail.loading) {
-                        current
-                    } else {
-                        current.copy(
-                            detail = current.detail.copy(
-                                detail = data.copy(related = related, sameName = sameName),
+                if (seasons != null && generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
+                    val sameName = seasons.map { it.series }.filter { it.id != seriesId }
+                    _state.update { currentState ->
+                        if (currentState.detail.series?.id != seriesId) currentState
+                        else currentState.copy(
+                            detail = currentState.detail.copy(
+                                detail = currentState.detail.detail?.copy(sameName = sameName),
                                 seasons = seasons,
                             ),
                         )
                     }
+                    detailSeasonsReadyId = seriesId
+                    PlaybackDiagnostics.event("DETAIL_SEASONS_READY", "系列剧数据就绪", mapOf("seriesId" to seriesId, "count" to seasons.size))
                 }
-            }.onFailure { error ->
-                _state.update {
-                    it.copy(detail = it.detail.copy(loading = false, error = error.message ?: "剧集详情加载失败"))
+            }
+
+            if (detailRelatedReadyId != seriesId) launch {
+                val related = try {
+                    RequestScope().runSuspending {
+                        withContext(Dispatchers.IO) { repository.related(seriesId, relatedGenre(data.series), 12) }
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    PlaybackDiagnostics.event(
+                        "DETAIL_RELATED_FAIL", "相关推荐加载失败",
+                        mapOf("seriesId" to seriesId, "error" to (error.message ?: error.javaClass.simpleName)),
+                    )
+                    null
+                }
+                if (related != null && generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
+                    _state.update { currentState ->
+                        if (currentState.detail.series?.id != seriesId) currentState
+                        else currentState.copy(
+                            detail = currentState.detail.copy(detail = currentState.detail.detail?.copy(related = related)),
+                        )
+                    }
+                    detailRelatedReadyId = seriesId
+                    PlaybackDiagnostics.event("DETAIL_RELATED_READY", "相关推荐数据就绪", mapOf("seriesId" to seriesId, "count" to related.size))
+                }
+            }
+
+            if (detailPrefetchAttemptedId != seriesId) launch {
+                RequestScope().runSuspending {
+                    withContext(Dispatchers.IO) {
+                        prefetchPlayback(seriesId, data.episodes.getOrNull(resumeIndex))
+                    }
+                }
+                if (generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
+                    detailPrefetchAttemptedId = seriesId
+                    PlaybackDiagnostics.event("DETAIL_PREFETCH_DONE", "详情播放预取已执行", mapOf("seriesId" to seriesId))
                 }
             }
         }
@@ -1668,6 +1835,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // -------------------------------------------------------- 详情页作者 / 剧评
 
+    /** 同步 JS 数据门面运行在 IO 线程；把导航任务的取消作用域传到底层 OkHttp。 */
+    private suspend fun <T> detailIoRequest(block: () -> T): T =
+        RequestScope().runSuspending {
+            withContext(Dispatchers.IO) { block() }
+        }
+
     /**
      * 详情页就绪后并发拉「发布作者」与「剧评」。
      *
@@ -1684,61 +1857,80 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         socialJob = viewModelScope.launch {
-            val creatorResult = async(Dispatchers.IO) {
-                runCatching { jsAccount.creatorList(seriesId) }.getOrDefault(emptyList())
-            }
-            val reviewResult = async(Dispatchers.IO) {
-                runCatching { jsAccount.commentList(seriesId, "", SOCIAL_PAGE_SIZE) }
-                    .getOrDefault(com.hongguotv.core.ReviewPage(emptyList(), 0, false, ""))
-            }
-            val creators = creatorResult.await()
-            val reviews = reviewResult.await()
-            if (generation != socialGeneration) return@launch
+            coroutineScope {
+                // 作者和剧评分别提交；一边接口慢或失败，不压住另一边先显示。
+                launch creator@ {
+                    val creators = try {
+                        detailIoRequest { jsAccount.creatorList(seriesId) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    if (generation != socialGeneration) return@creator
+                    // 只认出品方（main_creator_user_list，group_type=出品方，relativeType=3）。
+                    // 绝不退回列表第一个——那可能是演职员，会把演员错当成「出品方」。
+                    val author = creators.firstOrNull { it.relativeType == 3 }
+                    if (author == null) {
+                        _state.update { it.copy(creator = CreatorState(loading = false)) }
+                        return@creator
+                    }
+                    // 带登录态时再补一次档案；名字和头像仍以出品方列表为准。
+                    val profile = try {
+                        detailIoRequest { jsAccount.creatorProfile(author.id, credentialsIfSignedIn()) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (generation != socialGeneration) return@creator
+                    val p = profile?.creator
+                    val full = if (p == null) author else author.copy(
+                        name = author.name.ifBlank { p.name },
+                        avatar = author.avatar.ifBlank { p.avatar },
+                        description = author.description.ifBlank { p.description },
+                        following = p.following ?: author.following,
+                        canFollow = author.canFollow || p.canFollow,
+                        worksCount = if (author.worksCount > 0) author.worksCount else p.worksCount,
+                    )
+                    _state.update { it.copy(creator = CreatorState(creator = full, loading = false)) }
+                    if (full.worksCapable) loadCreatorWorks(full.id, generation)
+                }
 
-            _state.update {
-                it.copy(
-                    reviews = ReviewState(
-                        items = reviews.items,
-                        total = reviews.total,
-                        cursor = reviews.cursor,
-                        hasMore = reviews.hasMore,
-                        loading = false,
-                    ),
-                )
+                launch reviews@ {
+                    val reviews = try {
+                        detailIoRequest { jsAccount.commentList(seriesId, "", SOCIAL_PAGE_SIZE) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Throwable) {
+                        com.hongguotv.core.ReviewPage(emptyList(), 0, false, "")
+                    }
+                    if (generation != socialGeneration) return@reviews
+                    _state.update {
+                        it.copy(
+                            reviews = ReviewState(
+                                items = reviews.items,
+                                total = reviews.total,
+                                cursor = reviews.cursor,
+                                hasMore = reviews.hasMore,
+                                loading = false,
+                            ),
+                        )
+                    }
+                }
             }
-            // 只认出品方（main_creator_user_list，group_type=出品方，relativeType=3）。
-            // 绝不退回列表第一个——那可能是演职员，会把演员错当成「出品方」。
-            val author = creators.firstOrNull { it.relativeType == 3 }
-            if (author == null) {
-                _state.update { it.copy(creator = CreatorState(loading = false)) }
-                return@launch
-            }
-            // 带登录态时再补一次档案，拿关注状态 / 作品数。
-            // 名字与头像以 creatorList 的出品方为准（脚本已带 user_avatar），
-            // profile 只补空字段，绝不覆盖——避免 profile 返回异常账号时把出品方换成别人。
-            val profile = withContext(Dispatchers.IO) {
-                runCatching { jsAccount.creatorProfile(author.id, credentialsIfSignedIn()) }.getOrNull()
-            }
-            if (generation != socialGeneration) return@launch
-            val p = profile?.creator
-            val full = if (p == null) author else author.copy(
-                name = author.name.ifBlank { p.name },
-                avatar = author.avatar.ifBlank { p.avatar },
-                description = author.description.ifBlank { p.description },
-                following = p.following ?: author.following,
-                canFollow = author.canFollow || p.canFollow,
-                worksCount = if (author.worksCount > 0) author.worksCount else p.worksCount,
-            )
-            _state.update { it.copy(creator = CreatorState(creator = full, loading = false)) }
-            if (full.worksCapable) loadCreatorWorks(full.id, generation)
         }
     }
 
     /** 拉作者作品首屏。 */
     private suspend fun loadCreatorWorks(userId: String, generation: Int = socialGeneration) {
         _state.update { it.copy(creator = it.creator.copy(loadingWorks = true)) }
-        val result = withContext(Dispatchers.IO) {
-            runCatching { jsAccount.creatorWorks(userId, "", SOCIAL_PAGE_SIZE) }.getOrNull()
+        val result = try {
+            detailIoRequest { jsAccount.creatorWorks(userId, "", SOCIAL_PAGE_SIZE) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Throwable) {
+            null
         }
         if (generation != socialGeneration) return
         if (result == null) {
@@ -1766,8 +1958,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val generation = socialGeneration
         _state.update { it.copy(creator = it.creator.copy(loadingMore = true)) }
         socialJob = viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { jsAccount.creatorWorks(userId, current.nextCursor, SOCIAL_PAGE_SIZE) }.getOrNull()
+            val result = try {
+                detailIoRequest { jsAccount.creatorWorks(userId, current.nextCursor, SOCIAL_PAGE_SIZE) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                null
             }
             if (generation != socialGeneration) return@launch
             if (result == null) {
@@ -1797,8 +1993,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val generation = socialGeneration
         _state.update { it.copy(reviews = it.reviews.copy(loadingMore = true)) }
         socialJob = viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { jsAccount.commentList(seriesId, current.cursor, SOCIAL_PAGE_SIZE) }.getOrNull()
+            val result = try {
+                detailIoRequest { jsAccount.commentList(seriesId, current.cursor, SOCIAL_PAGE_SIZE) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                null
             }
             if (generation != socialGeneration) return@launch
             if (result == null) {
@@ -3019,14 +3219,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 启动选剧层的候选（feed 信息流直出）。
      *
      * feed 的 discovery 响应本身带每部剧的全集 vid（JS 侧顺手解析进 details），
-     * 现在 feed() 直接把它映射进 [Series.episodes]。所以这里拉一次 feed 就能拿到
-     * 「剧 + 分集」，起播和切剧都不再逐部拉 detail——更快，且不需要任何磁盘缓存。
+     * feed() 把它映射进 [Series.episodes]，拉一次就拿到「剧 + 分集」，起播与切剧
+     * 都不再逐部拉 detail。
      *
-     * 每次冷启动都重新拉当下最新的信息流（不落盘），所以不会每次播同一批旧剧。
-     * 只保留带分集的剧：feed 没带 vid 的（旧脚本/异常）跳过，保证拿到就能播。
+     * 落盘策略：上一次拉到的剧单以 [StartupFeedSnapshot] 快照存盘（含分集 vid，
+     * 不含签名播放地址）。下次冷启动缓存命中即零网络、零等待起播；同时后台拉最新
+     * feed 覆盖缓存，所以剧单最终还是最新的，不会一直播同一批旧剧。脚本切换会清
+     * 快照，避免新旧脚本的剧 ID / 分集对不上。缓存未命中或坏数据才走实时拉取。
      *
-     * 冷启动只等第 1 页（约 2 部、都带分集）即返回起播；剩余页交由后台 Job 拉齐并
-     * 追加到 [startupCandidates]，切剧池随之变长，但启动门控不再为凑候选干等。
+     * 只保留带分集的剧（旧脚本/异常没带 vid 的跳过），保证拿到就能播。
+     * 冷启动只等 1 部即起播，剩余页由后台 Job 补齐，不占门控时间。
      * 只消费一次：取到内容才落 [startupConsumed]，失败留给重组重试。
      */
     suspend fun consumeStartupRecommendations(): List<Series> = withContext(Dispatchers.IO) {
@@ -3035,39 +3237,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             startupConsumed = true
             return@withContext emptyList()
         }
-        // 冷启动只等第 1 页（1 次 JS 运行时 + 1 次网络，约 2 秒）就放行起播。
-        // 实测 feed 单页虽只有 2 部剧，但都带完整分集、拿到即可起播；
-        // 旧的「串行拉满 5 页凑 12 个候选」把 5 次运行时 + 网络的耗时全压在启动门控上，
-        // 表现为「打开 app 要等十几秒」，完全不合理。剩余候选改为起播后后台补齐。
+
+        // ① 缓存命中：带分集的剧单直接起播，零网络零等待。
+        val cached = library.cachedStartupFeed()
+        if (cached.isNotEmpty()) {
+            startupConsumed = true
+            _startupCandidates.value = cached
+            // 后台拉最新覆盖缓存与切剧池，下次启动就是最新一批。
+            refreshStartupFeedInBackground(seed = cached)
+            return@withContext cached.take(STARTUP_FIRST_PAGE_TAKE)
+        }
+
+        // ② 缓存未命中：同步拉第 1 页（1 次运行时 + 1 次网络）就放行起播。
         val firstPage: List<Series> = runCatching { repository.feed(1, "startup").items }
             .getOrDefault(emptyList())
-        // 首屏严格只取 2 部（够起播 + 1 部备选）：feed(1) 现在常返回 3 部，
-        // 把整页都当首屏快照会让起播前的解析/去重多花时间，也和「约 2 部即起播」不符。
-        // 更大的切剧池交给下面的后台 Job 补齐，不占首屏门控。
-        val firstCandidates = firstPage.filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
-            .distinctBy { it.id }
-            .take(STARTUP_FIRST_PAGE_TAKE)
+        val usable = firstPage.filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }.distinctBy { it.id }
+        // 首屏严格只取 1 部：一拿到能播的剧就立即起播，不让解析/去重拖慢门控。
+        val firstCandidates = usable.take(STARTUP_FIRST_PAGE_TAKE)
         if (firstCandidates.isEmpty()) {
             // 第一页没有能播的剧：放行到首页，后台也不必再补。
             return@withContext emptyList()
         }
         startupConsumed = true
         _startupCandidates.value = firstCandidates
-        // 后台补齐：从第 2 页继续拉，去重后追加。切剧池随后台结果变长，首屏不等它。
+        // 首屏这 1 部先落盘兜底：即使后台拉失败，下次启动也有得播。
+        library.cacheStartupFeed(firstCandidates)
+        refreshStartupFeedInBackground(seed = usable)
+        firstCandidates
+    }
+
+    /**
+     * 起播后后台拉齐最新 feed：拉到的剧单覆盖落盘缓存并刷新切剧池。
+     * 全网失败时保留现有缓存与候选，不动它们——不能让一次网络抖动清掉能播的快照。
+     * [seed] 是已有的候选（缓存命中时的缓存 / 未命中时的首屏页），用于补位避免切剧池缩水。
+     */
+    private fun refreshStartupFeedInBackground(seed: List<Series>) {
         startupFillJob?.cancel()
         startupFillJob = viewModelScope.launch(Dispatchers.IO) {
-            val pool = LinkedHashMap<String, Series>()
-            _startupCandidates.value.forEach { pool.putIfAbsent(it.id, it) }
-            for (page in 2..STARTUP_FEED_PAGES) {
+            val fresh = LinkedHashMap<String, Series>()
+            for (page in 1..STARTUP_FEED_PAGES) {
                 if (!isActive) break
                 val items: List<Series> = runCatching { repository.feed(page, "startup").items }
                     .getOrDefault(emptyList())
-                items.forEach { if (it.id.isNotBlank() && it.episodes.isNotEmpty()) pool.putIfAbsent(it.id, it) }
-                _startupCandidates.value = pool.values.take(STARTUP_TARGET_CANDIDATES)
-                if (pool.size >= STARTUP_TARGET_CANDIDATES) break
+                items.forEach { if (it.id.isNotBlank() && it.episodes.isNotEmpty()) fresh.putIfAbsent(it.id, it) }
+                if (fresh.size >= STARTUP_TARGET_CANDIDATES) break
             }
+            if (fresh.isEmpty()) return@launch
+            // 候选池：最新在前、seed 补位；落盘只用最新剧单，保证下次启动是最新一批。
+            val pool = LinkedHashMap<String, Series>()
+            fresh.values.forEach { pool.putIfAbsent(it.id, it) }
+            seed.forEach { pool.putIfAbsent(it.id, it) }
+            val ranked = pool.values.take(STARTUP_TARGET_CANDIDATES)
+            _startupCandidates.value = ranked
+            library.cacheStartupFeed(fresh.values.take(STARTUP_TARGET_CANDIDATES).toList())
         }
-        firstCandidates
     }
 
     // ---- 画面 ----
@@ -3693,6 +3916,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 首页列表是旧脚本拉的，静默重拉一遍（已有数据时不会出骨架），
         // 免得新旧脚本的 ID / 分类对不上，点进详情才报错。
         loadHome()
+        // 启动 feed 快照也是旧脚本拉的：剧 ID / 分集 vid 可能对新脚本失效，
+        // 清掉，下次启动走实时拉取重建，避免拿旧 vid 起播失败。
+        library.clearStartupFeed()
     }
 
     /** 播放页可见性由路由驱动：播放中不切脚本，退出后补一次。 */
@@ -3805,6 +4031,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        detailJob?.cancel()
         // ViewModel.onCleared() itself does not cancel viewModelScope; ViewModel.clear()
         // closes its registered scope after this callback returns. Cancel it here first so
         // active JS/OkHttp requests receive cancellation before global gateways are detached.
@@ -3885,8 +4112,8 @@ private const val SCRIPT_SWITCH_WAIT_MS = 20_000L
  */
 private const val STARTUP_FEED_PAGES = 5
 private const val STARTUP_TARGET_CANDIDATES = 12
-/** 首屏起播快照只取 2 部：够起播 + 1 部备选，其余由后台补齐，不占门控时间。 */
-private const val STARTUP_FIRST_PAGE_TAKE = 2
+/** 首屏起播快照只取 1 部：feed 绝对优先，拿到即起播，其余由后台补齐，不占门控时间。 */
+private const val STARTUP_FIRST_PAGE_TAKE = 1
 
 /** 手机号区号循环列表：首项 +86 为默认，其余为常用国际区号。 */
 private val COUNTRY_CODES = listOf("+86", "+852", "+886", "+1", "+44", "+81", "+82")
