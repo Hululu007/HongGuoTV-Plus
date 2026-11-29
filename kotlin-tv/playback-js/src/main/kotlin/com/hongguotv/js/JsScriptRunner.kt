@@ -129,6 +129,12 @@ class JsScriptRunner(
      * 状态隔离：每次都重新注入设备身份、重新 evaluate bytecode。这样即便上一次调用
      * 被中断留下了未完成的 promise/全局残留，本次也会把 globalThis 上的 HongguoAPI 等
      * 导出整体重建，语义等同「全新 runtime」，无需 create/close。
+     *
+     * 为什么 evaluate 必须幂等：池里同一个 runtime 会被反复借出，源码里的顶层 `const meta`
+     * 等声明第二次求值时会撞上「redeclaration of meta」（全局词法环境里已存在）。
+     * 解决办法见 [loadBytecode]：把源码包进 IIFE，顶层 const/let/var 全部降为函数局部变量，
+     * 每次 evaluate 都是全新作用域，可无限次重复。唯一需要显式挂回 globalThis 的是顶层
+     * `var HongguoApp`（脚本内部有 g.HongguoApp 读取）。
      */
     private suspend fun invokeOn(quickJs: QuickJs, function: String, argsJson: String): JsCallResult {
         return try {
@@ -147,13 +153,27 @@ class JsScriptRunner(
     }
 
     private fun loadBytecode(quickJs: QuickJs): ByteArray {
-        val key = scriptDigest() + "@" + quickJs.version
+        // 加 iife 版本后缀：磁盘上可能存着旧版（未包裹）的 bytecode，必须让它失效，
+        // 否则命中旧缓存后 evaluate 仍会在同一 runtime 上重复声明顶层 const。
+        val key = scriptDigest() + "@" + quickJs.version + "@iife1"
         bytecodeCache.get(key)?.let { return it }
         val source = String(scriptSource(), Charsets.UTF_8)
-        val bytecode = quickJs.compile(source, filename = "main.js")
+        val bytecode = quickJs.compile(wrapInIife(source), filename = "main.js")
         bytecodeCache.put(key, bytecode)
         return bytecode
     }
+
+    /**
+     * 把 main.js 包进一层 IIFE，使源码里约 26 个顶层 const/let 与 7 个顶层 var 变成
+     * 函数局部变量——这样同一个 runtime 重复 evaluate 不会触发 redeclaration。
+     *
+     * 脚本大部分模块本身就是 `(function(g){...})(globalThis)` 形态，靠 g 挂载共享状态；
+     * 唯一在顶层 `var HongguoApp=...` 定义、又被别处用 `g.HongguoApp` 读取的声明，
+     * 包裹后会丢失全局可见性，故在 IIFE 末尾显式挂回 globalThis。
+     * 导出面（HongguoAPI 的 33 个键）与未包裹时逐字节一致，已在 Node vm 下验证。
+     */
+    private fun wrapInIife(source: String): String =
+        "(function(g){\n$source\nif(typeof HongguoApp!=='undefined')g.HongguoApp=HongguoApp;\n})(globalThis);"
 
     /**
      * 三段式调用：注入参数 → 执行 async 导出（evaluate 内部等 Promise 落定）→ 取回 JSON。
