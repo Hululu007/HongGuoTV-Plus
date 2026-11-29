@@ -188,11 +188,11 @@ jobs:
           DELIMITER="OFFICIAL_RELEASE_NOTES_$(date +%s)_$RANDOM"
           {
             echo "release_notes<<$DELIMITER"
-            printf '%s\\n' "$NOTES"
+            printf '%s\n' "$NOTES"
             echo "$DELIMITER"
           } >> "$GITHUB_OUTPUT"
           echo "本次正式版更新说明："
-          printf '%s\\n' "$NOTES"
+          printf '%s\n' "$NOTES"
 
       - name: 构建正式版APK
         working-directory: kotlin-tv
@@ -258,7 +258,7 @@ jobs:
           APK="$RUNNER_TEMP/release/HongguoTV-$VERSION_NAME.apk"
           SOURCE_COMMIT="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
 
-          # 更新说明已在前置步骤中按上一个正式版与当前源码差异自动生成。
+          # 更新说明由前置步骤统一读取 release-notes/update.md。
           if [ -z "$(printf '%s' "$RELEASE_NOTES" | tr -d '[:space:]')" ]; then
             RELEASE_NOTES="优化使用体验"
           fi
