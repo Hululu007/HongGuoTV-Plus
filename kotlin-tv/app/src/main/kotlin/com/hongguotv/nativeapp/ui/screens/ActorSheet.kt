@@ -124,9 +124,12 @@ fun ActorSheet(
         val columns = if (ui.compact) 3 else 5
         LaunchedEffect(grid, state.items.size, state.hasMore) {
             if (state.items.isEmpty() || !state.hasMore) return@LaunchedEffect
+            // 阈值至少留一整行：列表不足一行时 size-columns 为负，last 初值 -1 也会满足
+            // 条件而反复触发续页，快速移焦时这种重复加载会放大状态竞态。
+            val threshold = maxOf(state.items.size - columns, columns)
             snapshotFlow { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
                 .collect { last ->
-                    if (last >= state.items.size - columns) onLoadMore()
+                    if (last >= threshold) onLoadMore()
                 }
         }
 
@@ -315,7 +318,7 @@ fun ActorSheet(
                                             onClick = { onDetail(series) },
                                             fillWidth = true,
                                             subtitle = series.tags.take(14).ifBlank { series.badge },
-                                            focusRequester = firstItemFocus.takeIf { series.id == state.items.first().id },
+                                            focusRequester = firstItemFocus.takeIf { series.id == state.items.firstOrNull()?.id },
                                         )
                                     }
                                     if (state.loadingMore) {

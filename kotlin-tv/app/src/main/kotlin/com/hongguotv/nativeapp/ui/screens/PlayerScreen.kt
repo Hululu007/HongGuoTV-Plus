@@ -333,15 +333,18 @@ fun PlayerScreen(
                 if (event.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (event.nativeKeyEvent.keyCode) {
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                        // 第一层：确定键进入第二层（显示完整控制层），不影响正在播放的内容。
+                        // 错误弹窗期间确定键交给弹窗按钮（重试/返回详情），不在这里 poke 出状态栏盖住弹窗。
+                        if (session.error != null) return@onPreviewKeyEvent false
+                        // 启动推荐第一层：确定键只收起导览层、进入纯播放，不弹进度条等状态栏。
+                        // 想看控制层时再按一次确定（走下面 !controlsVisible 分支）。
                         if (introLayer) {
                             introLayer = false
-                            poke()
+                            interaction++
                             true
                         } else if (!controlsVisible) {
                             // 内联面板（弹幕/定时）打开时，确定键交给面板内焦点控件做确认，
                             // 不能被这里 poke 把状态栏叫回来、也不能抢走面板的确认操作。
-                            if (sleepOpen || danmakuOpen) return@onPreviewKeyEvent false
+                            if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
                             // 控制层隐藏时把「确定」当成叫出控制层。
                             poke()
                             true
@@ -355,7 +358,7 @@ fun PlayerScreen(
                         if (!controlsVisible) {
                             // 内联面板（弹幕/定时）打开时，方向键必须交给面板内的焦点控件，
                             // 否则会被这里当成快进消费，面板里左右调档就失灵了。
-                            if (sleepOpen || danmakuOpen) return@onPreviewKeyEvent false
+                            if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
                             seek(-session.seekStepMillis, "快退 ${session.seekStepMillis / 1000} 秒")
                             true
                         } else {
@@ -366,7 +369,7 @@ fun PlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         if (!controlsVisible) {
-                            if (sleepOpen || danmakuOpen) return@onPreviewKeyEvent false
+                            if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
                             seek(session.seekStepMillis, "快进 ${session.seekStepMillis / 1000} 秒")
                             true
                         } else {
@@ -376,7 +379,7 @@ fun PlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_UP -> {
                         if (!controlsVisible) {
-                            if (sleepOpen || danmakuOpen) return@onPreviewKeyEvent false
+                            if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
                             // 第一层：上下键切剧；第二层：沿用原来的遥控动作映射。
                             if (introLayer) switchStartupSeries(-1)
                             else dispatch(session.remoteAction(RemoteKey.UP))
@@ -388,7 +391,7 @@ fun PlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         if (!controlsVisible) {
-                            if (sleepOpen || danmakuOpen) return@onPreviewKeyEvent false
+                            if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
                             if (introLayer) switchStartupSeries(1)
                             else dispatch(session.remoteAction(RemoteKey.DOWN))
                             true

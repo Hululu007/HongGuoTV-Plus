@@ -137,9 +137,11 @@ fun CreatorSheet(
         val columns = if (ui.compact) 4 else 6
         LaunchedEffect(grid, state.works.size, state.hasMore) {
             if (state.works.isEmpty() || !state.hasMore) return@LaunchedEffect
+            // 阈值至少留一整行：列表不足一行时 size-columns 为负会反复触发续页。
+            val threshold = maxOf(state.works.size - columns, columns)
             snapshotFlow { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
                 .collect { last ->
-                    if (last >= state.works.size - columns) onLoadMoreWorks()
+                    if (last >= threshold) onLoadMoreWorks()
                 }
         }
         Box(
@@ -217,7 +219,7 @@ fun CreatorSheet(
                                         onClick = { onWork(series) },
                                         fillWidth = true,
                                         subtitle = series.tags.take(14).ifBlank { series.badge },
-                                        focusRequester = firstItemFocus.takeIf { series.id == state.works.first().id },
+                                        focusRequester = firstItemFocus.takeIf { series.id == state.works.firstOrNull()?.id },
                                     )
                                 }
                                 // 触底自动翻页，只在加载中显示一行轻提示；没有可点的「加载更多」按钮。
