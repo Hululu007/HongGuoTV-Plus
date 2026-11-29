@@ -4,14 +4,16 @@ package com.hongguotv.js
 import com.dokar.quickjs.QuickJs
 import com.hongguotv.core.JsConcurrency
 import com.hongguotv.core.JsConcurrencySettings
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.ArrayDeque
+import kotlin.coroutines.resume
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -133,18 +135,31 @@ internal object JsRuntimeThreads {
         private val lock = Any()
         private var permits = initial.coerceAtLeast(1)
         private var inUse = 0
-        private val waiters = ArrayDeque<CompletableDeferred<Unit>>()
+        private val waiters = ArrayDeque<CancellableContinuation<Unit>>()
 
-        suspend fun acquire() {
-            val waiter: CompletableDeferred<Unit> = synchronized(lock) {
+        /**
+         * 申请许可；满额时挂起排队。必须用可取消原语：脚本调用有 withTimeout，
+         * 等待期间被取消若只是留下一个永不消费的 CompletableDeferred，后续 drain
+         * 会把这个「僵尸 waiter」算作已授权（inUse++）却无人 release，许可逐步泄漏，
+         * 最终 inUse 永久占满导致闸门死锁。suspendCancellableCoroutine 在取消时回调
+         * 里把 cont 摘出队列，避免幽灵授权。
+         */
+        suspend fun acquire() = suspendCancellableCoroutine<Unit> { cont ->
+            val granted = synchronized(lock) {
                 if (inUse < permits && waiters.isEmpty()) {
                     inUse++
-                    CompletableDeferred<Unit>().also { it.complete(Unit) }
+                    true
                 } else {
-                    CompletableDeferred<Unit>().also { waiters.addLast(it) }
+                    waiters.addLast(cont)
+                    false
                 }
             }
-            waiter.await()
+            if (granted) cont.resume(Unit)
+            cont.invokeOnCancellation {
+                // 取消可能发生在入队后：从队列摘除自己；若已被 drain 授权(resume)则不在队列中，
+                // 这种情况下 release 责任在调用方的 finally，这里不能重复扣减。
+                synchronized(lock) { waiters.remove(cont) }
+            }
         }
 
         fun release() {
@@ -167,7 +182,7 @@ internal object JsRuntimeThreads {
         private fun drainWaitersLocked() {
             while (inUse < permits && waiters.isNotEmpty()) {
                 inUse++
-                waiters.pollFirst().complete(Unit)
+                waiters.pollFirst().resume(Unit)
             }
         }
     }

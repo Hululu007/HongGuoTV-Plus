@@ -2,6 +2,7 @@ package com.hongguotv.js
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -93,22 +94,49 @@ class DynamicGateTest {
 
     @Test
     fun waitersAreServedInOrder() = runBlocking {
+        // 单线程 dispatcher：保证 1/2/3 按顺序入队，否则 Dispatchers.Default 的多线程
+        // 启动顺序不确定，测试会把「入队 FIFO」误判成乱序（实际放行是 FIFO 的）。
+        val single = Dispatchers.Default.limitedParallelism(1)
         val gate = JsRuntimeThreads.DynamicGate(1)
         gate.acquire() // 占住唯一许可
         val order = mutableListOf<Int>()
         val waiters = (1..3).map { i ->
-            async(Dispatchers.Default) {
+            async(single) {
                 gate.acquire()
                 synchronized(order) { order.add(i) }
                 gate.release()
             }
         }
-        delay(50)
+        delay(100)
         repeat(3) {
             gate.release()
-            delay(50)
+            delay(100)
         }
         waiters.awaitAll()
         assertEquals("等待者应按 FIFO 放行", listOf(1, 2, 3), order)
+    }
+
+    @Test
+    fun cancelledWaiterDoesNotLeakPermit() = runBlocking {
+        // 回归：脚本超时会取消等待中的 acquire。若取消的 waiter 残留队列，drain 会把它
+        // 算作已授权(inUse++) 却无人 release，许可能力永久下降，最终闸门死锁。
+        val single = Dispatchers.Default.limitedParallelism(1)
+        val gate = JsRuntimeThreads.DynamicGate(1)
+        gate.acquire() // 占住唯一许可
+        val cancelled = async(single) { gate.acquire() }
+        delay(100)
+        cancelled.cancelAndJoin() // 等待期间取消，应从队列摘除
+
+        gate.release() // 归还占住的许可
+        var acquired = false
+        val probe = async(single) {
+            withTimeout(500) {
+                gate.acquire()
+                acquired = true
+                gate.release()
+            }
+        }
+        probe.await()
+        assertTrue("取消的 waiter 不得泄漏许可导致后续永久挂起", acquired)
     }
 }
