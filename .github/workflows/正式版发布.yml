@@ -158,60 +158,41 @@ jobs:
           echo "本次正式版：$NEXT_NAME（versionCode：$NEXT_CODE）"
           echo "版本号由AppDownload最新清单递增生成，不使用工作流运行编号"
 
-      - name: 对比上一个正式版并自动生成更新说明
+      - name: 读取统一正式版更新说明
         id: notes
         shell: bash
         env:
-          BASE_COMMIT: ${{ steps.version.outputs.base_commit }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: |
           set -euo pipefail
-          if ! git cat-file -e "${BASE_COMMIT}^{commit}" 2>/dev/null; then
-            echo "::error::上一个正式版对应的源码提交不在当前仓库历史中，无法准确比较"
+          NOTES_FILE="release-notes/update.md"
+          ARCHIVE_FILE="release-notes/${VERSION_NAME}.md"
+
+          # 正常发布读取 update.md；同一版本发布中断后重试时，允许读取已生成的版本归档。
+          if [ -s "$NOTES_FILE" ]; then
+            NOTES="$(cat "$NOTES_FILE")"
+            echo "读取本次正式版更新说明：$NOTES_FILE"
+          elif [ -s "$ARCHIVE_FILE" ]; then
+            NOTES="$(cat "$ARCHIVE_FILE")"
+            echo "检测到同版本归档，使用已归档的更新说明恢复发布：$ARCHIVE_FILE"
+          else
+            echo "::error::正式版更新说明为空，请先填写 $NOTES_FILE"
             exit 1
           fi
-          echo "正式版差异基线：$BASE_COMMIT"
-          COMMITS="$(git log "$BASE_COMMIT..HEAD" --no-merges --format='%s' -- kotlin-tv)"
-          NOTES="$(COMMITS="$COMMITS" python3 - <<'PY'
-          import os, re
-          lines = [x.strip() for x in os.environ.get("COMMITS", "").splitlines() if x.strip()]
-          ignored = ("测试", "单元测试", "工作流", "发布", "版本号", "版本信息", "构建", "依赖", "格式", "换行", "注释", "文档", "readme", "gradle", "lint", "ci:", "chore:", "test:", "build:", "docs:")
-          cleaned, seen = [], set()
-          for line in lines:
-              if any(word.lower() in line.lower() for word in ignored):
-                  continue
-              line = re.sub(r"^(feat|fix|refactor|perf|style|chore|build|docs|test)(\([^)]*\))?:\s*", "", line, flags=re.I)
-              line = re.sub(r"[A-Za-z][A-Za-z0-9_.+-]*", "", line)
-              if not any(0x4e00 <= ord(ch) <= 0x9fff for ch in line):
-                  continue
-              line = re.sub(r"\s+", " ", line).strip(" -:：")
-              if line and line not in seen:
-                  cleaned.append(line)
-                  seen.add(line)
-          groups = [
-              ("播放体验", ("播放", "播放器", "解码", "首帧", "缓冲", "切集", "续播", "音频", "视频", "画质")),
-              ("页面与操作", ("界面", "页面", "导航", "设置", "主题", "弹窗", "布局", "显示", "焦点", "遥控器", "按键")),
-              ("搜索与内容", ("搜索", "详情", "排行榜", "剧场", "短剧", "片源", "收藏", "历史", "分类")),
-              ("网络与稳定性", ("网络", "接口", "请求", "连接", "超时", "闪退", "崩溃", "异常", "修复")),
-              ("其他功能", ())
-          ]
-          assigned, output = set(), []
-          for title, words in groups:
-              matched = [line for line in cleaned if line not in assigned and (not words or any(word in line for word in words))]
-              if matched:
-                  output.append("【" + title + "】")
-                  output.extend("- " + line for line in matched)
-                  assigned.update(matched)
-          print("\n".join(output) if output else "优化使用体验")
-          PY
-          )"
+
+          if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+            echo "::error::正式版更新说明不能只有空白内容：$NOTES_FILE"
+            exit 1
+          fi
+
           DELIMITER="OFFICIAL_RELEASE_NOTES_$(date +%s)_$RANDOM"
           {
             echo "release_notes<<$DELIMITER"
-            printf '%s\n' "$NOTES"
+            printf '%s\\n' "$NOTES"
             echo "$DELIMITER"
           } >> "$GITHUB_OUTPUT"
           echo "本次正式版更新说明："
-          printf '%s\n' "$NOTES"
+          printf '%s\\n' "$NOTES"
 
       - name: 构建正式版APK
         working-directory: kotlin-tv
@@ -536,6 +517,64 @@ jobs:
             sleep 2
           done
           echo "::error::README推送连续5次失败；正式版分发仍继续执行"
+          exit 1
+
+      - name: 发布成功后归档更新说明
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          NOTES_DIR="release-notes"
+          UPDATE_FILE="$NOTES_DIR/update.md"
+          ARCHIVE_FILE="$NOTES_DIR/$VERSION_NAME.md"
+          mkdir -p "$NOTES_DIR"
+
+          if [ -s "$UPDATE_FILE" ]; then
+            if [ -e "$ARCHIVE_FILE" ]; then
+              if ! cmp -s "$UPDATE_FILE" "$ARCHIVE_FILE"; then
+                echo "::error::版本归档已存在且内容不同，拒绝覆盖：$ARCHIVE_FILE"
+                exit 1
+              fi
+              echo "版本归档已存在且内容一致：$ARCHIVE_FILE"
+            else
+              cp "$UPDATE_FILE" "$ARCHIVE_FILE"
+              echo "已生成版本更新说明归档：$ARCHIVE_FILE"
+            fi
+            # 仅在正式版 Release、分发清单及附件均已发布成功后清空输入文件。
+            : > "$UPDATE_FILE"
+          elif [ -s "$ARCHIVE_FILE" ]; then
+            echo "检测到本版本已归档，按发布重试处理：$ARCHIVE_FILE"
+          else
+            echo "::error::找不到可归档的更新说明，停止清理 update.md"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$UPDATE_FILE" "$ARCHIVE_FILE"
+          if git diff --cached --quiet; then
+            echo "更新说明归档状态已正确，无需重复提交"
+            exit 0
+          fi
+          git commit -m "归档红果TV正式版 $VERSION_NAME 更新说明"
+
+          # 与测试版等工作流并发更新 main 时，先同步再推送。
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort || true
+              echo "::error::更新说明归档遇到无法自动合并的冲突，请检查 main 分支"
+              exit 1
+            fi
+            if git push origin HEAD:main; then
+              echo "正式版更新说明已归档，update.md 已清空并保留"
+              exit 0
+            fi
+            echo "::warning::归档推送发生并发冲突，第 $attempt/5 次重试"
+            sleep 2
+          done
+          echo "::error::更新说明归档连续5次推送失败"
           exit 1
 
       - name: 输出正式发布结果
