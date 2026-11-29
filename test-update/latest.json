@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "517dda83d50906faffe75e313219bb86c1d47c92",
-  "versionCode": 124,
-  "versionName": "0.0.124",
+  "sourceCommit": "8e1ced4e7b9342255f21183f8e73db877fd851f4",
+  "versionCode": 125,
+  "versionName": "0.0.125",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.124",
+  "tag": "hongguotv-bate-v0.0.125",
   "apk": {
-    "name": "HongguoTV-0.0.124.apk",
-    "size": 5810064,
-    "sha256": "bcf54596b9e866cec6b6aa578fb4decb6f848ac74db85832b30f842922923eb4",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.124/HongguoTV-0.0.124.apk"
+    "name": "HongguoTV-0.0.125.apk",
+    "size": 5826448,
+    "sha256": "aa694ca09d7ccab89c3b66aea123f2d9950d1c8c3bb656588339fddf1ad681ee",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.125/HongguoTV-0.0.125.apk"
   },
-  "notes": "本次未检测到相对上一个测试版新增的应用源码功能或修复。"
+  "notes": "【播放与播放器】\n- 修复播放器与演员榜焦点的几处交互问题\n【界面与交互】\n- 新增任务并发设置项（保守/均衡/极致 = 2/4/8 路）"
 }
