@@ -9,7 +9,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.InterruptedIOException
@@ -24,11 +23,18 @@ class JsCallResult(
 )
 
 /**
- * QuickJS 运行时宿主：一次调用 = 一个独立 runtime。
+ * QuickJS 运行时宿主：常驻 runtime 池 + 一次调用借一个 runtime。
  *
- * 设计要点（对应 README §宿主怎么调用）：
- *  - 每次调用 QuickJs.create → 注入 host → evaluate(main.js 字节码) → 调 API → close。
- *    崩溃互不影响、无跨调用状态泄漏、无并发锁竞争；
+ * 为什么是池而不是「一次调用一个 runtime」：quickjs-kt 1.0.18 的 native 层把 jclass
+ * 全局引用放在进程级 static、全程无锁，运行期 create/close 并发会触发 native SIGABRT。
+ * 池把全部 create 集中到预热阶段（[runtimeGate] 下串行完成），运行期只借还不创建，
+ * static 槽冻结后 evaluate 可安全并发——既保住稳定性，又恢复脚本并发、省掉每次新建开销。
+ *
+ * 状态隔离：每次借出都会重装 host 绑定、注入设备身份、重新 evaluate(main.js 字节码)，
+ * 把 globalThis 上的 HongguoAPI 等导出重建一遍，语义等同「全新 runtime」；调用结束归还。
+ * 超时/异常也不销毁——官方测试证明中断后 runtime 仍可复用，下次借出会重建状态。
+ *
+ * 其它要点（对应 README §宿主怎么调用）：
  *  - main.js 编译成 QuickJS 字节码缓存（内存 + 可选磁盘），509KB 源码不重复编译；
  *  - quickjs-kt 的 evaluate 会驱动 JS 微任务直到 Promise 落定（evalAndAwait），
  *    main.js「全部导出 async」的契约因此直接成立，无需手动泵微任务；
@@ -73,18 +79,23 @@ class JsScriptRunner(
                 } else null
                 try {
                     val waitStarted = SystemClock.elapsedRealtime()
-                    withContext(jobDispatcher) {
-                        JsRuntimeDiagnostics.event("JS_RUNTIME_WAIT", mapOf("function" to function))
-                        // 全局串行锁必须覆盖 create→close 全生命周期：quickjs-kt 1.0.18
-                        // 的进程级 static jclass/JavaVM 缓存无锁，并发创建或创建/销毁交错
-                        // 会对同一全局引用槽 ABA，触发 native SIGABRT（stale Global）。
-                        JsRuntimeThreads.runtimeGate.withLock {
-                            JsRuntimeDiagnostics.event(
-                                "JS_RUNTIME_ACQUIRED",
-                                mapOf("function" to function, "waitMs" to (SystemClock.elapsedRealtime() - waitStarted)),
-                            )
-                            invokeLocked(function, argsJson)
+                    // 首次调用触发全局池预热（串行 create）；之后运行期只借还，不再 create/close。
+                    val runtime = JsRuntimeThreads.borrow()
+                    JsRuntimeDiagnostics.event(
+                        "JS_RUNTIME_ACQUIRED",
+                        mapOf("function" to function, "waitMs" to (SystemClock.elapsedRealtime() - waitStarted)),
+                    )
+                    try {
+                        withContext(jobDispatcher) {
+                            // 池是全局共享的（热更新前后 host 不同）：每次借用都用当前 host
+                            // 重装绑定，define 为覆盖式、实例级操作，独占借用期间安全。
+                            with(host) { runtime.install() }
+                            invokeOn(runtime, function, argsJson)
                         }
+                    } finally {
+                        // 超时/异常也归还：官方测试证明中断后 runtime 仍可复用，
+                        // 下次借用会重新 evaluate bytecode 重建 globalThis 状态。
+                        JsRuntimeThreads.recycle(runtime)
                     }
                 } finally {
                     timeoutCancellation?.dispose()
@@ -112,41 +123,27 @@ class JsScriptRunner(
         }
     }
 
-    private suspend fun invokeLocked(function: String, argsJson: String): JsCallResult {
-        val runtimeStarted = SystemClock.elapsedRealtime()
-        val quickJs = QuickJs.create(jobDispatcher)
-        JsRuntimeDiagnostics.event("JS_RUNTIME_CREATED", mapOf("function" to function))
+    /**
+     * 在一次借出的 runtime 上执行脚本。
+     *
+     * 状态隔离：每次都重新注入设备身份、重新 evaluate bytecode。这样即便上一次调用
+     * 被中断留下了未完成的 promise/全局残留，本次也会把 globalThis 上的 HongguoAPI 等
+     * 导出整体重建，语义等同「全新 runtime」，无需 create/close。
+     */
+    private suspend fun invokeOn(quickJs: QuickJs, function: String, argsJson: String): JsCallResult {
         return try {
-            quickJs.memoryLimit = MEMORY_LIMIT
-            // 必须跑在 JsRuntimeThreads 的 8MB 栈线程上，否则这个 4MB 上限不生效（超限变成 SIGSEGV）。
-            quickJs.maxStackSize = 4L * 1024 * 1024
-            quickJs.installHost()
             // 在 main.js 求值前注入设备身份：命中缓存则跳过 device_register 网络往返。
-            quickJs.restoreDeviceIdentity()
+            with(host) { quickJs.injectDeviceIdentity() }
             val bytecode = loadBytecode(quickJs)
             quickJs.evaluate<Any?>(bytecode)
             val payload = callFunction(quickJs, function, argsJson)
             JsCallResult(true, payload, null, null)
         } catch (error: CancellationException) {
-            // 页面销毁 / 请求取消：向上传播，不伪装成脚本结果。
+            // 页面销毁 / 请求取消 / 超时中断：向上传播，runtime 由调用方归还池。
             throw error
         } catch (error: Throwable) {
             JsCallResult(false, null, error.message ?: error.javaClass.simpleName, classify(error))
-        } finally {
-            runCatching { quickJs.close() }
-            JsRuntimeDiagnostics.event(
-                "JS_RUNTIME_RELEASED",
-                mapOf("function" to function, "lifetimeMs" to (SystemClock.elapsedRealtime() - runtimeStarted)),
-            )
         }
-    }
-
-    private fun QuickJs.installHost() {
-        with(host) { install() }
-    }
-
-    private suspend fun QuickJs.restoreDeviceIdentity() {
-        with(host) { injectDeviceIdentity() }
     }
 
     private fun loadBytecode(quickJs: QuickJs): ByteArray {
@@ -166,7 +163,9 @@ class JsScriptRunner(
         val args = runCatching {
             org.json.JSONTokener(argsJson).nextValue() as? org.json.JSONArray
         }.getOrNull() ?: org.json.JSONArray()
-        quickJs.evaluate<Any?>("globalThis.__thlArgs = $args;")
+        // 池 runtime 复用：清掉上一次调用（尤其超时中断）可能残留的结果，
+        // 避免本次 promise 尚未落定时误读到旧值。
+        quickJs.evaluate<Any?>("globalThis.__thlResult = undefined; globalThis.__thlArgs = $args;")
         val runner = """
             (function () {
               var api = globalThis.HongguoAPI;
@@ -220,10 +219,6 @@ class JsScriptRunner(
     companion object {
         const val DEFAULT_TIMEOUT_MS = 25_000L
         private val FUNCTION_NAME = Regex("[A-Za-z_$][A-Za-z0-9_$]{0,63}")
-
-        /** 单 runtime 内存上限。32 位进程地址空间紧张，压到 96MB（原 256MB）。 */
-        private const val MEMORY_LIMIT = 96L * 1024 * 1024
-        // 并发许可已由 JsRuntimeThreads.runtimeGate 全局串行锁取代（见其注释）。
     }
 }
 

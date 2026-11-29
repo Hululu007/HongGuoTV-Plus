@@ -95,7 +95,10 @@ fun CreatorSheet(
 ) {
     val config = LocalConfiguration.current
     val cardWidth = minOf((config.screenWidthDp * 0.84f).dp, d(1240))
-    val cardHeight = minOf((config.screenHeightDp * 0.84f).dp, d(820))
+    // 作品是 2:3 竖版海报，下方还有聚焦红框发光与一行剧名。弹窗太矮时网格区放不下一整张，
+    // 海报下半截会被弹窗底边裁掉（看着像只剩一条横幅）。把弹窗高度放到接近满屏，
+    // 给作品网格留出完整高度。只影响出品方弹窗，不碰其它弹窗与全局海报组件。
+    val cardHeight = minOf((config.screenHeightDp * 0.94f).dp, d(920))
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(
@@ -200,11 +203,11 @@ fun CreatorSheet(
                                 state = grid,
                                 modifier = Modifier.fillMaxSize(),
                                 // 顶部 32dp：第一排聚焦放大 1.04 倍 + 22dp 发光，否则上边被裁。
-                                // 底部 96dp：焦点节点只覆盖海报 Box，剧名在它下方的独立 Column 里；
-                                // bringIntoView 只把海报滚进视口，底部留白不够时剧名和红框被卡片下边缘裁平。
-                                // 与演员表弹窗同样留出：22dp 发光 + 放大外扩 + 一整行剧名的空间，
-                                // 让最后一排焦点卡片连同红框、剧名完整可见。
-                                contentPadding = PaddingValues(top = d(32), bottom = d(96)),
+                                // 底部留白给足：焦点节点只覆盖海报 Box，剧名在它下方的独立 Column 里，
+                                // bringIntoView 只保证海报本身进视口；留白不够时下方剧名和红框发光会被
+                                // 网格视口下边缘裁平，看着像海报只剩一条横幅。配合放大的弹窗高度，
+                                // 让每一排海报连同红框、剧名完整显示。
+                                contentPadding = PaddingValues(top = d(32), bottom = d(128)),
                                 verticalArrangement = Arrangement.spacedBy(d(22)),
                                 horizontalArrangement = Arrangement.spacedBy(d(14)),
                             ) {

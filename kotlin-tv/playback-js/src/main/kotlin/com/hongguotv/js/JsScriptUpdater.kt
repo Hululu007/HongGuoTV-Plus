@@ -3,7 +3,6 @@ package com.hongguotv.js
 
 import android.content.Context
 import android.util.Base64
-import com.dokar.quickjs.QuickJs
 import com.hongguotv.core.ScriptChannel
 import com.hongguotv.core.ScriptManifest
 import com.hongguotv.core.ScriptTransport
@@ -12,7 +11,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -278,24 +276,22 @@ class JsScriptUpdater(
         return String(this, tailStart, size - tailStart, Charsets.UTF_8).contains("module.exports")
     }
 
-    /** QuickJS 编译一次，挡住「字节对但语法坏」的脚本。内存给 48MB 够用。 */
+    /** QuickJS 编译一次，挡住「字节对但语法坏」的脚本。
+     *
+     * 从全局常驻池借 runtime，不自己 create/close：运行期零创建是避免
+     * quickjs-kt 1.0.18 进程级 static 引用槽 ABA（native SIGABRT）的前提。
+     * 编译校验低频，且调用方有 [running] 守卫，不会并发借占多个。 */
     private suspend fun canCompile(bytes: ByteArray): Boolean =
         withContext(JsRuntimeThreads.dispatcher) {
-            // 与脚本调用共用同一把全局串行锁：quickjs-kt 1.0.18 的进程级 static
-            // jclass/JavaVM 缓存无锁，编译校验的 create→close 必须与正式调用互斥，
-            // 否则并发创建/销毁会触发 native SIGABRT（stale Global）。
-            JsRuntimeThreads.runtimeGate.withLock {
+            val runtime = JsRuntimeThreads.borrow()
+            try {
                 runCatching {
-                    val runtime = QuickJs.create(JsRuntimeThreads.dispatcher)
-                    try {
-                        runtime.memoryLimit = COMPILE_MEMORY_LIMIT
-                        runtime.maxStackSize = 4L * 1024 * 1024
-                        runtime.compile(String(bytes, Charsets.UTF_8), filename = "main.js")
-                        true
-                    } finally {
-                        runCatching { runtime.close() }
-                    }
+                    runtime.compile(String(bytes, Charsets.UTF_8), filename = "main.js")
+                    true
                 }.getOrDefault(false)
+            } finally {
+                // 归还；下次脚本调用会重装 host + 重新 evaluate bytecode 覆盖状态。
+                JsRuntimeThreads.recycle(runtime)
             }
         }
 
@@ -365,7 +361,6 @@ class JsScriptUpdater(
         private const val DOWNLOAD_TIMEOUT_MS = 45_000L
         private const val MANIFEST_MAX_CHARS = 64 * 1024
         private const val SCRIPT_ATTEMPTS = 3
-        private const val COMPILE_MEMORY_LIMIT = 48L * 1024 * 1024
 
         // ---- 新协议加密脚本（HongGuoAPI main.br）----
         /** 与 HongGuoAPI CI 的 SCRIPT_KEY 一致的 9 位数字，SHA-256 派生 AES-256 key。 */

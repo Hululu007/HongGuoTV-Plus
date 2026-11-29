@@ -1345,6 +1345,10 @@ private fun IdentityActionButton(
         Row(
             Modifier
                 .fillMaxWidth()
+                // 外层 FocusSurface 是 Box，其内容默认贴顶。只给 Row 设 CenterVertically
+                // 仅让图标与文字彼此对齐，Row 本身仍贴在按钮框上边缘。必须 fillMaxHeight
+                // 让 Row 撑满按钮高度，CenterVertically 才能真正把整行放到框的垂直中央。
+                .fillMaxHeight()
                 .padding(horizontal = d(12))
                 .alpha(if (enabled) 1f else 0.5f),
             horizontalArrangement = Arrangement.Center,
@@ -1525,22 +1529,23 @@ private fun AccountShelf(
                 }
             }
         } else {
-            // 海报聚焦放大 1.04 倍 + 22dp 外发光，贴边会被裁掉红框。
-            // 首尾两张（第一张左侧 / 最后一张右侧）都会贴边，contentPadding 横向留 32dp 缓冲
-            // （放大单侧外扩约 (1.04-1)*190/2≈4dp + 22dp 发光 ≈ 30dp），缩放/发光特效不动。
-            //
-            // 关键：clipToBounds 把滚动内容钉死在本架宽度内。此前只靠 contentPadding，
-            // graphicsLayer 的放大+发光是绘制层变换，向左滑动经过第 0 项前时不受
-            // contentPadding 约束，会溢出到右栏之外（压到左栏 / 屏幕边界）——即「向左滑超过边界」。
-            // 加显式裁剪后：缓冲内的首尾选中框完整显示，缓冲外的溢出被切在本架边界内。
-            LazyRow(
-                modifier = Modifier.clipToBounds(),
-                contentPadding = PaddingValues(
-                    horizontal = d(32),
-                    vertical = d(10),
-                ),
-                horizontalArrangement = Arrangement.spacedBy(d(14)),
-            ) { content() }
+            // 焦点右移时列表左滚，滚出左边的海报不能越过标题对齐线压到左栏。
+            // 关键：contentPadding 只让内容「可以滚进 padding 区」而不裁，所以此前在
+            // LazyRow 上加 clipToBounds 仍会在左边缘露出半张海报。改为外层 Box 内缩
+            // 32dp + clipToBounds：LazyRow 填满 Box 剩余宽度，卡片一旦滚出 Box 边界
+            // 立刻被裁，左滑/右滑都不越界；纵向 10dp 缓冲仍由 contentPadding 提供。
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = d(32))
+                    .clipToBounds(),
+            ) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(vertical = d(10)),
+                    horizontalArrangement = Arrangement.spacedBy(d(14)),
+                ) { content() }
+            }
         }
     }
 }
