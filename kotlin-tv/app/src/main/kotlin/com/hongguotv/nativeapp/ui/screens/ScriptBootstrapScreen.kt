@@ -59,7 +59,7 @@ import androidx.compose.material3.Text
 /**
  * 首次启动的数据接口引导页。
  *
- * APK 不再内置 main.js，全新安装必须先联网拉一份（约 0.5 MB）。
+ * APK 不再内置 main.js，全新安装必须先联网拉一份（约 188 KB）。
  * 这条路径只会在「本地一份可用数据接口都没有」时出现：首次安装，或当前版与上一版都损坏。
  * 下载成功后本页卸载，主界面才开始渲染；失败则停在原地等用户重试，不会进到一个空数据层。
  */
@@ -168,7 +168,7 @@ private fun BootstrapCard(
                         text = if (failed) {
                             state.error
                         } else {
-                            "红果的数据接口由云端提供，首次启动需要联网下载一次（约 0.5 MB）。以后数据更新会自动完成，不需要手动操作。"
+                            "红果的数据接口由云端提供，首次启动需要联网下载一次（约 188 KB）。以后数据更新会自动完成，不需要手动操作。"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = Paper.Secondary,
@@ -209,7 +209,7 @@ private fun BootstrapCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(d(28)),
                 ) {
-                    HintItem("体积", "约 0.5 MB")
+                    HintItem("体积", "约 188 KB")
                     HintItem("线路", "六条自动择优")
                     HintItem("生效", "下载完成立即进入")
                 }

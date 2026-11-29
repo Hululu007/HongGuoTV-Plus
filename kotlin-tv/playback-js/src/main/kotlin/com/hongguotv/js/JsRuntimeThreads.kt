@@ -3,6 +3,7 @@ package com.hongguotv.js
 
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -21,15 +22,28 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 internal object JsRuntimeThreads {
     /**
-     * 允许同时存活的 runtime 上限（[JsScriptRunner] 按这个值建信号量）。
-     * 从 2 提到 4：冷启动时首页、接口探针（4 项）、榜单会并发发起脚本调用，
-     * 2 个 permit 会让榜单排队等待；每个 runtime 内存上限 96MB，4 个仍可控。
+     * QuickJS runtime 的全局串行锁。
+     *
+     * 为什么必须串行而不是并发：quickjs-kt 1.0.18 的 native 层把 jclass 全局引用
+     * （_cls_unit / _cls_ubyte_array 等）和 JavaVM 缓存放在**进程级 static 变量**里，
+     * 且全程无锁。每次 QuickJs.create → initGlobals 会先 DeleteGlobalRef 旧引用再
+     * NewGlobalRef 新的；close → clear_jni_refs_cache / clear_java_vm_cache 又会删同一批。
+     * 两个 runtime 同时创建、或「一个创建另一个销毁」交错时，会对同一引用槽 ABA，
+     * ART 直接 SIGABRT: "attempt to remove stale Global ... (should be ...)"。
+     * 这是 native 崩溃，Kotlin 的 try/catch 和 runCatching 都挡不住。
+     *
+     * 库内虽有 jsMutex/interruptMutex，但都是**实例级**，保护不了进程级 static。
+     * 唯一可靠规避：把每个 runtime 从 create 到 close 的全生命周期串行化。
+     * 代价是脚本调用失去并发（冷启动首页/探针/榜单需排队），换取稳定性。
+     *
+     * 锁的持有者必须是 [dispatcher] 上的协程：create/close 都要在同一线程上下文，
+     * 且 Mutex 的挂起不阻塞线程池里其他线程。
      */
-    const val MAX_CONCURRENT_RUNTIMES = 4
+    val runtimeGate = Mutex()
 
     /**
-     * 线程数大于并发上限：QuickJs 内部还会往同一个 dispatcher 派发任务，
-     * 线程数与 permit 数相等时会出现「持有 permit 的调用等不到空闲线程」的自我阻塞。
+     * 线程池大小。大于 1 即可：同一时刻只有一个 runtime 在跑（受 [runtimeGate] 保护），
+     * 其余线程用于 QuickJs 内部往 dispatcher 派发的任务，避免自我阻塞。
      */
     private const val THREAD_COUNT = 6
     private const val STACK_SIZE = 8L * 1024 * 1024

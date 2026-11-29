@@ -9,8 +9,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.InterruptedIOException
@@ -76,7 +75,10 @@ class JsScriptRunner(
                     val waitStarted = SystemClock.elapsedRealtime()
                     withContext(jobDispatcher) {
                         JsRuntimeDiagnostics.event("JS_RUNTIME_WAIT", mapOf("function" to function))
-                        runtimePermits.withPermit {
+                        // 全局串行锁必须覆盖 create→close 全生命周期：quickjs-kt 1.0.18
+                        // 的进程级 static jclass/JavaVM 缓存无锁，并发创建或创建/销毁交错
+                        // 会对同一全局引用槽 ABA，触发 native SIGABRT（stale Global）。
+                        JsRuntimeThreads.runtimeGate.withLock {
                             JsRuntimeDiagnostics.event(
                                 "JS_RUNTIME_ACQUIRED",
                                 mapOf("function" to function, "waitMs" to (SystemClock.elapsedRealtime() - waitStarted)),
@@ -221,9 +223,7 @@ class JsScriptRunner(
 
         /** 单 runtime 内存上限。32 位进程地址空间紧张，压到 96MB（原 256MB）。 */
         private const val MEMORY_LIMIT = 96L * 1024 * 1024
-
-        /** 同时存活的 runtime 最多 2 个：冷启动时首页和接口探针会并发发起脚本调用。 */
-        private val runtimePermits = Semaphore(JsRuntimeThreads.MAX_CONCURRENT_RUNTIMES)
+        // 并发许可已由 JsRuntimeThreads.runtimeGate 全局串行锁取代（见其注释）。
     }
 }
 

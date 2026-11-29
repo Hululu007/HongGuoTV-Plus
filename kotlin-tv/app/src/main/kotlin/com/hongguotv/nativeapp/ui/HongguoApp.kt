@@ -240,6 +240,9 @@ fun HongguoApp(vm: AppViewModel) {
                 startupCandidates = candidates,
                 startupIndex = 0,
             )
+            // 首集已进播放器、取流地址在 consume 阶段预取完毕，此刻再补最新 feed，
+            // 不和首集 resolveMedia 抢全局串行 runtime（见 VM.notifyStartupPlaybackReady）。
+            vm.notifyStartupPlaybackReady()
         }
         startupGate = false
     }

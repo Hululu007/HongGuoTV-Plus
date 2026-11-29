@@ -255,12 +255,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         installedAccountGateway = accountGateway
         JsContent.gateway = contentGateway
         JsAccount.gateway = accountGateway
-        // 界面第一段显示清单版本号（CI 写入，如 v1.0.0-20261128）。
-        // 版本号从脚本同目录的 version sidecar 读取，和摘要走同一条回退路径：
-        // 当前版损坏退到 prev 时，显示的版本号也是 prev 那一版的，绝不会与摘要错位。
-        // 早期落盘的脚本没有该 sidecar，回退到头部构建时间避免空白。
+        // 界面第一段显示清单版本号（CI 写入，如 v1.0.3），其后紧跟清单 builtAt 构建时间。
+        // 版本号与时间都从脚本同目录的 sidecar 读取，和摘要走同一条回退路径：
+        // 当前版损坏退到 prev 时，显示的版本号 / 时间也是 prev 那一版的，绝不会与摘要错位。
+        // 早期落盘的脚本没有这两份 sidecar，版本号回退到头部构建时间，时间留空。
         _scriptUpdate.value = ScriptUpdateState(
             version = js.version.ifBlank { js.builtAt },
+            // version 已回退到头部时间时不再重复显示；正常清单版才带 builtAt。
+            builtAt = js.builtAt.takeIf { js.version.isNotBlank() }.orEmpty(),
             digest = js.contentDigest.take(8),
             fromUpdate = js.fromUpdate,
             // 能走到这里说明落盘的脚本已经加载生效，不存在「待生效」。
@@ -3216,6 +3218,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var startupConsumed = false
 
     /**
+     * 后台补齐的 seed。等首集真正进播放器后再触发 [notifyStartupPlaybackReady]，
+     * 避免补齐 5 页 feed 抢占首集 resolveMedia 的全局串行 runtime，
+     * 否则首集会出现「正在解析播放地址」长时间等待。
+     */
+    private var startupBackfillSeed: List<Series> = emptyList()
+
+    /**
      * 启动选剧层的候选（feed 信息流直出）。
      *
      * feed 的 discovery 响应本身带每部剧的全集 vid（JS 侧顺手解析进 details），
@@ -3243,9 +3252,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (cached.isNotEmpty()) {
             startupConsumed = true
             _startupCandidates.value = cached
-            // 后台拉最新覆盖缓存与切剧池，下次启动就是最新一批。
-            refreshStartupFeedInBackground(seed = cached)
-            return@withContext cached.take(STARTUP_FIRST_PAGE_TAKE)
+            val firstPage = cached.take(STARTUP_FIRST_PAGE_TAKE)
+            // 先同步预取首集取流地址：把「解析播放地址」的 runtime/签名网络开销
+            // 提到跳播放器之前，播放器起播时直接命中缓存。必须在后台补齐之前做，
+            // 否则补齐的 5 页 feed 会先占住串行 runtime，首集解析反而排队。
+            prefetchStartupFirstEpisode(firstPage)
+            // 后台拉最新覆盖缓存与切剧池，推迟到首集起播后再启动（见 notifyStartupPlaybackReady）。
+            startupBackfillSeed = cached
+            return@withContext firstPage
         }
 
         // ② 缓存未命中：同步拉第 1 页（1 次运行时 + 1 次网络）就放行起播。
@@ -3262,8 +3276,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _startupCandidates.value = firstCandidates
         // 首屏这 1 部先落盘兜底：即使后台拉失败，下次启动也有得播。
         library.cacheStartupFeed(firstCandidates)
-        refreshStartupFeedInBackground(seed = usable)
+        // 同样先同步预取首集，再让后台补齐排队；seed 推迟到首集起播后才启用。
+        prefetchStartupFirstEpisode(firstCandidates)
+        startupBackfillSeed = usable
         firstCandidates
+    }
+
+    /**
+     * 首集进播放器前同步调用：预热首集取流地址（脚本 runtime + 签名网络 + 播放域名 TLS）。
+     * 走 [HongguoJsStreamSource] 的 companion 静态缓存，播放器内 stream() 直接命中，
+     * 省掉「正在解析播放地址」那一段等待。失败静默，真正播放时会再取一次。
+     */
+    private fun prefetchStartupFirstEpisode(candidates: List<Series>) {
+        val first = candidates.firstOrNull() ?: return
+        prefetchPlayback(first.id, first.episodes.firstOrNull())
+    }
+
+    /**
+     * 首集已进播放器（Route.Player 已提交）后由 UI 调用：此刻再启动后台补齐 5 页 feed，
+     * 不会和首集 resolveMedia 抢全局串行 runtime，首屏 1 部剧的绝对优先不受影响。
+     * 只触发一次；失败路径（无 seed / 用户已按返回放行）什么都不做。
+     */
+    fun notifyStartupPlaybackReady() {
+        val seed = startupBackfillSeed
+        if (seed.isEmpty()) return
+        startupBackfillSeed = emptyList()
+        refreshStartupFeedInBackground(seed = seed)
     }
 
     /**

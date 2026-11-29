@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -124,7 +125,7 @@ class JsScriptUpdater(
         if (!canCompile(plainScript)) {
             return fail(IOException("新脚本无法编译，已放弃本次更新"))
         }
-        if (!HongguoJs.installUpdate(context, plainScript, manifest.version)) {
+        if (!HongguoJs.installUpdate(context, plainScript, manifest.version, manifest.builtAt)) {
             return fail(IOException("脚本写入失败"))
         }
 
@@ -280,17 +281,22 @@ class JsScriptUpdater(
     /** QuickJS 编译一次，挡住「字节对但语法坏」的脚本。内存给 48MB 够用。 */
     private suspend fun canCompile(bytes: ByteArray): Boolean =
         withContext(JsRuntimeThreads.dispatcher) {
-            runCatching {
-                val runtime = QuickJs.create(JsRuntimeThreads.dispatcher)
-                try {
-                    runtime.memoryLimit = COMPILE_MEMORY_LIMIT
-                    runtime.maxStackSize = 4L * 1024 * 1024
-                    runtime.compile(String(bytes, Charsets.UTF_8), filename = "main.js")
-                    true
-                } finally {
-                    runCatching { runtime.close() }
-                }
-            }.getOrDefault(false)
+            // 与脚本调用共用同一把全局串行锁：quickjs-kt 1.0.18 的进程级 static
+            // jclass/JavaVM 缓存无锁，编译校验的 create→close 必须与正式调用互斥，
+            // 否则并发创建/销毁会触发 native SIGABRT（stale Global）。
+            JsRuntimeThreads.runtimeGate.withLock {
+                runCatching {
+                    val runtime = QuickJs.create(JsRuntimeThreads.dispatcher)
+                    try {
+                        runtime.memoryLimit = COMPILE_MEMORY_LIMIT
+                        runtime.maxStackSize = 4L * 1024 * 1024
+                        runtime.compile(String(bytes, Charsets.UTF_8), filename = "main.js")
+                        true
+                    } finally {
+                        runCatching { runtime.close() }
+                    }
+                }.getOrDefault(false)
+            }
         }
 
     // ------------------------------------------------------------------ 工具

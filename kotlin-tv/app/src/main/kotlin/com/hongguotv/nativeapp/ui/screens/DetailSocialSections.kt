@@ -105,11 +105,28 @@ fun CreatorSheet(
         ),
     ) {
         val closeFocus = remember { FocusRequester() }
+        val firstItemFocus = remember { FocusRequester() }
         val grid = rememberLazyGridState()
-        // 弹窗一出现，遥控器必须有一个确定能按的落点；内容项由方向键自然可达。
-        LaunchedEffect(Unit) {
-            repeat(12) {
-                if (closeFocus.tryRequestFocus()) return@LaunchedEffect
+        // 与演职员弹窗一致：作品到位后焦点落在第一张海报。Compose 会主动把这张卡
+        // bringIntoView 到完整可见的位置（含下方剧名与聚焦红框），不会再停在视口边缘被裁。
+        // 加载中/无作品时才落到关闭按钮，保证弹窗一出现遥控器就有确定落点。
+        // 只在首次拿到数据时定位一次：续页会让 works.size 变化，若每次都抢焦点，
+        // 用户刚滑到第二屏就被拽回第一张。
+        var focusPlaced by remember(state.creator?.id) { mutableStateOf(false) }
+        LaunchedEffect(state.creator?.id, state.works.size, state.loadingWorks, state.error) {
+            if (focusPlaced) return@LaunchedEffect
+            if (state.works.isEmpty()) {
+                repeat(12) {
+                    if (closeFocus.tryRequestFocus()) return@LaunchedEffect
+                    withFrameNanos { }
+                }
+                return@LaunchedEffect
+            }
+            repeat(20) {
+                if (firstItemFocus.tryRequestFocus()) {
+                    focusPlaced = true
+                    return@LaunchedEffect
+                }
                 withFrameNanos { }
             }
         }
@@ -183,11 +200,12 @@ fun CreatorSheet(
                                 state = grid,
                                 modifier = Modifier.fillMaxSize(),
                                 // 顶部 32dp：第一排聚焦放大 1.04 倍 + 22dp 发光，否则上边被裁。
-                                // 底部 56dp：焦点节点只覆盖海报 Box，剧名在它下方的独立 Column 里；
-                                // bringIntoView 只把海报滚进视口，底部留白不够时剧名被截在视口外，
-                                // 最后一排海报也会贴边显示不全。留出约一整行剧名高度让焦点卡片完整可见。
-                                contentPadding = PaddingValues(top = d(32), bottom = d(56)),
-                                verticalArrangement = Arrangement.spacedBy(d(20)),
+                                // 底部 96dp：焦点节点只覆盖海报 Box，剧名在它下方的独立 Column 里；
+                                // bringIntoView 只把海报滚进视口，底部留白不够时剧名和红框被卡片下边缘裁平。
+                                // 与演员表弹窗同样留出：22dp 发光 + 放大外扩 + 一整行剧名的空间，
+                                // 让最后一排焦点卡片连同红框、剧名完整可见。
+                                contentPadding = PaddingValues(top = d(32), bottom = d(96)),
+                                verticalArrangement = Arrangement.spacedBy(d(22)),
                                 horizontalArrangement = Arrangement.spacedBy(d(14)),
                             ) {
                                 gridItems(state.works, key = { it.id }) { series ->
@@ -196,6 +214,7 @@ fun CreatorSheet(
                                         onClick = { onWork(series) },
                                         fillWidth = true,
                                         subtitle = series.tags.take(14).ifBlank { series.badge },
+                                        focusRequester = firstItemFocus.takeIf { series.id == state.works.first().id },
                                     )
                                 }
                                 // 触底自动翻页，只在加载中显示一行轻提示；没有可点的「加载更多」按钮。

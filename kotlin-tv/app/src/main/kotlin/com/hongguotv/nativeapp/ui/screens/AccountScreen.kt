@@ -66,6 +66,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -1346,6 +1347,7 @@ private fun IdentityActionButton(
                 .fillMaxWidth()
                 .padding(horizontal = d(12))
                 .alpha(if (enabled) 1f else 0.5f),
+            horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -1523,11 +1525,16 @@ private fun AccountShelf(
                 }
             }
         } else {
-            // 海报聚焦放大 1.04 倍 + 22dp 外发光，贴边会被 LazyRow 裁掉红框。
-            // 首尾两张（第一张左侧 / 最后一张右侧）都会贴边，必须留够缓冲。
-            // 放大单侧外扩约 (1.04-1)*190/2≈4dp，加 22dp 发光扩散，共约 30dp，
-            // 故横向取 32dp 兜底。缩放/发光特效本身不动。
+            // 海报聚焦放大 1.04 倍 + 22dp 外发光，贴边会被裁掉红框。
+            // 首尾两张（第一张左侧 / 最后一张右侧）都会贴边，contentPadding 横向留 32dp 缓冲
+            // （放大单侧外扩约 (1.04-1)*190/2≈4dp + 22dp 发光 ≈ 30dp），缩放/发光特效不动。
+            //
+            // 关键：clipToBounds 把滚动内容钉死在本架宽度内。此前只靠 contentPadding，
+            // graphicsLayer 的放大+发光是绘制层变换，向左滑动经过第 0 项前时不受
+            // contentPadding 约束，会溢出到右栏之外（压到左栏 / 屏幕边界）——即「向左滑超过边界」。
+            // 加显式裁剪后：缓冲内的首尾选中框完整显示，缓冲外的溢出被切在本架边界内。
             LazyRow(
+                modifier = Modifier.clipToBounds(),
                 contentPadding = PaddingValues(
                     horizontal = d(32),
                     vertical = d(10),

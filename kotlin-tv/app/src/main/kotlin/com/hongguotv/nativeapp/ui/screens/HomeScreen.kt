@@ -235,14 +235,13 @@ fun HomeScreen(
                                 .padding(start = ui.gutter, top = d(2))
                                 .width(d(2))
                                 .height(d(2))
+                                // 「下」不指定自定义目标：firstShelfFocus 挂在第一排片单首卡
+                                // （LazyColumn 懒组合 item）。滚到深处或数据刷新间隙该卡未 attach 时，
+                                // 焦点引擎按 down 会直接 requestFocus 这个未挂载的 requester，抛
+                                // "FocusRequester is not initialized"——这条调用在 dispatchKeyEvent
+                                // 同步链内部，tryRequestFocus 的 runCatching 挡不住。改由默认几何搜索
+                                // 下移，只搜索当前已 attach 的节点，落点仍是第一排首卡。
                                 .then(if (upFocus != null) Modifier.focusProperties { up = upFocus } else Modifier)
-                                .then(
-                                    if (firstShelfFocus != null) {
-                                        Modifier.focusProperties { down = firstShelfFocus }
-                                    } else {
-                                        Modifier
-                                    },
-                                )
                                 .focusRequester(heroBrowseFocus)
                                 .onFocusChanged { heroBrowseFocused = it.isFocused }
                                 .onPreviewKeyEvent { event ->
@@ -260,6 +259,14 @@ fun HomeScreen(
                                             Key.DirectionRight -> {
                                                 if (hero.size > 1) onHeroIndex((currentIndex + 1) % hero.size)
                                                 true
+                                            }
+                                            Key.DirectionDown -> {
+                                                // 安全下移：第一排首卡挂在懒组合 item 上，可能未 attach。
+                                                // 用 tryRequestFocus（内部 runCatching）请求，失败返回 false
+                                                // 放行默认几何搜索；绝不让焦点引擎直接裸调这个 requester——
+                                                // 那是 dispatchKeyEvent 同步链，抛出的 IllegalStateException
+                                                // 无法被业务层捕获，正是本次闪退的根因。
+                                                firstShelfFocus?.tryRequestFocus() == true
                                             }
                                             Key.Enter, Key.NumPadEnter, Key.DirectionCenter -> {
                                                 // Crossfade 的目标节点可能刚 attach；失败时等布局完成再重试。
@@ -313,7 +320,11 @@ fun HomeScreen(
                                 // hero 自己有一次整幅淡入，图片再叠一层 260ms crossfade 会变成双重淡入，
                                 // 切换瞬间先暗一下再亮起来，看着像闪。这里交给 Crossfade 统一处理。
                                 imageCrossfadeMillis = 0,
-                                downFocus = firstShelfFocus,
+                                // hero 按钮的「下」同样不指定 firstShelfFocus：它挂在可懒组合/
+                                // 可回收的第一排片单首卡上，未 attach 时焦点引擎内部 requestFocus
+                                // 会抛 "FocusRequester is not initialized"（见 hero 瞄点处注释）。
+                                // 交给默认几何搜索，落点仍是第一排，且只搜索已 attach 的节点。
+                                downFocus = null,
                                 playFocus = playFocus,
                                 favoriteFocus = favoriteFocus,
                                 detailFocus = detailFocus,

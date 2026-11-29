@@ -392,8 +392,10 @@ data class ScriptSetupState(
  * 校验通过后立即生效（只有播放中会推迟到退出播放页），用户不需要做任何操作。
  */
 data class ScriptUpdateState(
-    /** 运行中脚本的版本号，如「v1.0.0-20261128」；清单未带版本号时回退构建时间。 */
+    /** 运行中脚本的版本号，如「v1.0.3」；清单未带版本号时回退构建时间。 */
     val version: String = "",
+    /** 运行中脚本的构建时间（清单 builtAt，如「2026-11-29 20:00:24 +08:00」）；与版本号一起显示。 */
+    val builtAt: String = "",
     /** 运行中脚本 sha256 前 8 位，用于肉眼区分两版。 */
     val digest: String = "",
     /** true = 来自在线更新（含上一版兜底），false = APK 内置。 */

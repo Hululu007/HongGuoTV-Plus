@@ -830,12 +830,15 @@ private fun androidx.compose.foundation.lazy.LazyListScope.networkPanel(
     }
 }
 
-/** 「v1.0.0-20261128 · 在线 · a1b2c3d4」这种一眼能看出跑的是哪一版。 */
+/** 「v1.0.3 · 2026-11-29 20:00 · b0eb02f0」这种一眼能看出跑的是哪一版。 */
 private fun scriptVersionLabel(state: ScriptUpdateState): String {
     val version = state.version.ifBlank { "未知版本" }
-    val source = if (state.fromUpdate) "在线" else "本地"
+    // 清单 builtAt 形如「2026-11-29 20:00:24 +08:00」，显示到分钟即可，去掉时区后缀。
+    val builtAt = state.builtAt.takeIf { it.isNotBlank() }
+        ?.let { it.removeSuffix(" +08:00").take(16) }
+        ?.let { " · $it" }.orEmpty()
     val digest = state.digest.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-    return "$version · $source$digest"
+    return "$version$builtAt$digest"
 }
 
 /** 自定义 DNS：常用地址一键填入，也可用系统输入法手输。 */
