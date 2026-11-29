@@ -15,10 +15,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.brotli.dec.BrotliInputStream
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /** 一次检查的结果。失败不会影响当前运行中的脚本。 */
 sealed class ScriptUpdateOutcome {
@@ -41,15 +48,18 @@ sealed class ScriptUpdateOutcome {
 /**
  * main.js 热更新器。
  *
- * 流程：六条线路并发竞速取清单 → 摘要比对 → 下载（同样竞速）→ 四道校验 → 原子落盘。
- * 四道校验缺一不可：
- *  1. 长度必须与清单一致（挡住代理返回的错误页）；
- *  2. 内容形态必须是脚本（长度区间 + 首尾特征，挡住 HTML 与截断）；
- *  3. sha256 必须与清单一致（决定性判据，与 CI 发布的字节完全相同）；
- *  4. 必须能被 QuickJS 编译（挡住「字节对但语法坏」的发布事故）。
+ * 流程：六条线路并发竞速取清单 → 摘要比对 → 下载（同样竞速）→ 校验 → 原子落盘。
+ *
+ * 新协议（HongGuoAPI，密文 main.br）校验收尾：
+ *  1. 密文长度 + cipherSha256（挡住错误页与损坏）；
+ *  2. HGJS 头 + 格式版本校验；
+ *  3. AES-256-CBC 解密（key=SHA256(pin)，iv 取自文件头）→ Brotli 解压得明文 JS；
+ *  4. 明文 plainSha256 校验（确认解密正确、内容身份）；
+ *  5. 明文必须能被 QuickJS 编译（挡住「字节对但语法坏」的发布事故）。
+ * 旧协议（明文 .js）沿用：长度 + 首尾特征 + sha256 + 可编译。
  *
  * 任何一步不过都直接放弃本次更新，运行中的脚本保持不变。
- * 校验通过后新脚本立刻落盘，是否马上切换由调用方决定（见 AppViewModel）。
+ * 校验通过后新脚本（明文）立刻落盘，是否马上切换由调用方决定（见 AppViewModel）。
  */
 class JsScriptUpdater(
     private val context: Context,
@@ -87,22 +97,34 @@ class JsScriptUpdater(
             return ScriptUpdateOutcome.UpToDate
         }
 
-        val bytes = try {
+        // 下载到的原始字节：新协议是密文 main.br，旧协议是明文 .js。
+        val downloaded = try {
             fetchScript(manifest, source)
         } catch (error: Throwable) {
             return fail(error)
         }
 
-        if (!bytes.looksLikeScript(manifest.size)) {
-            return fail(IOException("下载内容不是有效脚本"))
+        // 解密解压成明文 JS；新协议在这里完成密文/明文两道校验。
+        val plainScript = try {
+            if (manifest.isEncrypted) {
+                verifyAndDecrypt(downloaded, manifest)
+            } else {
+                if (!downloaded.looksLikeScript(manifest.size)) {
+                    throw IOException("下载内容不是有效脚本")
+                }
+                if (!downloaded.sha256Hex().equals(manifest.sha256, ignoreCase = true)) {
+                    throw IOException("脚本摘要不匹配")
+                }
+                downloaded
+            }
+        } catch (error: Throwable) {
+            return fail(error)
         }
-        if (!bytes.sha256Hex().equals(manifest.sha256, ignoreCase = true)) {
-            return fail(IOException("脚本摘要不匹配"))
-        }
-        if (!canCompile(bytes)) {
+
+        if (!canCompile(plainScript)) {
             return fail(IOException("新脚本无法编译，已放弃本次更新"))
         }
-        if (!HongguoJs.installUpdate(context, bytes, manifest.version)) {
+        if (!HongguoJs.installUpdate(context, plainScript, manifest.version)) {
             return fail(IOException("脚本写入失败"))
         }
 
@@ -111,7 +133,7 @@ class JsScriptUpdater(
             .putLong(KEY_INSTALLED_AT, now)
             .putString(KEY_ERROR, "")
             .apply()
-        return ScriptUpdateOutcome.Installed(manifest.version, source.label, bytes.size.toLong())
+        return ScriptUpdateOutcome.Installed(manifest.version, source.label, plainScript.size.toLong())
     }
 
     // ------------------------------------------------------------------ 网络
@@ -195,7 +217,54 @@ class JsScriptUpdater(
 
     // ------------------------------------------------------------------ 校验
 
-    /** 首尾特征检查：HTML 错误页、被截断的半截文件都会在这里被拦下。 */
+    /**
+     * 新协议 main.br：HGJS 头 + AES-256-CBC 密文 + Brotli。
+     * 密文摘要先验（早发现错误），再解密解压，最后验明文摘要确认身份。
+     * 任何一步失败都抛 IOException，由 [fail] 记录并放弃本次更新。
+     */
+    private fun verifyAndDecrypt(blob: ByteArray, manifest: ScriptManifest): ByteArray {
+        if (blob.size.toLong() != manifest.size) {
+            throw IOException("密文长度不符（${blob.size}/${manifest.size}）")
+        }
+        if (!blob.sha256Hex().equals(manifest.cipherSha256, ignoreCase = true)) {
+            throw IOException("密文摘要不匹配")
+        }
+        if (blob.size < HEADER_SIZE) throw IOException("加密脚本文件过短")
+        if (String(blob, 0, 4, Charsets.US_ASCII) != MAGIC) throw IOException("加密脚本 magic 不匹配")
+        if (blob[4] != FORMAT_VERSION) throw IOException("加密脚本格式版本不支持")
+
+        val iv = blob.copyOfRange(IV_OFFSET, IV_OFFSET + IV_SIZE)
+        val cipherBytes = blob.copyOfRange(HEADER_SIZE, blob.size)
+        val key = MessageDigest.getInstance("SHA-256").digest(SCRIPT_PIN.toByteArray(Charsets.UTF_8))
+        val compressed = try {
+            val aes = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            aes.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+            aes.doFinal(cipherBytes)
+        } catch (error: Throwable) {
+            throw IOException("AES 解密失败：${error.message ?: error.javaClass.simpleName}")
+        }
+
+        val plain = try {
+            BrotliInputStream(ByteArrayInputStream(compressed)).use { br ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var n: Int
+                while (br.read(buf).also { n = it } != -1) out.write(buf, 0, n)
+                out.toByteArray()
+            }
+        } catch (error: Throwable) {
+            throw IOException("Brotli 解压失败：${error.message ?: error.javaClass.simpleName}")
+        }
+        if (!plain.sha256Hex().equals(manifest.sha256, ignoreCase = true)) {
+            throw IOException("明文摘要不匹配（密钥错误或内容损坏）")
+        }
+        if (plain.size < ScriptManifest.MIN_SIZE || plain.size > ScriptManifest.MAX_SIZE * 4) {
+            throw IOException("明文脚本长度异常（${plain.size}）")
+        }
+        return plain
+    }
+
+    /** 首尾特征检查（旧协议明文脚本）：HTML 错误页、被截断的半截文件都会在这里被拦下。 */
     private fun ByteArray.looksLikeScript(expectedSize: Long): Boolean {
         if (size.toLong() != expectedSize) return false
         if (size < ScriptManifest.MIN_SIZE || size > ScriptManifest.MAX_SIZE) return false
@@ -291,5 +360,14 @@ class JsScriptUpdater(
         private const val MANIFEST_MAX_CHARS = 64 * 1024
         private const val SCRIPT_ATTEMPTS = 3
         private const val COMPILE_MEMORY_LIMIT = 48L * 1024 * 1024
+
+        // ---- 新协议加密脚本（HongGuoAPI main.br）----
+        /** 与 HongGuoAPI CI 的 SCRIPT_KEY 一致的 9 位数字，SHA-256 派生 AES-256 key。 */
+        private const val SCRIPT_PIN = "316311310"
+        private const val MAGIC = "HGJS"
+        private const val FORMAT_VERSION = 1.toByte()
+        private const val IV_OFFSET = 5
+        private const val IV_SIZE = 16
+        private const val HEADER_SIZE = IV_OFFSET + IV_SIZE
     }
 }

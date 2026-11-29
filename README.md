@@ -117,18 +117,18 @@ cd kotlin-tv
 
 ## 脚本怎么发
 
-脚本的源和分发在另一个仓库：[xycvip/RedGuoAPI](https://github.com/xycvip/RedGuoAPI)。
+脚本的源和分发在另一个仓库：[xycvip/HongGuoAPI](https://github.com/xycvip/HongGuoAPI)。
 
 ```
-RedGuoAPI
-├── script/main.js                    只改这里
-├── .github/workflows/发布客户端脚本.yml
-└── dist/                             工作流生成，不要手改
-    ├── index.json                    版本 / 大小 / sha256 / 路径
-    └── hongguoTV/HongGuoTV.js        客户端真正下载的文件
+HongGuoAPI
+├── input/*.js                        只改这里（唯一 js）
+├── .github/workflows/pack.yml        推 main 自动打包
+└── index.json / output/main.br       工作流生成，不要手改
+    ├── index.json                    版本 / 密文+明文双 sha256 / 路径
+    └── output/main.br                HGJS 头 + AES-256-CBC 密文 + Brotli 压缩
 ```
 
-推一次 `script/main.js`，工作流生成带哈希的 `dist`，客户端最长 3 小时后自己换上新脚本。
+推一次 `input/*.js`，工作流生成 `index.json` 和加密脚本，客户端下载后按密文摘要校验 → AES 解密（key=SHA-256(pin)，pin 与 CI 的 SCRIPT_KEY 一致）→ Brotli 解压 → 明文摘要校验 → QuickJS 编译，全部通过才切换。客户端最长 5 分钟后自己换上新脚本。
 
 客户端这边的节奏：启动 1.5 秒后查清单 → 哈希一样就零下载 → 有更新后台拉、校验、原子落盘 →
 等首屏空闲再重建 JS 实例，立刻生效。**播放中不切换**，退出播放页时补上。

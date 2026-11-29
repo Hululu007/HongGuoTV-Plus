@@ -7,10 +7,11 @@ import java.security.MessageDigest
 /**
  * main.js 热更新通道。
  *
- * 源仓库：https://github.com/xycvip/RedGuoAPI
- *   dist/index.json              清单（CI 生成，含 size / sha256）
- *   dist/hongguoTV/HongGuoTV.js  脚本（build 产物的字节级副本）
+ * 源仓库：https://github.com/xycvip/HongGuoAPI
+ *   index.json          清单（CI 生成，含密文/明文两道 sha256 + 语义化版本）
+ *   output/main.br      脚本（HGJS 头 + AES-256-CBC 密文 + Brotli，解密解压后才是明文 JS）
  *
+ * 下载链路与解密校验见 playback-js 的 JsScriptUpdater。
  * 线路实测（2026-11）：gh-proxy / ghfast / ghproxy.net / raw / jsDelivr 均可达；
  * api.github.com 匿名调用会 403（未认证限流 60 次/小时），只作最后兜底。
  */
@@ -48,16 +49,18 @@ enum class ScriptChannel(
 
     companion object {
         const val REPO_REF = "main"
-        const val RAW_BASE = "https://raw.githubusercontent.com/xycvip/RedGuoAPI/$REPO_REF/"
-        const val CDN_BASE = "https://cdn.jsdelivr.net/gh/xycvip/RedGuoAPI@$REPO_REF/"
-        const val API_BASE = "https://api.github.com/repos/xycvip/RedGuoAPI/contents/"
+        const val RAW_BASE = "https://raw.githubusercontent.com/xycvip/HongGuoAPI/$REPO_REF/"
+        const val CDN_BASE = "https://cdn.jsdelivr.net/gh/xycvip/HongGuoAPI@$REPO_REF/"
+        const val API_BASE = "https://api.github.com/repos/xycvip/HongGuoAPI/contents/"
 
-        const val MANIFEST_PATH = "dist/index.json"
-        const val SCRIPT_PATH = "dist/hongguoTV/HongGuoTV.js"
-        /** 正式版包名；与测试版包名一并放行，兼容两种清单。 */
+        const val MANIFEST_PATH = "index.json"
+        /** 兼容旧清单路径：新协议始终以清单里的 script.path 为准，此常量仅留作兜底。 */
+        const val SCRIPT_PATH = "output/main.br"
+        /** 正式版包名；新清单 packageName 是数组，两者都在数组内即放行。 */
         const val PACKAGE_NAME = "com.x.hongguotv"
-        /** 测试版包名；当前 CI 清单使用此包名，历史清单也沿用。 */
-        const val LEGACY_PACKAGE_NAME = "com.x.hongguotv.bate"
+        /** 测试版包名：新清单用 .beta，旧清单用 .bate，两者都兼容。 */
+        const val LEGACY_PACKAGE_NAME = "com.x.hongguotv.beta"
+        const val LEGACY_PACKAGE_NAME_OLD = "com.x.hongguotv.bate"
 
         /** 竞速顺序：国内可达性优先，API 放最后（匿名易 403）。 */
         val ORDER: List<ScriptChannel> =
@@ -65,40 +68,67 @@ enum class ScriptChannel(
     }
 }
 
-/** dist/index.json 的内容。任何字段不合规都视为不可信清单。 */
+/**
+ * index.json 的内容。任何字段不合规都视为不可信清单。
+ *
+ * 新协议（HongGuoAPI）：密文脚本 main.br，带 cipherSha256 / plainSha256 两道摘要；
+ * 旧协议（RedGuoAPI）：明文脚本，只有 sha256。两者都可解析，由调用方按 [isEncrypted] 分流。
+ */
 data class ScriptManifest(
     val version: String,
+    /** 下载字节数：新协议是密文大小，旧协议是明文大小。 */
     val size: Long,
+    /** 明文脚本摘要（新协议 plainSha256，旧协议 sha256），用于本地版本比对。 */
     val sha256: String,
+    /** 密文摘要，仅新协议有；为空表示旧协议明文脚本。 */
+    val cipherSha256: String,
     val path: String,
     val builtAt: String,
+    /** true=需解密解压（新协议）；false=明文脚本（旧协议）。 */
+    val isEncrypted: Boolean,
 ) {
     companion object {
-        const val MIN_SIZE = 200L * 1024
+        /** 新协议 size 是密文（~185KB），旧协议是明文（~575KB），下限放宽到能容纳两者。 */
+        const val MIN_SIZE = 64L * 1024
         const val MAX_SIZE = 2L * 1024 * 1024
         private val SHA256 = Regex("[0-9a-f]{64}")
 
         fun parse(raw: String): ScriptManifest {
             val root = JSONObject(raw)
             require(root.optInt("schema") == 1) { "清单格式不支持" }
-            val packageName = root.optString("packageName")
-            require(packageName == ScriptChannel.PACKAGE_NAME ||
-                packageName == ScriptChannel.LEGACY_PACKAGE_NAME) { "清单与当前应用不匹配" }
+            // 新协议 packageName 是数组，旧协议是字符串。
+            val allowed = root.optJSONArray("packageName")?.let { arr ->
+                (0 until arr.length()).any { arr.optString(it) in ACCEPTED_PACKAGES }
+            } ?: (root.optString("packageName") in ACCEPTED_PACKAGES)
+            require(allowed) { "清单与当前应用不匹配" }
             val script = root.optJSONObject("script") ?: throw IllegalArgumentException("清单缺少 script")
             val path = script.optString("path")
             val size = script.optLong("size")
-            val sha = script.optString("sha256").lowercase()
-            require(path.startsWith("dist/") && path.endsWith(".js")) { "脚本路径非法" }
+            require(path.startsWith("dist/") || path.startsWith("output/")) { "脚本路径非法" }
             require(size in MIN_SIZE..MAX_SIZE) { "脚本长度异常（$size）" }
-            require(SHA256.matches(sha)) { "摘要格式非法" }
+            val cipher = script.optString("cipherSha256").lowercase()
+            val plain = script.optString("plainSha256").lowercase()
+            val legacySha = script.optString("sha256").lowercase()
+            val encrypted = cipher.isNotBlank() && plain.isNotBlank()
+            val digest = if (encrypted) plain else legacySha
+            require(SHA256.matches(digest)) { "摘要格式非法" }
+            if (encrypted) require(SHA256.matches(cipher)) { "密文摘要格式非法" }
             return ScriptManifest(
                 version = script.optString("version").ifBlank { "0.0.0" },
                 size = size,
-                sha256 = sha,
+                sha256 = digest,
+                cipherSha256 = cipher,
                 path = path,
                 builtAt = script.optString("builtAt"),
+                isEncrypted = encrypted,
             )
         }
+
+        private val ACCEPTED_PACKAGES = setOf(
+            ScriptChannel.PACKAGE_NAME,
+            ScriptChannel.LEGACY_PACKAGE_NAME,
+            ScriptChannel.LEGACY_PACKAGE_NAME_OLD,
+        )
     }
 }
 

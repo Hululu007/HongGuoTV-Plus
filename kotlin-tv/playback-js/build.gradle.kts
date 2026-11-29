@@ -53,6 +53,8 @@ dependencies {
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.21")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // 新协议（HongGuoAPI）脚本为 Brotli 压缩，纯 Java 解码器，无需 native so。
+    implementation("org.brotli:dec:0.1.2")
     implementation(project(":playback-api"))
     implementation(project(":playback-media"))
     // 演员榜门面（HongguoJsActorRank）复用 core 的 ActorRankPage / ActorWorksPage / Series 模型；

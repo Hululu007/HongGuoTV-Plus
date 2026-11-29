@@ -89,7 +89,7 @@ fun ScriptBootstrapScreen(
             BootstrapCard(state = state, onRetry = onRetry, retryFocus = retryFocus)
             Spacer(Modifier.height(d(22)))
             Text(
-                text = "红果TV v$versionName · 发布通道 RedGuoAPI",
+                text = "红果TV v$versionName · 发布通道 HongGuoAPI",
                 style = MaterialTheme.typography.labelSmall,
                 color = Paper.Tertiary,
             )
