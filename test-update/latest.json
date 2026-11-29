@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "b54e41b80ca542bd0b4aefdc9ceba5953bf37c2b",
-  "versionCode": 122,
-  "versionName": "0.0.122",
+  "sourceCommit": "cebd48d0da1615e58312018b97233c82b95522fe",
+  "versionCode": 123,
+  "versionName": "0.0.123",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.122",
+  "tag": "hongguotv-bate-v0.0.123",
   "apk": {
-    "name": "HongguoTV-0.0.122.apk",
-    "size": 5810064,
-    "sha256": "fe2c28147313431c658e798ca7bf7e753e4f0a8d2551ad20803f401776b2af8f",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.122/HongguoTV-0.0.122.apk"
+    "name": "HongguoTV-0.0.123.apk",
+    "size": 5826448,
+    "sha256": "7628e966a719924b476a8eb47a61c244092b5788206ab4f4e99ec79abe057eb6",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.123/HongguoTV-0.0.123.apk"
   },
-  "notes": "【焦点与遥控器】\n- 启动起播与多项体验优化：预取首集取流地址、推迟后台补齐至起播后、JS runtime 全生命周期串行化修复 JNI 竞态、首页 hero 焦点闪退、出品方弹窗裁切、账户页按钮居中与海报越界、接口版本时间显示、首次安装体积文案改 188KB\n【其他功能与问题修复】\n- 热更新切换到 HongGuoAPI 加密脚本协议"
+  "notes": "【片源与数据管理】\n- 修复账户页海报越界与按钮垂直居中、出品方弹窗完整显示，并恢复 QuickJS 脚本并发（常驻 runtime 池）"
 }
