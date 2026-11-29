@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "cebd48d0da1615e58312018b97233c82b95522fe",
-  "versionCode": 123,
-  "versionName": "0.0.123",
+  "sourceCommit": "517dda83d50906faffe75e313219bb86c1d47c92",
+  "versionCode": 124,
+  "versionName": "0.0.124",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.123",
+  "tag": "hongguotv-bate-v0.0.124",
   "apk": {
-    "name": "HongguoTV-0.0.123.apk",
-    "size": 5826448,
-    "sha256": "7628e966a719924b476a8eb47a61c244092b5788206ab4f4e99ec79abe057eb6",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.123/HongguoTV-0.0.123.apk"
+    "name": "HongguoTV-0.0.124.apk",
+    "size": 5810064,
+    "sha256": "bcf54596b9e866cec6b6aa578fb4decb6f848ac74db85832b30f842922923eb4",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.124/HongguoTV-0.0.124.apk"
   },
-  "notes": "【片源与数据管理】\n- 修复账户页海报越界与按钮垂直居中、出品方弹窗完整显示，并恢复 QuickJS 脚本并发（常驻 runtime 池）"
+  "notes": "本次未检测到相对上一个测试版新增的应用源码功能或修复。"
 }
