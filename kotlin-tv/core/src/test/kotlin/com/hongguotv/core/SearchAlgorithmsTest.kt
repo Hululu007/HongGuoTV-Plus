@@ -19,9 +19,13 @@ class SearchAlgorithmsTest {
         assertEquals("星河故事特别篇", baseName("星河故事特别篇"))
     }
 
-    @Test fun searchScoringKeepsExactAndPrefixAboveLooseMatches() {
-        assertTrue(titleMatchScore("星河故事", "星河故事") > titleMatchScore("星河故事特别篇", "星河故事"))
-        assertTrue(titleMatchScore("星河故事", "星河") > titleMatchScore("星河的故事", "星河"))
-        assertEquals(0, titleMatchScore("完全无关", "星河"))
+    @Test fun seasonLabelsUseChineseNumbers() {
+        assertEquals("第一季", seasonLabel(1))
+        assertEquals("第九季", seasonLabel(9))
+        assertEquals("第十季", seasonLabel(10))
+        assertEquals("第十二季", seasonLabel(12))
+        assertEquals("第二十季", seasonLabel(20))
+        assertEquals("第二十三季", seasonLabel(23))
+        assertEquals("系列", seasonLabel(0))
     }
 }

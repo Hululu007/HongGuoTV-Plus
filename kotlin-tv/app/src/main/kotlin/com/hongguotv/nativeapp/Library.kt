@@ -15,22 +15,75 @@ typealias WatchProgress = BackupProgress
 
 /** Memory-only UI access; disk reads, JSON serialization and commits run on workers. */
 class Library(context: Context) {
-    private companion object {
-        // A replacement Activity must not load before its predecessor's final checkpoint commits.
-        val retiredWrites = mutableListOf<LatestWriteQueue<String, () -> Any?>>()
+    /**
+     * Persistence belongs to the process, not to an Activity/ViewModel.
+     * Reusing the serial queues avoids waiting up to 30 seconds for a retired
+     * Activity's writer when the app is opened again in the same process.
+     */
+    private class PersistenceQueues(context: Context) {
+        val prefs: SharedPreferences = context.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE)
+        val homePrefs: SharedPreferences = context.getSharedPreferences("native-home-cache-v1", Context.MODE_PRIVATE)
+        val writes = LatestWriteQueue<String, () -> Any?>(
+            "hongguotv-library-write",
+            write = { batch -> commit(prefs, batch) },
+            failed = { Log.w("HongGuoTV", "Local library commit failed; pending changes retained for retry") },
+        )
+        val homeWrites = LatestWriteQueue<String, () -> Any?>(
+            "hongguotv-home-write",
+            write = { batch -> commit(homePrefs, batch) },
+            failed = { Log.w("HongGuoTV", "Home cache commit failed; pending changes retained for retry") },
+        )
+
+        private fun commit(target: SharedPreferences, values: Map<String, () -> Any?>): Boolean {
+            val edit = target.edit()
+            values.forEach { (key, encode) ->
+                when (val value = encode()) {
+                    null -> edit.remove(key)
+                    is String -> edit.putString(key, value)
+                    is Int -> edit.putInt(key, value)
+                    is Float -> edit.putFloat(key, value)
+                    is Boolean -> edit.putBoolean(key, value)
+                    is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
+                    else -> error("Unsupported library value")
+                }
+            }
+            return edit.commit()
+        }
     }
+
+    private companion object {
+        @Volatile private var processPersistence: PersistenceQueues? = null
+
+        private fun persistenceFor(context: Context): PersistenceQueues {
+            processPersistence?.let { return it }
+            return synchronized(this) {
+                processPersistence ?: PersistenceQueues(context.applicationContext).also { processPersistence = it }
+            }
+        }
+    }
+
     private val app = context.applicationContext
+    private val persistence = persistenceFor(app)
     private val main = Handler(Looper.getMainLooper())
     private val loader = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-library-load") }
-    private val prefs by lazy { app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE) }
-    private val homePrefs by lazy { app.getSharedPreferences("native-home-cache-v1", Context.MODE_PRIVATE) }
-    private val writes = LatestWriteQueue<String, () -> Any?>("hongguotv-library-write", write = { batch -> commit(prefs, batch) },
-        failed = { Log.w("HongguoTV", "Local library commit failed; pending changes retained for retry") })
-    private val homeWrites = LatestWriteQueue<String, () -> Any?>("hongguotv-home-write", write = { batch -> commit(homePrefs, batch) },
-        failed = { Log.w("HongguoTV", "Home cache commit failed") })
+    private val prefs = persistence.prefs
+    private val homePrefs = persistence.homePrefs
+    private val writes = persistence.writes
+    private val homeWrites = persistence.homeWrites
     private var index: LibraryIndex? = null
     private val homes = mutableMapOf<ContentType, CatalogPage>()
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
+    // 启动播放 feed 候选快照：与首页缓存分开存放，命中即零网络起播。
+    private var startupFeed: List<Series> = emptyList()
+    private var startupFeedSavedAt = 0L
+
+    private data class LoadedState(
+        val index: LibraryIndex,
+        val homes: Map<ContentType, CatalogPage>,
+        val stamps: Map<ContentType, Long>,
+        val feed: List<Series>,
+        val feedAt: Long,
+    )
     private var loading = false
     private var closed = false
     private val readyCallbacks = mutableListOf<() -> Unit>()
@@ -47,16 +100,42 @@ class Library(context: Context) {
         loading = true
         loader.execute {
             val result = runCatching {
-                val retired = synchronized(retiredWrites) { retiredWrites.toList() }
-                retired.forEach { check(it.awaitClosed(30, TimeUnit.SECONDS)) { "上次观看记录仍在保存，请稍后重试" } }
-                synchronized(retiredWrites) { retiredWrites.removeAll(retired.toSet()) }
-                val values = prefs.all
-                val loaded = LibraryDisk.decode(values)
-                // 0.19.7 片源入口默认隐藏：升级后首次加载放开一次，之后尊重用户在设置里的手动选择
-                if(!values.containsKey("sourceEntryShownV2")) {
-                    loaded.settings = loaded.settings.copy(sourceHidden = false)
-                    prefs.edit().putBoolean("sourceEntryShownV2", true).putBoolean("sourceHidden", false).apply()
+                // Flush the previous session's checkpoints, but never let a failed disk
+                // commit hold the second launch behind the old queue for 30 seconds.
+                // Both sessions share the same serial writers, so later values still win.
+                writes.flush()
+                homeWrites.flush()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                val libraryWritesReady = writes.awaitIdle(2, TimeUnit.SECONDS)
+                val remaining = (deadline - System.nanoTime()).coerceAtLeast(0L)
+                val homeWritesReady = homeWrites.awaitIdle(remaining, TimeUnit.NANOSECONDS)
+                if (!libraryWritesReady || !homeWritesReady) {
+                    Log.w("HongGuoTV", "Previous library checkpoint is still pending; continuing startup")
                 }
+                // Read disk and overlay pending/in-flight writes under each queue's state
+                // lock. A writer may finish disk I/O concurrently, but cannot clear its
+                // in-flight snapshot until this read completes.
+                val values = writes.readWithPending(
+                    read = { prefs.all.toMutableMap() },
+                    overlay = { disk, pending ->
+                        pending.forEach { (key, encode) ->
+                            val value = encode()
+                            if (value == null) disk.remove(key) else disk[key] = value
+                        }
+                        disk
+                    },
+                )
+                val homeValues = homeWrites.readWithPending(
+                    read = { homePrefs.all.toMutableMap() },
+                    overlay = { disk, pending ->
+                        pending.forEach { (key, encode) ->
+                            val value = encode()
+                            if (value == null) disk.remove(key) else disk[key] = value
+                        }
+                        disk
+                    },
+                )
+                val loaded = LibraryDisk.decode(values)
                 val now = System.currentTimeMillis()
                 val cached = mutableMapOf<ContentType, CatalogPage>()
                 val stamps = mutableMapOf<ContentType, Long>()
@@ -65,27 +144,36 @@ class Library(context: Context) {
                 ContentType.entries.forEach { type ->
                     val key = "home-${type.storedValue}"
                     val legacy = values[key] as? String
-                    val raw = homePrefs.getString(key, null) ?: legacy.orEmpty()
+                    val raw = (homeValues[key] as? String) ?: legacy.orEmpty()
                     CatalogSnapshot.decode(raw, now)?.let { page ->
                         cached[type] = page
                         stamps[type] = org.json.JSONObject(raw).getLong("savedAt")
-                        if (!homePrefs.contains(key)) migration.putString(key, raw)
+                        if (!homeValues.containsKey(key)) migration.putString(key, raw)
                     }
                     if (legacy != null) oldKeys += key
                 }
-                // Only remove legacy cache after the separate cache has been committed.
-                if (oldKeys.isNotEmpty() && migration.commit()) {
+                // Do not race an older process-session cache write with migration.
+                // A later launch can retry migration after the shared writer becomes idle.
+                if (homeWritesReady && oldKeys.isNotEmpty() && migration.commit()) {
                     prefs.edit().also { edit -> oldKeys.forEach(edit::remove) }.commit()
                 }
-                Triple(loaded, cached, stamps)
+                // 启动 feed 快照：独立 key，坏数据/过期由 StartupFeedSnapshot.decode 挡掉。
+                val feedRaw = homeValues["startup-feed"] as? String
+                val feed = feedRaw?.let { StartupFeedSnapshot.decode(it, now) }.orEmpty()
+                val feedAt = feedRaw?.let { raw ->
+                    if (feed.isNotEmpty()) runCatching { org.json.JSONObject(raw).getLong("savedAt") }.getOrDefault(0L) else 0L
+                } ?: 0L
+                LoadedState(loaded, cached, stamps, feed, feedAt)
             }
             main.post {
                 loading = false
                 if (closed) { readyCallbacks.clear(); errorCallbacks.clear(); return@post }
                 val ready = readyCallbacks.toList(); readyCallbacks.clear()
                 val errors = errorCallbacks.toList(); errorCallbacks.clear()
-                result.onSuccess { (loaded, cached, stamps) ->
-                    index = loaded; homes.putAll(cached); homeSavedAt.putAll(stamps)
+                result.onSuccess { state ->
+                    index = state.index
+                    homes.putAll(state.homes); homeSavedAt.putAll(state.stamps)
+                    startupFeed = state.feed; startupFeedSavedAt = state.feedAt
                     ready.forEach { it() }
                 }.onFailure { failure -> errors.forEach { it(failure) } }
             }
@@ -131,7 +219,10 @@ class Library(context: Context) {
         val season = if (it.hasNewSeason) "《${it.newSeasonTitle ?: "新季"}》已上线" else ""
         val episodes = if (it.added > 0) "新增 ${it.added} 集 · 更新至 ${it.total} 集" else "更新至 ${it.total} 集"
         listOf(season, episodes).filter { it.isNotEmpty() }.joinToString(" · ")
-    } ?: "尚未检查更新"
+    } ?: ""
+    // 云端收藏没有本地「更新检查」概念，旧版这里返回「尚未检查更新」占位文案，
+    // 且 subtitle 非空导致 Media.kt 不会回退到 tags，于是每张云端收藏卡下方都挂着
+    // 一句像故障的「尚未检查更新」。无更新记录时返回空串，副标题行自然不渲染。
     fun toggle(series: Series) = state().toggle(series).also { persist("favorites", "favoriteUpdates") }
     fun toggleLater(series: Series) = state().toggleLater(series).also { persist("later") }
     fun save(progress: WatchProgress) { if (state().save(progress)) persist("progress") }
@@ -142,6 +233,17 @@ class Library(context: Context) {
     fun clearSearches() { state().clearSearches(); persist("searches") }
     fun removeHistory(id: String) { state().removeHistory(id); persist("progress", "watched") }
     fun clearHistory() { state().clearHistory(); persist("progress", "watched") }
+
+    /** 云同步合并后一次性写回，避免逐条上传/下载造成 N 次磁盘提交。 */
+    fun replaceFavoritesMerged(rows: List<Series>) {
+        state().replaceFavorites(rows)
+        persist("favorites", "favoriteUpdates", "favoriteGroups")
+    }
+    fun replaceHistoryMerged(rows: List<BackupProgress>) {
+        state().replaceHistory(rows)
+        persist("progress", "watched")
+    }
+
     fun observeFavorite(id: String, count: Int, now: Long, acknowledge: Boolean = false, newSeason: Series? = null) {
         if (state().observeFavorite(id, count, now, acknowledge, newSeason)) persist("favoriteUpdates")
     }
@@ -158,6 +260,31 @@ class Library(context: Context) {
         homes[type] = CatalogPage(retained, hasMore)
         homeSavedAt[type] = now
         homeWrites.submit(mapOf("home-${type.storedValue}" to { CatalogSnapshot.encode(retained, hasMore, now) }))
+    }
+
+    /** 启动播放 feed 候选：命中返回带分集的剧，未加载/过期/坏数据返回空。 */
+    fun cachedStartupFeed(): List<Series> {
+        state()
+        val age = System.currentTimeMillis() - startupFeedSavedAt
+        return startupFeed.takeIf { it.isNotEmpty() && age in 0..7 * 24 * 60 * 60 * 1000L } ?: emptyList()
+    }
+
+    /** 起播后把最新 feed 快照落盘，下次启动即可零网络起播。 */
+    fun cacheStartupFeed(items: List<Series>) {
+        state()
+        if (items.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val retained = items.take(30)
+        startupFeed = retained
+        startupFeedSavedAt = now
+        homeWrites.submit(mapOf("startup-feed" to { StartupFeedSnapshot.encode(retained, now) }))
+    }
+
+    /** 脚本切换后剧 ID / 分集 vid 可能对不上，清掉快照避免下次起播旧剧失败。 */
+    fun clearStartupFeed() {
+        startupFeed = emptyList()
+        startupFeedSavedAt = 0L
+        homeWrites.submit(mapOf("startup-feed" to { null }))
     }
     var maxQuality: Int
         get() = state().settings.quality
@@ -183,9 +310,21 @@ class Library(context: Context) {
     var danmakuRows: Int
         get() = state().settings.danmakuRows
         set(value) { val next = DanmakuPrefs.rows(value); if (next != danmakuRows) { state().settings = state().settings.copy(danmakuRows = next); put("danmakuRows", next) } }
-    var contentType: ContentType
-        get() = state().settings.type
-        set(value) { if (value != contentType) { state().settings = state().settings.copy(type = value); put("contentType", value.storedValue) } }
+    /** 0=隔帧绘制，1=逐帧绘制。使用新键，避免旧版「普通 View」设置误开启高帧率。 */
+    var danmakuFrameRateMode: Int
+        get() = prefs.getInt("danmakuFrameRateMode", 0).coerceIn(0, 2)
+        set(value) { prefs.edit().putInt("danmakuFrameRateMode", value.coerceIn(0, 2)).apply() }
+    /** 合并重复弹幕：同一文本 10 秒内只显示一条。设备本地显示偏好，默认关闭。 */
+    var danmakuMergeRepeat: Boolean
+        get() = prefs.getBoolean("danmakuMergeRepeat", false)
+        set(value) { prefs.edit().putBoolean("danmakuMergeRepeat", value).apply() }
+    /**
+     * 自动降低分辨率：检测到长边非 8 倍数对齐的 1080p 档（部分设备会顶部绿屏并卡死）时，
+     * 自动降到低分辨率播放。设备本地偏好，默认关闭。
+     */
+    var autoDowngradeNonAligned: Boolean
+        get() = prefs.getBoolean("autoDowngradeNonAligned", false)
+        set(value) { prefs.edit().putBoolean("autoDowngradeNonAligned", value).apply() }
     var playbackSpeed: Float
         get() = state().settings.speed
         set(value) { val next = PlaybackSpeed.normalize(value); if (next != playbackSpeed) { state().settings = state().settings.copy(speed = next); put("playbackSpeed", next) } }
@@ -197,80 +336,19 @@ class Library(context: Context) {
         set(value) { if (value != showClock) { state().settings = state().settings.copy(showClock = value); put("showClock", value) } }
     /** Player overlays are device-local display preferences, independent of playback and clock visibility. */
     var videoInfoMode: Int
-        get() = prefs.getInt("videoInfoMode", 0).coerceIn(0, 2)
-        set(value) { prefs.edit().putInt("videoInfoMode", value.coerceIn(0, 2)).apply() }
+        get() = prefs.getInt("videoInfoMode", 0).coerceIn(0, 3)
+        set(value) { prefs.edit().putInt("videoInfoMode", value.coerceIn(0, 3)).apply() }
     var showNetworkSpeed: Boolean
         get() = prefs.getBoolean("showNetworkSpeed", false)
         set(value) { prefs.edit().putBoolean("showNetworkSpeed", value).apply() }
-    var theme: String
-        get() = prefs.getString("theme", null) ?: "NIGHT"
-        set(value) { prefs.edit().putString("theme", value).apply() }
-    /** 导航栏「片源」入口是否隐藏：默认隐藏，用户可在设置中开启；随备份一起恢复。 */
-    var sourceHidden: Boolean
-        get() = state().settings.sourceHidden
-        set(value) { if (value != sourceHidden) { state().settings = state().settings.copy(sourceHidden = value); put("sourceHidden", value) } }
-    // Per-series intro/outro skips are stored locally and included in exported backups.
-    private var marksCache: LinkedHashMap<String, SkipMark>? = null
-    private fun marks(): LinkedHashMap<String, SkipMark> =
-        marksCache ?: SkipMarks.decode(prefs.getString("skipMarks", null)).also { marksCache = it }
-    fun skipMark(id: String): SkipMark? = marks()[id]
-    fun setSkipMark(id: String, mark: SkipMark?) {
-        val next = SkipMarks.set(marks(), id, mark)
-        marksCache = next
-        prefs.edit().putString("skipMarks", SkipMarks.encode(next)).apply()
-    }
-    fun skipMarksSnapshot(): Map<String, SkipMark> = marks().toMap()
-    fun restoreSkipMarks(incoming: Map<String, SkipMark>) {
-        val normalized = SkipMarks.decode(SkipMarks.encode(incoming))
-        marksCache = normalized
-        prefs.edit().putString("skipMarks", SkipMarks.encode(normalized)).apply()
-    }
-    fun snapshot() = state().snapshot(
-        // 三方源/观看历史/收藏来自独立存储，任何异常都退化为空列表，不能让备份整体失败
-        runCatching { thirdSourcesProvider?.invoke() ?: emptyList() }.getOrDefault(emptyList()),
-        runCatching { thirdHistoryProvider?.invoke() ?: emptyList() }.getOrDefault(emptyList()),
-        runCatching { thirdFavoritesProvider?.invoke() ?: emptyList() }.getOrDefault(emptyList()))
-
-    /** 由 MainActivity 注入：三方片源配置、观看历史与收藏随主备份一起写入与恢复。 */
-    var thirdSourcesProvider: (() -> List<BackupThirdSource>)? = null
-    var thirdSourcesRestore: ((List<BackupThirdSource>) -> Unit)? = null
-    var thirdHistoryProvider: (() -> List<BackupThirdHistory>)? = null
-    var thirdHistoryRestore: ((List<BackupThirdHistory>) -> Unit)? = null
-    var thirdFavoritesProvider: (() -> List<BackupThirdFavorite>)? = null
-    var thirdFavoritesRestore: ((List<BackupThirdFavorite>) -> Unit)? = null
-
-    fun restore(incoming: BackupData, restoreSettings: Boolean) {
-        // 文件恢复以备份为准覆盖本机记录；仅在用户选择保留时沿用当前播放/设备偏好。
-        val current = snapshot()
-        val restored = incoming.copy(settings = if (restoreSettings) incoming.settings else current.settings)
-        index = LibraryIndex(restored, emptyMap())
-        if (restoreSettings) {
-            // A-D 设置中有一部分保存在独立 SharedPreferences，必须与 Library 设置一起恢复。
-            prefs.edit()
-                .putString("theme", restored.settings.theme)
-                .putInt("videoInfoMode", restored.settings.videoInfoMode.coerceIn(0, 2))
-                .putBoolean("showNetworkSpeed", restored.settings.showNetworkSpeed)
-                .apply()
-            app.getSharedPreferences("startup_playback", Context.MODE_PRIVATE).edit()
-                .putBoolean("autoplay_recommendation", restored.settings.startupAutoplay)
-                .apply()
-            app.getSharedPreferences("playback-settings-v1", Context.MODE_PRIVATE).edit()
-                .putInt("sleep_action_mode", restored.settings.sleepActionMode.coerceIn(0, 1))
-                .apply()
-        }
-        persist("favorites", "later", "progress", "watched", "hidden", "searches", "favoriteUpdates", "favoriteGroups")
-        // 第三方片源、观看历史和收藏均按备份内容完整替换；空列表也会清空对应数据。
-        thirdSourcesRestore?.invoke(incoming.thirdSources)
-        thirdHistoryRestore?.invoke(incoming.thirdHistory)
-        thirdFavoritesRestore?.invoke(incoming.thirdFavorites)
-        writes.submit(mapOf("quality" to { restored.settings.quality }, "playbackSpeed" to { restored.settings.speed },
-            "autoNext" to { restored.settings.autoNext }, "contentType" to { restored.settings.type.storedValue }, "frameMode" to { restored.settings.frame.name },
-            "autoSeason" to { restored.settings.autoSeason }, "danmaku" to { restored.settings.danmaku },
-            "danmakuOpacity" to { restored.settings.danmakuOpacity }, "danmakuFont" to { restored.settings.danmakuFont },
-            "danmakuSpeed" to { restored.settings.danmakuSpeed }, "danmakuRows" to { restored.settings.danmakuRows }, "showClock" to { restored.settings.showClock },
-            "sourceHidden" to { restored.settings.sourceHidden }))
-        flush()
-    }
+    /** 屏幕最底部常驻一条极细进度条；设备本地显示偏好，默认关闭。 */
+    var persistentProgress: Boolean
+        get() = prefs.getBoolean("persistentProgress", false)
+        set(value) { prefs.edit().putBoolean("persistentProgress", value).apply() }
+    /** 是否在页面顶部显示可点击的返回箭头；默认关闭，遥控器返回键始终可用。 */
+    var showScreenBack: Boolean
+        get() = prefs.getBoolean("showScreenBack", false)
+        set(value) { prefs.edit().putBoolean("showScreenBack", value).apply() }
     /** Reset only playback preferences; preserve catalog filters and device/interface preferences. */
     fun resetPlaybackPreferences() {
         val defaults = LibraryDisk.decode(emptyMap<String, Any?>()).settings
@@ -284,70 +362,73 @@ class Library(context: Context) {
         danmakuFont = defaults.danmakuFont
         danmakuSpeed = defaults.danmakuSpeed
         danmakuRows = defaults.danmakuRows
-        marksCache = linkedMapOf()
-        prefs.edit().remove("skipMarks").apply()
+        danmakuFrameRateMode = 0
+        danmakuMergeRepeat = false
+        autoDowngradeNonAligned = false
     }
 
     /** Restore playback/interface preferences while retaining all user library data. */
     fun resetSettings() {
         val defaults = LibraryDisk.decode(emptyMap<String, Any?>()).settings
         state().settings = defaults
-        marksCache = linkedMapOf()
-        prefs.edit().remove("theme").remove("skipMarks").remove("videoInfoMode").remove("showNetworkSpeed").apply()
+        prefs.edit().remove("videoInfoMode").remove("showNetworkSpeed")
+            .remove("persistentProgress").remove("showScreenBack")
+            .remove("danmakuFrameRateMode").remove("danmakuMergeRepeat")
+            .remove("autoDowngradeNonAligned").apply()
         writes.submit(mapOf(
             "quality" to { defaults.quality }, "playbackSpeed" to { defaults.speed },
-            "autoNext" to { defaults.autoNext }, "contentType" to { defaults.type.storedValue },
+            "autoNext" to { defaults.autoNext },
             "frameMode" to { defaults.frame.name }, "autoSeason" to { defaults.autoSeason },
             "danmaku" to { defaults.danmaku }, "danmakuOpacity" to { defaults.danmakuOpacity },
             "danmakuFont" to { defaults.danmakuFont }, "danmakuSpeed" to { defaults.danmakuSpeed },
-            "danmakuRows" to { defaults.danmakuRows }, "showClock" to { defaults.showClock },
-            "sourceHidden" to { defaults.sourceHidden }
+            "danmakuRows" to { defaults.danmakuRows }, "showClock" to { defaults.showClock }
         ))
     }
 
-    /** Close and wait for queued library writes before an all-data reset removes storage. */
+    /**
+     * Permanently stop this process-owned persistence pair before destructive storage reset.
+     * The loader is stopped first because it can still migrate cache data directly; only after
+     * it exits are both serial writers closed and drained. A timeout means callers MUST NOT
+     * delete preferences, because an in-flight commit could otherwise recreate cleared data.
+     */
+    fun shutdownAndAwait(timeoutSeconds: Long = 30): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        close()
+        if (!loader.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) return false
+
+        writes.close()
+        homeWrites.close()
+        val remainingWrites = (deadline - System.nanoTime()).coerceAtLeast(0L)
+        if (!writes.awaitClosed(remainingWrites, TimeUnit.NANOSECONDS)) return false
+        val remainingHomes = (deadline - System.nanoTime()).coerceAtLeast(0L)
+        return homeWrites.awaitClosed(remainingHomes, TimeUnit.NANOSECONDS)
+    }
+
+    /** Wait for currently queued writes without permanently shutting down process queues. */
     fun closeAndAwait(timeoutSeconds: Long = 15): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         close()
         val loaderDone = loader.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)
-        val writesDone = writes.awaitClosed(timeoutSeconds, TimeUnit.SECONDS)
-        val homesDone = homeWrites.awaitClosed(timeoutSeconds, TimeUnit.SECONDS)
-        val drained = loaderDone && writesDone && homesDone
-        // 超时不代表写入队列已经结束；保留引用，让后续 Activity 仍能等待旧队列。
-        if (drained) synchronized(retiredWrites) {
-            retiredWrites.remove(writes)
-            retiredWrites.remove(homeWrites)
-        }
-        return drained
+        val afterLoader = (deadline - System.nanoTime()).coerceAtLeast(0L)
+        val writesDone = writes.awaitIdle(afterLoader, TimeUnit.NANOSECONDS)
+        val remaining = (deadline - System.nanoTime()).coerceAtLeast(0L)
+        val homesDone = homeWrites.awaitIdle(remaining, TimeUnit.NANOSECONDS)
+        return loaderDone && writesDone && homesDone
     }
 
     /** Requests prompt background commit, without lifecycle-thread disk waits. */
     fun flush() {
         writes.flush(); homeWrites.flush()
     }
-    /** Drain pending commits after Activity destruction; abrupt process death is still a boundary. */
+    /** Close this Library view; process-owned persistence queues remain reusable for relaunch. */
     fun close() {
         if (closed) return
         closed = true
         readyCallbacks.clear(); errorCallbacks.clear()
         loader.shutdown()
-        synchronized(retiredWrites) {
-            writes.close(); homeWrites.close()
-            retiredWrites += writes; retiredWrites += homeWrites
-        }
-    }
-    private fun commit(target: SharedPreferences, values: Map<String, () -> Any?>): Boolean {
-        val edit = target.edit()
-        values.forEach { (key, encode) ->
-            when (val value = encode()) {
-                null -> edit.remove(key)
-                is String -> edit.putString(key, value)
-                is Int -> edit.putInt(key, value)
-                is Float -> edit.putFloat(key, value)
-                is Boolean -> edit.putBoolean(key, value)
-                is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
-                else -> error("Unsupported library value")
-            }
-        }
-        return edit.commit()
+        // Keep the process-owned queues alive for a quick relaunch; flush without blocking
+        // the lifecycle thread. Their single writer preserves ordering across Library instances.
+        writes.flush()
+        homeWrites.flush()
     }
 }

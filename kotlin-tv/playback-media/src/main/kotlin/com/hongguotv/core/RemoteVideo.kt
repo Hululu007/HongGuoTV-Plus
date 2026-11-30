@@ -20,16 +20,29 @@ class RemoteVideo(
 ): Closeable {
     @Volatile private var closed=false
     private val calls=mutableSetOf<Call>()
+    /** 视频轨道显示宽高，来自 MP4 tkhd（与 ExoPlayer 上报同源）。prepare() 之后才可用，懒解析一次。 */
+    private var parsedSize: Pair<Int,Int>? = null
+    @get:Synchronized val videoSize: Pair<Int,Int> get() {
+        parsedSize?.let { return it }
+        if (!::prepared.isInitialized) return 0 to 0
+        val size = runCatching { MediaCrypto.videoSize(prepared.header) }.getOrDefault(0 to 0)
+        parsedSize = size
+        return size
+    }
     data class Range(val bytes: ByteArray,val total: Long)
-    var total: Long=0; private set
+    @Volatile var total: Long=0; private set
     private lateinit var prepared: MediaCrypto.Prepared
 
     /** Number of CENC samples prepared for the current media resource. */
     val preparedSampleCount: Int get() = if (::prepared.isInitialized) prepared.samples.size else 0
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock=Object()
     private val cache=HashMap<Long,ByteArray>()
     private var fetchingRead=-1L
     private var fetchingAhead=-1L
+    // Failed prefetch offsets are skipped by the worker; the foreground reader can retry them.
+    private val aheadFailed=mutableSetOf<Long>()
+    private val aheadAttempts=HashMap<Long,Int>()
     private var lastRead=0L
     private var aheadThread: Thread?=null
     private var hitChunks=0
@@ -44,11 +57,11 @@ class RemoteVideo(
     }
     fun stats(): Stats = synchronized(lock) { Stats(readerChunks,aheadChunks,hitChunks,missChunks,fetchedBytes) }
 
-    private fun range(start: Long,end: Long): Range {
+    private fun range(start: Long,end: Long,maxAttempts: Int = 3): Range {
         if(closed) throw IOException("播放请求已取消")
         require(start>=0 && end>=start && end-start<8*1024*1024)
         val request=Request.Builder().url(info.url).header("User-Agent",VendorConstants.VIDEO_UA).header("Referer","https://novel.snssdk.com/").header("Range","bytes=$start-$end").header("Accept-Encoding","identity").build()
-        return NetworkRetry.execute(request) {
+        return NetworkRetry.execute(request, maxAttempts) {
             val call=http.newCall(request)
             synchronized(calls) { if(closed) throw IOException("播放请求已取消"); calls+=call }
             try {
@@ -70,10 +83,10 @@ class RemoteVideo(
             } finally { synchronized(calls) { calls-=call } }
         }
     }
-    private fun fetchChunk(start: Long): Range {
+    private fun fetchChunk(start: Long,maxAttempts: Int = 3): Range {
         val requestedEnd=if(start>Long.MAX_VALUE-chunkBytes.toLong()) Long.MAX_VALUE else start+chunkBytes.toLong()
         val end=if(total>0) minOf(total,requestedEnd)-1 else requestedEnd-1
-        return range(start,end)
+        return range(start,end,maxAttempts)
     }
     private fun inFlightLocked(start: Long)=fetchingRead==start || fetchingAhead==start
     /** Fetch one chunk into the cache from the reader path; waits out an in-flight duplicate. */
@@ -88,7 +101,7 @@ class RemoteVideo(
         }
         try {
             val chunk=fetchChunk(start)
-            synchronized(lock) { if(total==0L) total=chunk.total; if(!closed) cache[start]=chunk.bytes; fetchingRead=-1L; readerChunks++; fetchedBytes+=chunk.bytes.size; lock.notifyAll() }
+            synchronized(lock) { if(total==0L) total=chunk.total; if(!closed) cache[start]=chunk.bytes; aheadFailed.remove(start); aheadAttempts.remove(start); fetchingRead=-1L; readerChunks++; fetchedBytes+=chunk.bytes.size; lock.notifyAll() }
         } catch(e: Throwable) {
             synchronized(lock) { fetchingRead=-1L; lock.notifyAll() }
             throw e
@@ -220,12 +233,20 @@ class RemoteVideo(
         val aheadEnd=if(lastRead>Long.MAX_VALUE-aheadBytes) Long.MAX_VALUE else lastRead+aheadBytes
         val target=minOf(total,aheadEnd)
         var at=lastRead-lastRead%chunkBytes
-        while(at<target) { if(!cache.containsKey(at) && !inFlightLocked(at)) return at; at+=chunkBytes }
+        while(at<target) { if(!cache.containsKey(at) && !inFlightLocked(at) && at !in aheadFailed) return at; at+=chunkBytes }
         return -1
     }
     private fun evictLocked() {
         val floor=lastRead-lastRead%chunkBytes
         cache.keys.filter { it!=0L && it<floor }.forEach { cache.remove(it) }
+
+        // Failure bookkeeping is only useful while a failed chunk is inside the active
+        // prefetch window. Drop stale offsets after forward playback or a seek.
+        val aheadEnd=if(lastRead>Long.MAX_VALUE-aheadBytes) Long.MAX_VALUE else lastRead+aheadBytes
+        val target=minOf(total,aheadEnd)
+        val stale = { offset: Long -> offset < floor || offset >= target }
+        aheadFailed.removeAll(stale)
+        aheadAttempts.keys.removeAll(stale)
     }
     private fun aheadLoop() {
         while(true) {
@@ -242,20 +263,58 @@ class RemoteVideo(
             } catch(e: InterruptedException) { return }
             if(next<0) return
             try {
-                val chunk=fetchChunk(next)
-                synchronized(lock) { if(total==0L) total=chunk.total; if(!closed) { cache[next]=chunk.bytes; evictLocked() }; fetchingAhead=-1L; aheadChunks++; fetchedBytes+=chunk.bytes.size; lock.notifyAll() }
-            } catch(e: Throwable) {
-                synchronized(lock) { fetchingAhead=-1L; lock.notifyAll() }
-                if(closed) return
-                // 预读失败不影响播放：读取方会自行同步补拉，这里退避后继续
-                try { Thread.sleep(1500) } catch(interrupted: InterruptedException) { return }
+                val chunk=fetchChunk(next,maxAttempts=1)
+                synchronized(lock) { if(total==0L) total=chunk.total; if(!closed) { cache[next]=chunk.bytes; evictLocked() }; aheadFailed.remove(next); aheadAttempts.remove(next); fetchingAhead=-1L; aheadChunks++; fetchedBytes+=chunk.bytes.size; lock.notifyAll() }
+            } catch(e: Exception) {
+                // Runtime/parse errors from a malformed response must not escape this
+                // daemon worker as an uncaught exception and crash the whole process.
+                // They are marked permanent for this offset; foreground reads can retry.
+                val stopRetry = synchronized(lock) {
+                    fetchingAhead=-1L
+                    val attempts = (aheadAttempts[next] ?: 0) + 1
+                    aheadAttempts[next] = attempts
+                    val permanent = e !is IOException || !NetworkRetry.isRetryable(e) || attempts >= 3
+                    if (permanent) aheadFailed += next
+                    lock.notifyAll()
+                    permanent
+                }
+                if(closed || Thread.currentThread().isInterrupted) return
+                if (stopRetry) continue
+                try { Thread.sleep(1500) } catch(interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                }
             }
         }
     }
     fun read(start: Long,length: Int): ByteArray {
+        val (size,end)=beginRead(start,length) ?: return byteArrayOf()
+        val raw=ByteArray(size)
+        copyInto(raw,0,start,end)
+        // 明文流没有任何字节需要改写：decrypt 会把 raw 原样返回，不再复制一份。
+        return MediaCrypto.decrypt(raw,start,info.key,prepared)
+    }
+
+    /**
+     * 把 [start, start+length) 直接填进调用方缓冲（从 [targetOffset] 起），返回写入字节数；已到 EOF 返回 0。
+     * 播放路径复用同一个缓冲，避免每次 512KB 都新分配一块再拷一遍（明文流全程只有「缓存块→目标缓冲」一次拷贝）。
+     */
+    fun readInto(target: ByteArray,targetOffset: Int,start: Long,length: Int): Int {
+        require(targetOffset>=0 && length>=0 && targetOffset<=target.size-length) { "视频读取缓冲区范围无效" }
+        val (size,end)=beginRead(start,length) ?: return 0
+        copyInto(target,targetOffset,start,end)
+        if(info.key==null && prepared.headerStart==0L && prepared.topLevelPsshOffsets.isEmpty()) return size
+        // 密文流 / 需要改写 header 的流：解密要一份独立缓冲，与 read() 等价。
+        val decrypted=MediaCrypto.decrypt(target.copyOfRange(targetOffset,targetOffset+size),start,info.key,prepared)
+        decrypted.copyInto(target,targetOffset)
+        return size
+    }
+
+    /** 校验读取范围、推进预读游标、把覆盖到的缓存块补齐。返回 (字节数, 结束偏移)；已到 EOF 返回 null。 */
+    private fun beginRead(start: Long,length: Int): Pair<Int,Long>? {
         require(length in 1..chunkBytes && start>=0)
         if(closed) throw IOException("播放请求已取消")
-        if(start>=total) return byteArrayOf()
+        if(start>=total) return null
         val requestedEnd=if(start>Long.MAX_VALUE-length.toLong()) Long.MAX_VALUE else start+length.toLong()
         val end=minOf(total,requestedEnd)
         synchronized(lock) {
@@ -272,7 +331,10 @@ class RemoteVideo(
             if(cached(k)) synchronized(lock) { hitChunks++ } else { synchronized(lock) { missChunks++ }; readChunk(k) }
             at=k+chunkBytes
         }
-        val raw=ByteArray((end-start).toInt())
+        return (end-start).toInt() to end
+    }
+
+    private fun copyInto(target: ByteArray,targetOffset: Int,start: Long,end: Long) {
         var pos=start; var written=0
         while(pos<end) {
             val k=pos-pos%chunkBytes
@@ -280,9 +342,8 @@ class RemoteVideo(
             val from=(pos-k).toInt()
             val count=minOf(chunk.size-from,(end-pos).toInt())
             if(count<=0) throw IOException("视频分段数据不完整")
-            System.arraycopy(chunk,from,raw,written,count); written+=count; pos+=count
+            System.arraycopy(chunk,from,target,targetOffset+written,count); written+=count; pos+=count
         }
-        return MediaCrypto.decrypt(raw,start,info.key,prepared)
     }
     override fun close() {
         synchronized(lock) { closed=true; lock.notifyAll() }
