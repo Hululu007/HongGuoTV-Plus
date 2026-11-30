@@ -154,20 +154,35 @@ class HongguoJsAccount(
     }
 
     override fun reservations(credentials: AccountCredentials, online: Boolean): List<CloudReservation> {
-        val data = call("reservations", JSONObject().put("online", online), credentials)
-        val rows = data.optJSONArray("items") ?: return emptyList()
-        val out = ArrayList<CloudReservation>(rows.length())
-        for (index in 0 until rows.length()) {
-            val row = rows.optJSONObject(index) ?: continue
-            val series = row.toSeries() ?: continue
-            val onlineFlag = if (row.has("online")) row.optBoolean("online") else online
-            out += CloudReservation(
-                series = series,
-                online = onlineFlag,
-                publishAt = row.optLong("publishAt"),
-                publishText = row.optString("note"),
-                reservationId = row.optString("reservationId"),
+        // 脚本 reservations 每页固定 20 条、靠 payload.offset 翻页。此前门面只传 online，
+        // 永远只拿第一页：预约超过 20 条时，取消校验看不到被删条目，误判「云端已删」提前清墓碑，
+        // 服务端其实没删 → 下次拉取复活。这里拉到不足一页为止，顺带修好「预约多时只显示 20 条」。
+        val out = ArrayList<CloudReservation>()
+        val pageSize = 20
+        val maxPages = 25 // 安全上限 500 条，防止脚本异常导致无限翻页
+        for (page in 0 until maxPages) {
+            val data = call(
+                "reservations",
+                JSONObject()
+                    .put("online", online)
+                    .put("offset", page * pageSize),
+                credentials,
             )
+            val rows = data.optJSONArray("items") ?: break
+            if (rows.length() == 0) break
+            for (index in 0 until rows.length()) {
+                val row = rows.optJSONObject(index) ?: continue
+                val series = row.toSeries() ?: continue
+                val onlineFlag = if (row.has("online")) row.optBoolean("online") else online
+                out += CloudReservation(
+                    series = series,
+                    online = onlineFlag,
+                    publishAt = row.optLong("publishAt"),
+                    publishText = row.optString("note"),
+                    reservationId = row.optString("reservationId"),
+                )
+            }
+            if (rows.length() < pageSize) break
         }
         return out.distinctBy { it.series.id }
     }

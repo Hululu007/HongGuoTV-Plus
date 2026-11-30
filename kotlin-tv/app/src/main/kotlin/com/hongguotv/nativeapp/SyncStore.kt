@@ -39,12 +39,17 @@ class SyncStore(context: Context) {
         prefs.edit().putString(keyOf("record"), record.encode()).apply()
     }
 
-    /** 追加墓碑；同一 seriesId + kind 只保留最新一条。 */
-    fun addTombstone(seriesId: String, kind: SyncTombstone.Kind, deletedAt: Long = System.currentTimeMillis()) {
+    /** 追加墓碑；同一 seriesId + kind 只保留最新一条。reservationId 仅预约墓碑使用。 */
+    fun addTombstone(
+        seriesId: String,
+        kind: SyncTombstone.Kind,
+        deletedAt: Long = System.currentTimeMillis(),
+        reservationId: String = "",
+    ) {
         if (accountKey.isBlank() || seriesId.isBlank()) return
         val current = record()
         val kept = current.tombstones.filterNot { it.seriesId == seriesId && it.kind == kind } +
-            SyncTombstone(seriesId, deletedAt, kind)
+            SyncTombstone(seriesId, deletedAt, kind, reservationId)
         save(current.copy(tombstones = kept))
     }
 
@@ -54,6 +59,21 @@ class SyncStore(context: Context) {
         val current = record()
         val kept = current.tombstones.filterNot { it.seriesId == seriesId && it.kind == kind }
         save(current.copy(tombstones = kept))
+    }
+
+    /**
+     * 清理超过宽限期的 RESERVATION 墓碑。预约取消不能像收藏/历史那样「推云端成功即清墓碑」：
+     * 官方 uncover_subscribe 接口存在「返回 code=0 但延迟生效」的情况，太早清会让服务端数据
+     * 稳定后把预约带回来。因此预约墓碑至少保留 [graceMs] 才失效；期间拉取、校验都按墓碑过滤。
+     * 过期的墓碑已无防复活价值，清掉避免长期堆积。收藏/历史墓碑有自己的云端确认链路，不受此影响。
+     */
+    fun pruneExpiredTombstones(graceMs: Long, now: Long = System.currentTimeMillis()) {
+        if (accountKey.isBlank() || graceMs <= 0L) return
+        val current = record()
+        val kept = current.tombstones.filterNot {
+            it.kind == SyncTombstone.Kind.RESERVATION && now - it.deletedAt >= graceMs
+        }
+        if (kept.size != current.tombstones.size) save(current.copy(tombstones = kept))
     }
 
     /** CLOUD_WINS 以账号为准时，本机此前的删除意图全部作废。 */

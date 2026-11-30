@@ -1014,14 +1014,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 onlineDeferred.await() to upcomingDeferred.await()
             }
             if (online.isFailure || upcoming.isFailure) return@launch
-            // 预约与收藏/历史同构：拉取后按 RESERVATION 墓碑过滤掉本机已删的项，
-            // 避免「删了又回来」。墓碑在取消预约推云端成功后才清除，此处过滤只是防复活兜底。
-            val tombstones = syncStore.record().tombstones
-                .filter { it.kind == com.hongguotv.core.SyncTombstone.Kind.RESERVATION }
-                .mapTo(HashSet()) { it.seriesId }
-            val all = (online.getOrThrow() + upcoming.getOrThrow())
+            // 预约与收藏/历史同构：拉取后按 RESERVATION 墓碑过滤掉本机已删的项，避免「删了又回来」。
+            // 与收藏/历史不同：预约墓碑不因一次「拉到云端没了」就清除，而是按 deletedAt 保留宽限期，
+            // 挡住官方接口「返回成功但延迟生效」造成的复活。这里顺带清掉已过期的墓碑防止堆积。
+            val now = System.currentTimeMillis()
+            syncStore.pruneExpiredTombstones(RESERVATION_TOMBSTONE_GRACE_MS, now)
+            val activeTombstones = syncStore.record().tombstones.filter {
+                it.kind == com.hongguotv.core.SyncTombstone.Kind.RESERVATION &&
+                    now - it.deletedAt < RESERVATION_TOMBSTONE_GRACE_MS
+            }
+            val cloudAll = (online.getOrThrow() + upcoming.getOrThrow())
                 .distinctBy { it.series.id }
-                .filterNot { it.series.id in tombstones }
+            // 宽限期内若云端重新出现同一剧集，用预约记录 id 区分两种可能：
+            //   id 变了 → 用户在手机端重新预约（新记录），放行并立即清墓碑，不必等满 24h；
+            //   id 相同 / 任一侧缺失 → 无法证明是新预约，按旧记录复活继续挡。
+            val rebookedIds = cloudAll.filter { r ->
+                activeTombstones.any { t ->
+                    t.seriesId == r.series.id && t.reservationId.isNotBlank() &&
+                        r.reservationId.isNotBlank() && r.reservationId != t.reservationId
+                }
+            }.mapTo(HashSet()) { it.series.id }
+            rebookedIds.forEach {
+                syncStore.clearTombstone(it, com.hongguotv.core.SyncTombstone.Kind.RESERVATION)
+            }
+            val blockedIds = activeTombstones.mapTo(HashSet()) { it.seriesId } - rebookedIds
+            val all = cloudAll.filterNot { it.series.id in blockedIds }
             // 云端缓存只在同步关闭（隔离模式）时维护：账号页读缓存的预约计数与海报列表，
             // 避免用户误以为没登录成功。同步开启后账号页改读本机库，缓存已清空，不能再回写。
             if (!_state.value.account.syncEnabled) {
@@ -1046,8 +1063,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 取消云端预约：走官方 reserveUpdate 的 op_type=2（[jsAccount.reserve] 传 upcoming=false）。
-     * 与收藏/历史删除完全同构：先记 RESERVATION 墓碑，再本地移除（乐观更新），后台提交；
-     * 推云端真删成功才清墓碑，失败则保留墓碑——这样下次拉取仍按墓碑过滤，绝不会"删了又回来"。
+     * 流程：记 RESERVATION 墓碑（带预约记录 id）→ 乐观移除 → 后台提交 → 重拉校验。
+     * 关键差异：即便校验通过也不立即清墓碑，而是让墓碑保留 [RESERVATION_TOMBSTONE_GRACE_MS] 宽限期，
+     * 挡住官方接口「返回 code=0 但延迟生效」造成的复活；宽限期内若用户在手机端重新预约同一剧集，
+     * 由 [loadCloudReservations] 依据预约记录 id 变化自动清墓碑放行。
      */
     fun removeReservation(series: com.hongguotv.core.Series) {
         val credentials = currentCredentials()
@@ -1057,23 +1076,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val before = cloudReservations
         val target = before.firstOrNull { it.series.id == series.id } ?: return
-        // 先记墓碑：即使云端提交失败或延迟，后续拉取也会按墓碑过滤，不会再复活。
-        syncStore.addTombstone(series.id, com.hongguotv.core.SyncTombstone.Kind.RESERVATION)
+        // 先记墓碑并留下预约记录 id：即使云端提交失败或延迟，后续拉取也会按墓碑过滤，不会再复活。
+        // 记下 rid 是为了宽限期内识别「用户重新预约」（新 id），避免新预约被旧墓碑误挡。
+        syncStore.addTombstone(
+            series.id,
+            com.hongguotv.core.SyncTombstone.Kind.RESERVATION,
+            reservationId = target.reservationId,
+        )
         // 乐观移除：立即从缓存与页面状态删掉。
         cloudReservations = before.filterNot { it.series.id == series.id }
         refreshLibraryState()
         viewModelScope.launch {
             // 不能只凭 reserveUpdate 返回 code=0 就认成功：官方该接口存在「返回 0 却没真删」
-            // 的情况，此前墓碑被提前清掉，重拉预约就「又出现了」。
-            // 这里改为删除后重新拉云端校验是否真删；并用「预约记录 id / 剧集 id」两种口径兜底，
-            // 覆盖不同版本接口对 item_id 的要求。只有确认云端没了才清墓碑。
+            // 的情况。这里删后重拉校验是否真删；并用「预约记录 id / 剧集 id」两种口径兜底，
+            // 覆盖不同版本接口对 item_id 的要求。校验通过后仍保留墓碑（见宽限期说明）。
             val idCandidates = listOfNotNull(
                 target.reservationId.takeIf { it.isNotBlank() },
                 series.id.takeIf { it.isNotBlank() },
             ).distinct()
+            var submitted = false
             var removed = false
             for (id in idCandidates) {
-                val submitted = runCatching {
+                submitted = runCatching {
                     withContext(Dispatchers.IO) {
                         jsAccount.reserve(
                             credentials,
@@ -1087,21 +1111,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.isSuccess
                 if (!submitted) continue
-                // 重新拉两态云端预约，确认这条确实不在了才算真正同步删除。
+                // 重拉两态云端预约（门面已拉全量分页），确认这条记录确实不在了才算真删。
                 removed = withContext(Dispatchers.IO) {
                     val online = runCatching { jsAccount.reservations(credentials, true) }.getOrNull()
                     val upcoming = runCatching { jsAccount.reservations(credentials, false) }.getOrNull()
-                    online != null && upcoming != null &&
-                        (online + upcoming).none { it.series.id == series.id }
+                    if (online == null || upcoming == null) return@withContext false
+                    (online + upcoming).none { row ->
+                        row.series.id == series.id &&
+                            (target.reservationId.isBlank() || row.reservationId == target.reservationId)
+                    }
                 }
                 if (removed) break
             }
-            if (removed) {
-                // 云端确认删除：墓碑使命完成，清掉后不影响日后重新预约。
-                syncStore.clearTombstone(series.id, com.hongguotv.core.SyncTombstone.Kind.RESERVATION)
+            if (submitted && removed) {
+                // 已确认删除，但墓碑不在这里清：留足宽限期防服务端延迟生效复活。
+                // 宽限期过后由 pruneExpiredTombstones 清理；期间重新预约由 loadCloudReservations 识别放行。
                 toast("已取消预约")
+            } else if (submitted) {
+                // 提交成功但重拉仍看到旧记录：多半是服务端延迟，保留墓碑继续挡，本机绝不复活。
+                toast("已取消预约，正在同步云端")
             } else {
-                // 云端未能确认删除：保留墓碑，下次拉取仍按墓碑过滤，本机绝不复活。
+                // 提交失败：保留墓碑，下次拉取仍按墓碑过滤，本机不再复活。
                 toast("已在本机取消预约，云端同步稍后重试")
             }
         }
@@ -4120,6 +4150,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
 /** 分页失败重试上限：网络连续失败三次才判定「到底」，避免一次抖动锁死列表。 */
 private const val MAX_LOAD_MORE_RETRIES = 3
+
+/**
+ * 预约删除墓碑的宽限期（24h）。官方取消预约接口存在「返回 code=0 但延迟生效 / 分页漏项」的情况，
+ * 过早清墓碑会让服务端数据稳定后把预约带回来。墓碑至少保留这么久才失效，期间任何拉取都按墓碑过滤。
+ */
+private const val RESERVATION_TOMBSTONE_GRACE_MS = 24L * 60 * 60 * 1000
 
 /** 引导页刚装完脚本的宽限期：这期间启动检查直接跳过。 */
 private const val SCRIPT_FRESH_INSTALL_MS = 60_000L
