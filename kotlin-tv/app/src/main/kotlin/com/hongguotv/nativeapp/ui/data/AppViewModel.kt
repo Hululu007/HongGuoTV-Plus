@@ -718,7 +718,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         title = "接着看",
                         subtitle = "上次停在的地方",
                         style = ShelfStyle.RESUME,
-                        collection = CollectionKind.RESUME,
+                        // 本片单只展示第一页的少量条目，「查看全部」按钮已去掉（collection 留空）。
                         entries = history.take(10).map {
                             ShelfEntry(
                                 series = it.series,
@@ -757,7 +757,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         key = "hot-short",
                         title = "热门短剧",
                         subtitle = "今天大家都在追",
-                        collection = CollectionKind.HOT_SHORT,
+                        // 本片单只展示第一页的少量条目，「查看全部」按钮已去掉（collection 留空）。
                         entries = shelfShort.take(12).map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) },
                     ),
                 )
@@ -767,7 +767,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     Shelf(
                         key = "hot-comic",
                         title = "热门漫剧",
-                        collection = CollectionKind.HOT_COMIC,
+                        // 本片单只展示第一页的少量条目，「查看全部」按钮已去掉（collection 留空）。
                         entries = shelfComic.take(12).map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) },
                     ),
                 )
@@ -778,7 +778,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         key = "hot-ai",
                         title = "AI 剧场",
                         subtitle = "新形态的短剧体验",
-                        collection = CollectionKind.HOT_AI,
+                        // 本片单只展示第一页的少量条目，「查看全部」按钮已去掉（collection 留空）。
                         entries = shelfAi.take(12).map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) },
                     ),
                 )

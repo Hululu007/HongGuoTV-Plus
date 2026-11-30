@@ -488,13 +488,13 @@ private fun ShelfBlock(
     }
 }
 
-/** 按「每行几部」换算卡片宽度；0 表示沿用设计稿的 168dp。 */
+/** 按「每行几部」换算卡片宽度，按屏幕宽度等分铺满（与剧场页一致）。
+ *  自动（0）跟随屏幕：compact 屏 5 列、大屏 6 列；手动沿用所选 3~8 列。 */
 @Composable
 @androidx.compose.runtime.ReadOnlyComposable
 private fun shelfCardWidth(columns: Int): androidx.compose.ui.unit.Dp {
-    if (columns !in 3..8) return d(168)
+    val effective = if (columns in 3..8) columns else if (ui.compact) 5 else 6
     val screen = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
     val gap = d(16)
-    val computed = (screen - ui.gutter * 2 - gap * (columns - 1)) / columns
-    return computed.coerceAtMost(d(260))
+    return (screen - ui.gutter * 2 - gap * (effective - 1)) / effective
 }
