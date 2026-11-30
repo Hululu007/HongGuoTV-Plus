@@ -95,16 +95,14 @@ fun HongguoApp(vm: AppViewModel) {
     }
     var clock by remember { mutableStateOf("") }
     var showApiStatus by remember { mutableStateOf(false) }
-    // 启动选剧第一层的上下键切剧请求（索引）；由下方 LaunchedEffect 拉取新剧分集并重建播放器。
-    var pendingStartupSwitch by remember { mutableStateOf<Int?>(null) }
     // 「接着看」直连播放：取剧集列表期间拦住重复点击，避免叠出多次跳转。
     var resumingSeriesId by remember { mutableStateOf<String?>(null) }
     val appScope = rememberCoroutineScope()
     val context = LocalContext.current
     val apiStatus by vm.apiStatus.collectAsStateWithLifecycle()
     val update by vm.update.collectAsStateWithLifecycle()
-    // 启动选剧池：第一页快照先起播，剩余页由 VM 后台补齐后这里变长。
-    val filledStartupCandidates by vm.startupCandidates.collectAsStateWithLifecycle()
+    // 启动选剧池的后台补齐在 PlayerRoute 内单独订阅（filledStartupCandidates）；
+    // 切剧索引与换剧逻辑已下沉到 PlayerScreen / PlayerSession，顶层不再需要这份快照。
     val snapshot = remember(state.library.version, state.settingsRevision) { runCatching { vm.settingsSnapshot() }.getOrNull() }
 
     // 全新安装没有内置脚本：先下载再进主界面，避免空门面渲染出一堆错误态。
@@ -247,30 +245,10 @@ fun HongguoApp(vm: AppViewModel) {
         startupGate = false
     }
 
-    // 启动选剧第一层：上下键切剧 → 拉新剧分集 → 重建播放器（换剧但留在第一层）。
-    LaunchedEffect(pendingStartupSwitch) {
-        val index = pendingStartupSwitch ?: return@LaunchedEffect
-        pendingStartupSwitch = null
-        val player = route as? Route.Player ?: return@LaunchedEffect
-        // 切剧池用后台补齐后的列表：启动只等了第一页，后续页稍后到达，
-        // 这里若仍读 Route 里的首屏快照（只有第一页的 2 部），按到第 3 部就会落空。
-        val pool = if (player.startupCandidates.isNotEmpty()) {
-            filledStartupCandidates.ifEmpty { player.startupCandidates }
-        } else player.startupCandidates
-        val next = pool.getOrNull(index) ?: return@LaunchedEffect
-        if (next.id == player.series.id) return@LaunchedEffect
-        // 候选剧自带 feed 直出的分集，零网络秒切；不做 detail 兜底。
-        val episodes = next.episodes
-        if (episodes.isNotEmpty()) {
-            route = Route.Player(
-                series = next,
-                episodes = episodes,
-                episodeIndex = 0,
-                startupCandidates = pool,
-                startupIndex = index,
-            )
-        }
-    }
+    // 启动选剧第一层的上下切剧现在由 PlayerScreen 直接调用 session.switchSeries 在会话内完成：
+    // 不再重建 Route.Player（原来会触发整页 fade/slide 转场 + 全新播放器从零取流导致黑屏闪一下）。
+    // 候选池由 PlayerRoute 里的 effectiveCandidates 提供（后台补齐的 filledCandidates 优先），
+    // 切剧索引与画面高亮由 PlayerScreen 的本地 currentStartupIndex 维护。
 
     // 首页可见性：冷启动用缓存顶首屏，切走后静默补网络，回来就是新内容。
     // feed 绝对优先：启动门控期间（startupGate=true，feed 未起播）不把首页标记为可见，
@@ -604,9 +582,8 @@ fun HongguoApp(vm: AppViewModel) {
                             route = Route.Main
                         } else route = Route.Detail(target.series.id, target.series)
                     },
-                    onSwitchSeries = { index ->
-                        pendingStartupSwitch = index
-                    },
+                    // 切剧已在 PlayerScreen 内通过 session.switchSeries 完成，无需外层重建 route。
+                    onSwitchSeries = {},
                 )
 
                 is Route.Collection -> CollectionScreen(

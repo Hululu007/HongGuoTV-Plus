@@ -49,6 +49,7 @@ import com.hongguotv.nativeapp.ui.components.EmptyState
 import com.hongguotv.nativeapp.ui.components.ErrorState
 import com.hongguotv.nativeapp.ui.components.FocusSurface
 import com.hongguotv.nativeapp.ui.components.LoadingState
+import com.hongguotv.nativeapp.ui.components.LoadingSweep
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.focusUpTo
@@ -193,6 +194,12 @@ fun ActorRankScreen(
                                 )
                             }
                         }
+                        // 切榜时旧列表保留，榜签下方给一条流光带作反馈（与剧场/榜单同款）。
+                        // 首屏空态走 LoadingState，不在这里叠加。
+                        if (state.loading && state.items.isNotEmpty()) {
+                            Spacer(Modifier.height(d(10)))
+                            LoadingSweep(label = "actor-rank-sweep")
+                        }
                     }
                 }
 
@@ -206,7 +213,11 @@ fun ActorRankScreen(
                                     onClick = { onActor(entry.actor) },
                                     modifier = Modifier.weight(1f),
                                     focusRequester = if (index == 0) firstCardFocus else null,
-                                    upFocus = boardFoci[state.board],
+                                    // 「上」不指定 boardFoci[state.board]：榜签挂在 LazyColumn 首个 item，
+                                    // 从下往上快速移动时该 item 可能未 attach，焦点引擎在 dispatchKeyEvent
+                                    // 同步链内部裸调其 requestFocus 会抛 "FocusRequester is not initialized"
+                                    // （tryRequestFocus 的 runCatching 挡不住）。交给默认几何搜索，只搜索
+                                    // 已 attach 的节点，落点仍是最上方的榜签。与 HomeScreen hero 锚点同解。
                                 )
                             }
                             if (top.size < 3) {

@@ -54,6 +54,7 @@ import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.ui.components.ErrorState
 import com.hongguotv.nativeapp.ui.components.FocusSurface
 import com.hongguotv.nativeapp.ui.components.LoadingState
+import com.hongguotv.nativeapp.ui.components.LoadingSweep
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.focusUpTo
@@ -213,6 +214,12 @@ fun RankingScreen(
                                     color = Gold.Core.copy(alpha = 0.9f),
                                 )
                             }
+                        }
+                        // 切榜/切内容时旧列表还在，标签下方给一条流光带作反馈——
+                        // 与剧场同款，避免加载那几秒「点了没反应」。首屏空态走 LoadingState，不叠加。
+                        if (state.loading && state.items.isNotEmpty()) {
+                            Spacer(Modifier.height(d(10)))
+                            LoadingSweep(label = "ranking-sweep")
                         }
                     }
                 }

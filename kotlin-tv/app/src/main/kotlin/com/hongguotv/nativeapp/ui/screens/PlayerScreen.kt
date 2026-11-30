@@ -147,6 +147,9 @@ fun PlayerScreen(
     // 第一层：启动选剧模式。进入即自动播放当前剧，画面上只显示简洁的切剧提示 + 操作说明；
     // 确定键进入第二层（完整控制层），不打断播放。手动点剧进来时直接是第二层，行为不变。
     var introLayer by remember { mutableStateOf(startupCandidates.isNotEmpty()) }
+    // 当前选中的候选序号：切剧不再重建 route，改在本会话内更新这个本地状态，
+    // 导览进度条与集数显示随之变化（原来是从 route.startupIndex 传入、靠重建刷新）。
+    var currentStartupIndex by remember { mutableIntStateOf(startupIndex) }
     // 进播放页直接出画面：控制层（进度条 + 底部选项）初始隐藏，不给「先闪一层 UI 再收起」的过程。
     // 遥控器按确定随时叫出来；此前是 true，开播瞬间会盖住画面底部一大块。
     var controlsVisible by remember { mutableStateOf(false) }
@@ -192,9 +195,14 @@ fun PlayerScreen(
     /** 第一层上下键切剧：在候选列表内循环，越过首尾回到另一端。 */
     fun switchStartupSeries(delta: Int) {
         if (startupCandidates.isEmpty()) return
-        val next = (startupIndex + delta + startupCandidates.size) % startupCandidates.size
-        if (next == startupIndex) return
-        onSwitchSeries(next)
+        val next = (currentStartupIndex + delta + startupCandidates.size) % startupCandidates.size
+        if (next == currentStartupIndex) return
+        val target = startupCandidates[next]
+        if (target.episodes.isEmpty()) return
+        // 会话内换剧：复用当前播放器与画面层，不重建 route/session，避免切换时黑屏闪一下。
+        // 同时更新本地候选序号，导览进度条与「全 N 集」随之刷新。
+        session.switchSeries(target, target.episodes)
+        currentStartupIndex = next
     }
 
     /** 按用户配置分派遥控器动作。 */
@@ -235,6 +243,18 @@ fun PlayerScreen(
         if (!controlsVisible) return@LaunchedEffect
         delay(5000)
         if (session.playing && !session.buffering && !episodesOpen && !danmakuOpen && !sleepOpen) controlsVisible = false
+    }
+    // 启动选剧第一层：视频首帧真正渲染后 10 秒自动收起导览层，进入第二层纯播放（不弹控制层）。
+    // 以 (firstFrameGeneration, firstFrameReady) 为 key：切剧会让 generation 递增并暂时把 ready 归零，
+    // 新剧首帧到达后重新计时；期间用户按确定/上下键产生 interaction，也会取消本次自动收起，
+    // 不打断用户正在做的选剧操作。
+    LaunchedEffect(session.firstFrameGeneration, session.firstFrameReady, introLayer, interaction) {
+        if (!introLayer || !session.firstFrameReady || controlsVisible) return@LaunchedEffect
+        delay(10_000L)
+        if (introLayer && session.firstFrameReady && !controlsVisible) {
+            introLayer = false
+            interaction++
+        }
     }
     LaunchedEffect(hintToken) {
         if (hintToken == 0) return@LaunchedEffect
@@ -640,7 +660,7 @@ fun PlayerScreen(
                     Spacer(Modifier.height(d(14)))
                     // 元信息：全 N 集胭脂红胶囊 + 标签，缺项自动隐去，不留空档。
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        val episodeCount = startupCandidates.getOrNull(startupIndex)?.episodes?.size ?: 0
+                        val episodeCount = startupCandidates.getOrNull(currentStartupIndex)?.episodes?.size ?: 0
                         if (episodeCount > 0) {
                             Text(
                                 "全 $episodeCount 集",
@@ -680,7 +700,7 @@ fun PlayerScreen(
                     // 候选导览：金色进度轨道 + 序号，比纯文字更直观。
                     if (startupCandidates.size > 1) {
                         Spacer(Modifier.height(d(26)))
-                        StartupProgressRail(startupCandidates.size, startupIndex)
+                        StartupProgressRail(startupCandidates.size, currentStartupIndex)
                     }
                 }
 

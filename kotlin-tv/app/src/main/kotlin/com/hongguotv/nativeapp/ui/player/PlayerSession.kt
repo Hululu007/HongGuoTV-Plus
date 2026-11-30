@@ -117,6 +117,17 @@ class PlayerSession(
         private set
     var ready by mutableStateOf(false)
         private set
+    /**
+     * 当前剧/集的首帧是否已真正渲染（由 onRenderedFirstFrame 置位，切集/换剧时归零）。
+     * 与 [ready] 的区别：ready 语义是媒体 READY/接管完成，可能在备用层手动置位；
+     * 这里严格对应「屏幕上真的出画了」，供启动选剧层「首帧后 N 秒进入第二层」计时使用。
+     * 每次 prepare 递增 generation，UI 用 (generation, firstFrameReady) 做 key，
+     * 这样连按切剧时旧计时会被新的 generation 作废，不会把第一层提前收起。
+     */
+    var firstFrameReady by mutableStateOf(false)
+        private set
+    var firstFrameGeneration by mutableIntStateOf(0)
+        private set
     var position by mutableLongStateOf(0L)
         private set
     var duration by mutableLongStateOf(0L)
@@ -733,6 +744,8 @@ class PlayerSession(
         /** 接管后首帧出现：先收掉重叠期的旧层，再等 350ms 稳定窗，避免"画面已出却闪一下转圈"。 */
         override fun onRenderedFirstFrame() {
             if (released || owner !== player) return
+            // 首帧真正出画：供启动选剧层「首帧后 N 秒进入第二层」计时；接管换层时同样会回调。
+            firstFrameReady = true
             PlaybackDiagnostics.event("FIRST_FRAME_RENDERED", "main player rendered first frame", mapOf(
                 "episodeIndex" to index, "positionMs" to owner.currentPosition,
                 "video" to "${owner.videoFormat?.width ?: 0}x${owner.videoFormat?.height ?: 0}",
@@ -1158,6 +1171,10 @@ class PlayerSession(
     fun prepare(targetIndex: Int, startMs: Long, allowStandbyWait: Boolean = true) {
         if (released) return
         if (targetIndex !in episodes.indices) return
+        // 新一轮准备作废上一轮的首帧计时：UI 以 (firstFrameGeneration, firstFrameReady) 为 key，
+        // 递增 generation 让「首帧后 N 秒进入第二层」的旧计时随切集/切剧自动取消。
+        firstFrameGeneration += 1
+        firstFrameReady = false
         PlaybackDiagnostics.event("PREPARE_BEGIN", "prepare target=${targetIndex + 1}", mapOf(
             "fromIndex" to index, "targetIndex" to targetIndex, "startMs" to startMs,
             "allowStandbyWait" to allowStandbyWait, "dual" to useDualDecoder,
@@ -2385,6 +2402,39 @@ class PlayerSession(
 
     /** 清除跨季提示（UI 提示展示完后调用）。 */
     fun clearSeasonNotice() { seasonNotice = null }
+
+    /**
+     * 启动选剧第一层的上下切剧：在同一会话内把整部剧换成候选剧，复用当前播放器与画面层，
+     * 全程不重建 PlayerSession、不重建 SurfaceView、不经过整页转场——这是与「重建 route」
+     * 方案的本质区别，后者会经历 fade/slide + 全新播放器从零取流，正是「切换画面那一闪」。
+     *
+     * 与 [switchToNextSeason] 走同一条 prepare 通道（跨季换季已验证不闪屏）。
+     * 换剧数据由 feed 直出、零 detail 网络，因此同步切换，无需异步取季。
+     */
+    fun switchSeries(next: com.hongguotv.core.Series, nextEpisodes: List<String>) {
+        if (released || nextEpisodes.isEmpty()) return
+        if (next.id == series.id) return
+        // 先用「旧剧」身份落盘当前进度：save() 读 series/episodes/index/position，
+        // 若换成新剧数据后再 prepare（内部会 saveLeavingEpisode），旧进度会被记到新剧名下。
+        saveLeavingEpisode()
+        // 换剧前清掉本季队列与备用实例：discardQueue 依赖旧 episodes 找 mediaId，换数据后就找不到了。
+        discardQueue()
+        clearStandby("选剧切换")
+        completedIndex = -1
+        position = 0L
+        duration = 0L
+        nonAlignedDowngraded = false
+        autoDowngraded = false
+        qualityOverride = null
+        error = null
+        series = next
+        episodes = nextEpisodes
+        // 先把 index 归零到新剧首集：这样 prepare 内 saveLeavingEpisode 的守卫
+        // (index != 0 || duration > 0 || position > 0) 全为 false，不会用新剧身份重复保存旧进度。
+        index = 0
+        // 换剧首集从 0 播；allowStandbyWait=false，因为备用层里是别的剧的集，不能接管。
+        prepare(0, 0L, allowStandbyWait = false)
+    }
 
     fun next() {
         if (index < episodes.lastIndex) { nonAlignedDowngraded = false; prepare(index + 1, 0L) }

@@ -69,6 +69,7 @@ import com.hongguotv.core.Series
 import com.hongguotv.core.TheaterFilterGroup
 import com.hongguotv.nativeapp.ui.components.ErrorState
 import com.hongguotv.nativeapp.ui.components.LoadingState
+import com.hongguotv.nativeapp.ui.components.LoadingSweep
 import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.data.TheaterState
@@ -215,21 +216,7 @@ fun TheaterScreen(
                         )
                         if (state.loading && state.items.isNotEmpty()) {
                             Spacer(Modifier.height(d(10)))
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .height(d(2))
-                                    .clip(RoundedCornerShape(99.dp))
-                                    .background(Color(0x14FFFFFF)),
-                            ) {
-                                Box(
-                                    Modifier
-                                        .fillMaxWidth(0.35f)
-                                        .height(d(2))
-                                        .clip(RoundedCornerShape(99.dp))
-                                        .background(Rouge.Bright),
-                                )
-                            }
+                            LoadingSweep(label = "theater-sweep")
                         }
                         AnimatedVisibility(
                             visible = filtersOpen,

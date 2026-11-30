@@ -1126,12 +1126,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             accountPrefs.edit().putString("syncAccountKey", profileId).apply()
         }
         syncStore.bindAccount(key)
-        // 缓存 ⟺ 同步开关：每次登录（含冷启动恢复、扫码登录）开关都强制归关。
-        // 账号数据以云端缓存形式展示；只有用户主动打开同步，才清空缓存并改读本机库。
-        // 注意只改 mode，不动墓碑——同步期间未推成功的删除意图仍需保留，下次开同步再推。
-        syncStore.setMode(SyncMode.OFF)
+        // 恢复该账号上次持久化的开关：mode 非 OFF 即用户此前主动开过同步，冷启动/重新登录应保持开启，
+        // 不再每次强制归关（那是「开了同步→重启→同步被关、需再手动打开」的根因）。
+        // 新账号首次登录 record 为默认 OFF，仍然是关闭态；用户主动关闭时 setSyncEnabled 已写入 OFF，
+        // 重启照样保持关闭。墓碑独立保留，与开关解耦——未推成功的删除意图下次开同步仍会继续推。
+        // 这里只恢复开关状态，不自动 runSync：拉取最新云端数据仍由用户点「立即同步」触发。
+        val savedMode = syncStore.record().mode
+        val restoredEnabled = savedMode != SyncMode.OFF
         _state.update {
-            it.copy(account = it.account.copy(syncEnabled = false))
+            it.copy(account = it.account.copy(syncEnabled = restoredEnabled))
         }
     }
 
@@ -2087,7 +2090,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 actorRank = it.actorRank.copy(
                     board = next,
-                    items = emptyList(),
+                    // 切榜不清空旧列表：否则会整页掉进 loading（连榜签一起销毁、焦点丢失），
+                    // 只能给一条流光带作反馈。旧数据由 generation 守卫拦着，不会被慢返回覆盖。
+                    items = it.actorRank.items,
                     nextOffset = 0,
                     sessionId = "",
                     hasMore = true,
@@ -3840,7 +3845,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { runCatching { jsAccount.signOut() } }
             accountPrefs.edit().clear().apply()
-            syncStore.unbind() // 解绑命名空间；开关下次登录强制归关，墓碑按账号保留待下次同步推
+            syncStore.unbind() // 解绑命名空间；开关与墓碑按账号保留，下次登录同一账号自动恢复上次状态
             cloudReservationsJob?.cancel()
             cloudReservations = emptyList()
             _state.update { it.copy(account = AccountState(), library = it.library.copy(reservations = emptyList())) }
