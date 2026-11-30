@@ -8,10 +8,14 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +25,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.matchParentSize
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -29,9 +35,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,6 +84,7 @@ import com.hongguotv.nativeapp.ui.data.HomeState
 import com.hongguotv.nativeapp.ui.data.Shelf
 import com.hongguotv.nativeapp.ui.data.ShelfStyle
 import com.hongguotv.nativeapp.ui.nav.CollectionKind
+import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
 import com.hongguotv.nativeapp.ui.theme.d
@@ -83,6 +94,7 @@ import coil.request.ImageRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     posterColumns: Int = 0,
@@ -106,6 +118,21 @@ fun HomeScreen(
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    // 按确定从 Hero 浏览锚点跳到底部按钮时，临时让 bringIntoView 的滚动距离为 0：
+    // 焦点照常移动，但容器不滚动，Hero 画面纹丝不动。其余时间委托给 Compose 默认 spec，
+    // 片单之间的焦点浏览、回顶等滚动全部不受影响。
+    val suppressHeroScroll = remember { mutableStateOf(false) }
+    val ambientBringIntoViewSpec = LocalBringIntoViewSpec.current
+    val heroBringIntoViewSpec = remember(ambientBringIntoViewSpec) {
+        object : BringIntoViewSpec {
+            override fun calculateScrollDistance(
+                offset: Float,
+                size: Float,
+                containerSize: Float,
+            ): Float = if (suppressHeroScroll.value) 0f
+            else ambientBringIntoViewSpec.calculateScrollDistance(offset, size, containerSize)
+        }
+    }
     val hero = state.hero
     // Hero 分成两个遥控器焦点层：浏览层负责左右切换海报，确定键进入按钮层。
     // 导航栏下移优先落在稳定的浏览焦点；海报为空时才回退到第一排内容。
@@ -149,6 +176,7 @@ fun HomeScreen(
         }
     }
 
+    CompositionLocalProvider(LocalBringIntoViewSpec provides heroBringIntoViewSpec) {
     Box(modifier.fillMaxSize()) {
         when {
             state.loading && state.shelves.isEmpty() -> LoadingState(label = "正在为你准备片单")
@@ -223,6 +251,14 @@ fun HomeScreen(
                             animationSpec = infiniteRepeatable(tween(18000), RepeatMode.Reverse),
                             label = "hero-zoom",
                         )
+                        // 浏览层「按确定进入操作」提示的呼吸相位：缓慢明暗，比静态灰字更抓眼，
+                        // 又不会像流光那样抢戏——焦点还没进按钮层，只需暗示「这里可以按确定」。
+                        val hintPulse by rememberInfiniteTransition(label = "hero-hint").animateFloat(
+                            initialValue = 0.5f,
+                            targetValue = 1f,
+                            animationSpec = infiniteRepeatable(tween(1300), RepeatMode.Reverse),
+                            label = "hero-hint-pulse",
+                        )
                         // 独立于 Crossfade 的稳定焦点锚点：切换海报不会销毁浏览焦点。
                         // 只有在浏览层时左右键才切海报；确定键进入播放/收藏/详情按钮层。
                         Box(
@@ -269,12 +305,21 @@ fun HomeScreen(
                                                 firstShelfFocus?.tryRequestFocus() == true
                                             }
                                             Key.Enter, Key.NumPadEnter, Key.DirectionCenter -> {
-                                                // Crossfade 的目标节点可能刚 attach；失败时等布局完成再重试。
+                                                // 焦点从顶部锚点落到 Hero 底部按钮，requestFocus 默认的
+                                                // bringIntoView 会把按钮「带入视口」、连带把整块 Hero 向上推。
+                                                // Hero 本就完整显示，这次滚动纯属多余。跳转期间临时抑制
+                                                // 滚动（见 suppressHeroScroll），让焦点移动但画面纹丝不动。
+                                                // Crossfade 目标节点可能刚 attach；失败时等布局完成再重试。
                                                 scope.launch {
+                                                    suppressHeroScroll.value = true
                                                     repeat(12) {
-                                                        if (playFocus.tryRequestFocus()) return@launch
+                                                        if (playFocus.tryRequestFocus()) break
                                                         withFrameNanos { }
                                                     }
+                                                    // 多留两帧，确保 bringIntoView 请求已按「不滚动」处理完，
+                                                    // 再恢复默认滚动行为，避免影响之后片单间的焦点浏览。
+                                                    repeat(2) { withFrameNanos { } }
+                                                    suppressHeroScroll.value = false
                                                 }
                                                 true
                                             }
@@ -329,6 +374,7 @@ fun HomeScreen(
                                 favoriteFocus = favoriteFocus,
                                 detailFocus = detailFocus,
                                 upFocus = upFocus,
+                                heroEmphasis = true,
                             )
                             }
                         }
@@ -363,13 +409,39 @@ fun HomeScreen(
                                 )
                             }
                         }
+                        // 浏览层获焦：整块 Hero 亮起一圈静态金框，和海报卡片的焦点语言一致，
+                        // 明确告诉用户「焦点落在主视觉上了」。进入按钮层后锚点失焦、金框消失，
+                        // 焦点反馈接力给按钮的流光框。matchParentSize 只覆盖不占布局，不参与焦点。
                         if (heroBrowseFocused) {
-                            Text(
-                                "按确定进入操作",
-                                Modifier.align(Alignment.BottomEnd).padding(end = ui.gutter, bottom = d(24)),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Paper.Secondary,
+                            Box(
+                                Modifier
+                                    .matchParentSize()
+                                    .border(d(2.5f), Gold.Core.copy(alpha = 0.9f), RoundedCornerShape(d(10)))
+                                    .focusProperties { canFocus = false },
                             )
+                        }
+                        if (heroBrowseFocused) {
+                            Row(
+                                Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = ui.gutter, bottom = d(22))
+                                    .focusProperties { canFocus = false },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    tint = Gold.Bright.copy(alpha = hintPulse),
+                                    modifier = Modifier.size(d(15)),
+                                )
+                                Spacer(Modifier.width(d(6)))
+                                Text(
+                                    "按确定进入操作",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Gold.Bright.copy(alpha = hintPulse),
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                         }
                       }
                     }
@@ -415,6 +487,7 @@ fun HomeScreen(
                 }
             }
         }
+    }
     }
 }
 

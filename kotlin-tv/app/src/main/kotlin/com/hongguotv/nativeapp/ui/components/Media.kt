@@ -279,6 +279,8 @@ fun HeroBanner(
     favoriteFocus: FocusRequester? = null,
     detailFocus: FocusRequester? = null,
     upFocus: FocusRequester? = null,
+    /** 首页 Hero 专用：三个操作按钮获焦时叠加金色跑马灯描边。其它调用点不受影响。 */
+    heroEmphasis: Boolean = false,
 ) {
     val breathe = rememberInfiniteTransition(label = "hero")
     val zoom by breathe.animateFloat(
@@ -393,6 +395,7 @@ fun HeroBanner(
                     focusRequester = playFocus,
                     downFocus = downFocus,
                     upFocus = upFocus,
+                    heroEmphasis = heroEmphasis,
                     modifier = Modifier.focusProperties {
                         if (playFocus != null) left = playFocus
                         if (favoriteFocus != null) right = favoriteFocus
@@ -406,6 +409,7 @@ fun HeroBanner(
                     focusRequester = favoriteFocus,
                     downFocus = downFocus,
                     upFocus = upFocus,
+                    heroEmphasis = heroEmphasis,
                     modifier = Modifier.focusProperties {
                         if (playFocus != null) left = playFocus
                         if (detailFocus != null) right = detailFocus
@@ -418,6 +422,7 @@ fun HeroBanner(
                     focusRequester = detailFocus,
                     downFocus = downFocus,
                     upFocus = upFocus,
+                    heroEmphasis = heroEmphasis,
                     modifier = Modifier.focusProperties {
                         if (favoriteFocus != null) left = favoriteFocus
                         if (detailFocus != null) right = detailFocus

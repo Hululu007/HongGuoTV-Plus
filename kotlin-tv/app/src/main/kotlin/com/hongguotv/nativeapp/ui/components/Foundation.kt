@@ -2,9 +2,13 @@
 package com.hongguotv.nativeapp.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -229,13 +233,27 @@ fun TvButton(
     downFocus: FocusRequester? = null,
     upFocus: FocusRequester? = null,
     enabled: Boolean = true,
+    /**
+     * Hero 按钮的强调态。仅 Hero 的三个操作按钮开启：获焦时叠加一圈金色跑马灯边框，
+     * 焦点走到哪个按钮，光就流到哪个按钮。普通按钮保留原有红色焦点语言，不受影响。
+     */
+    heroEmphasis: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pressed by interaction.collectIsPressedAsState()
+    // 流光相位：只有 Hero 强调态才需要真正的循环动画；普通按钮给常量 0 即可。
+    val flowTransition = rememberInfiniteTransition(label = "hero-btn-flow")
+    val flowProgress by flowTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1900, easing = LinearEasing), RepeatMode.Restart),
+        label = "hero-btn-flow-progress",
+    )
     val scale by animateFloatAsState(
         when {
             pressed -> 0.97f
+            focused && heroEmphasis -> 1.075f
             focused -> 1.055f
             else -> 1f
         },
@@ -251,6 +269,7 @@ fun TvButton(
     }
     val borderColor by animateColorAsState(
         when {
+            focused && heroEmphasis -> Gold.Bright
             focused && tone == ButtonTone.Primary -> Color.White.copy(alpha = 0.9f)
             focused -> Rouge.Bright
             tone == ButtonTone.Ghost -> Ink.LineSoft
@@ -268,10 +287,26 @@ fun TvButton(
             .then(if (downFocus != null) Modifier.focusProperties { down = downFocus } else Modifier)
             .focusUpTo(upFocus)
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .then(if (focused) Modifier.shadow(d(18f), shape, ambientColor = Rouge.Core.copy(0.5f), spotColor = Rouge.Core.copy(0.6f)) else Modifier)
+            .then(if (focused) Modifier.shadow(
+                d(18f),
+                shape,
+                ambientColor = if (heroEmphasis) Gold.Core.copy(0.55f) else Rouge.Core.copy(0.5f),
+                spotColor = if (heroEmphasis) Gold.Core.copy(0.65f) else Rouge.Core.copy(0.6f),
+            ) else Modifier)
             .clip(shape)
             .background(fill)
             .border(d(1.4f), borderColor, shape)
+            // Hero 强调态：在按钮边框之上叠加「常驻金框 + 流动光带」。
+            // drawWithContent 保证绘制在 background/border/content 之上；金框函数内部
+            // 已按描边宽度内缩，不会被上面 .clip(shape) 裁掉。
+            .then(if (heroEmphasis && focused) Modifier.drawWithContent {
+                drawContent()
+                drawFlowingGoldFrame(
+                    progress = flowProgress,
+                    strokePx = d(2.4f).toPx(),
+                    cornerRadiusPx = size.height / 2f,
+                )
+            } else Modifier)
             .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
