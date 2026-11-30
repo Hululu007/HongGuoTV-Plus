@@ -127,7 +127,11 @@ class PhoneInputServer(
         if(request[0]!="POST" || request[1]!=submitPath) return respond(socket,405,"不支持的操作")
         if(foreignOrigin(headers["origin"], localAddress)) return respond(socket,403,"来源不匹配")
         if(headers.containsKey("transfer-encoding") || headers["content-type"]?.substringBefore(';')!="application/x-www-form-urlencoded") return respond(socket,400,"请求格式错误")
-        val length=headers["content-length"]?.toIntOrNull()?.takeIf { it in 1..65536 } ?: return respond(socket,413,"输入内容过长")
+        // Body 上限按表单最大可能体积计算：单个字符经 UTF-8 + URL 编码最坏占 9 字节（如中文 %E4%BD%A0）。
+        // 投播分享文案 maxLength=10000 的中文正文编码后可达约 9 万字节，固定 65536 会误拒合法长文案；
+        // 搜索表单上限则是 64+80*9=784 字节，超长 body 仍会正确返回 413。
+        val maxBodyBytes=(64L+form.fields.sumOf { it.maxLength.toLong()*9L }).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val length=headers["content-length"]?.toIntOrNull()?.takeIf { it in 1..maxBodyBytes } ?: return respond(socket,413,"输入内容过长")
         val body=ByteArray(length); var offset=0
         while(offset<body.size) { val n=input.read(body,offset,body.size-offset); if(n<0) return; offset+=n }
         val values=parseFields(String(body,Charsets.UTF_8)) ?: return respond(socket,400,form.invalidMessage)
@@ -150,7 +154,12 @@ class PhoneInputServer(
         if(values.keys!=expected) return null
         for(field in form.fields) {
             val value=values[field.key].orEmpty().trim()
-            if(value.any { it.isISOControl() && it != '\n' && it != '\r' && it != '\t' }) return null
+            // 换行/制表这类空白控制字符只对多行字段（如投播分享文案）放行：
+            // 抖音/红果文案天生是多行、多空格、带 emoji 的复杂文本，PushShareParser 依赖
+            // \n 分行、\s+ 归一空白来识别剧名与链接，必须让它们原样通过。
+            // 单行字段（如搜索剧名）仍拒绝换行，避免把控制字符塞进关键词。
+            // 其余 ISO 控制字符（\u0000~\u0008、\u000B、\u000C、\u000E~）一律拒绝，防注入。
+            if(value.any { c -> c.isISOControl() && !(field.multiline && (c == '\n' || c == '\r' || c == '\t')) }) return null
             if(field.required && value.isEmpty()) return null
             if(value.length>field.maxLength) return null
             values[field.key]=value

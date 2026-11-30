@@ -24,6 +24,8 @@ class DanmakuLoader(
     private val loading = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
     private var frontier = 0L
+    /** 上一次 loadUpTo 看到的播放位置，用来识别真正的向后 seek（位置突降）。 */
+    private var lastPositionMs = 0L
     private var exhausted = false
     private var failures = 0
     private var retryAfter = 0L
@@ -52,16 +54,22 @@ class DanmakuLoader(
     fun loadUpTo(positionMs: Long) {
         if (cancelled.get() || durationMs <= 0 || !loading.compareAndSet(false, true)) return
         try {
+            // 真正的向后 seek 只在「位置倒退」时发生。必须拿本次位置与上次位置比较，
+            // 不能用 positionMs + leadMs < frontier：frontier 本就领先 position 一个预加载
+            // 窗口，那样会把正常加载误判成回退，把 frontier 反复拉回起点 → 死循环，
+            // 表现就是「只有开头约 90 秒有弹幕，后面全无」。检测只做一次，不放在 while 里。
+            synchronized(this) {
+                if (lastPositionMs > 0L && positionMs + leadMs < lastPositionMs) {
+                    frontier = (positionMs / WINDOW_MS) * WINDOW_MS
+                    exhausted = false
+                    failures = 0
+                    retryAfter = 0L
+                }
+                lastPositionMs = positionMs
+            }
             while (!cancelled.get()) {
                 val start = synchronized(this) {
                     trimCache(positionMs)
-                    // A backward seek beyond the retained/load-ahead range must reopen old windows.
-                    if (positionMs + leadMs < frontier) {
-                        frontier = (positionMs / WINDOW_MS) * WINDOW_MS
-                        exhausted = false
-                        failures = 0
-                        retryAfter = 0L
-                    }
                     when {
                         exhausted || clock() < retryAfter -> return
                         frontier >= durationMs -> { exhausted = true; return }

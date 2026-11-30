@@ -44,6 +44,23 @@ class DanmakuLoaderTest {
         assertEquals(listOf("弹幕30000"), loader.between(1_000, 31_000).map { it.text })
     }
 
+    @Test fun continuousPlaybackKeepsAdvancingPastLeadWindow() {
+        // 回归：正常向前播放（位置单调增长）必须持续加载后段窗口。
+        // 曾经的 bug 是回退检测用 positionMs + leadMs < frontier，把「frontier 领先 position
+        // 一个预加载窗口」误判成 seek，反复把 frontier 拉回 0，导致只缓存开头约 90 秒弹幕，
+        // while 循环永不退出（OOM）。修复后按位置倒退判断，连续播放一路推进到片尾。
+        val (loader, requested) = loader(300_000) { start -> window(start, start + 30_000, listOf("弹幕$start")) }
+        var position = 0L
+        while (position <= 300_000L) {
+            loader.loadUpTo(position)
+            position += 30_000L
+        }
+        // 后段窗口确实被请求过（> 90s），且每个窗口只请求一次（无死循环重复）。
+        assertTrue("后段窗口未被加载：requested=$requested", requested.contains(270_000L))
+        assertEquals("窗口被重复请求（疑似死循环）：$requested", requested.size, requested.distinct().size)
+        assertEquals("弹幕应覆盖到片尾", "弹幕270000", loader.between(270_000, 271_000).map { it.text }.firstOrNull())
+    }
+
     @Test fun forwardSeekSkipsUnwatchedWindows() {
         val (loader, requested) = loader(600_000) { start -> window(start, start + 30_000, emptyList()) }
         loader.loadUpTo(0)

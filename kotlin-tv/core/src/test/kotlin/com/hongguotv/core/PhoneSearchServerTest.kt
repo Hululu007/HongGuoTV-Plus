@@ -64,6 +64,33 @@ class PhoneSearchServerTest {
             assertTrue(request(server).startsWith("HTTP/1.1 200"))
         }
     }
+    @Test fun `multiline share text with newlines spaces and emoji is accepted verbatim`() {
+        // 投播分享是多行字段：抖音/红果文案天生带换行、连续空格、emoji，必须逐字保留交给 PushShareParser。
+        val received=CountDownLatch(1); var captured=""
+        val form=PhoneForm(
+            heading="投播到电视",
+            description="粘贴分享文案",
+            fields=listOf(PhoneField("share","分享文案","粘贴",10000,true,true))
+        )
+        PhoneInputServer("127.0.0.1",form,{ captured=it["share"].orEmpty();received.countDown() }).use { server ->
+            val share="8.00 复制打开抖音，看看【庆余年 第二季】的作品：\nhttps://v.douyin.com/iRxxxxx/  \n#庆余年   #短剧推荐\n\n转发给朋友看～ 😀🎬"
+            val reply=request(server,"POST",URI(server.url).path+"/submit","share="+URLEncoder.encode(share,"UTF-8"))
+            assertTrue(reply,reply.startsWith("HTTP/1.1 200"))
+            assertTrue(received.await(2,TimeUnit.SECONDS))
+            assertEquals(share,captured)
+        }
+    }
+    @Test fun `max length chinese share text is not rejected as oversized`() {
+        // 10000 字的中文文案 URL 编码后约 9 万字节，旧固定上限 65536 会误拒。
+        val received=CountDownLatch(1)
+        val form=PhoneForm("投播","粘贴",listOf(PhoneField("share","分享","粘贴",10000,true,true)))
+        PhoneInputServer("127.0.0.1",form,{ received.countDown() }).use { server ->
+            val longText="剧".repeat(10000)
+            val reply=request(server,"POST",URI(server.url).path+"/submit","share="+URLEncoder.encode(longText,"UTF-8"))
+            assertTrue(reply,reply.startsWith("HTTP/1.1 200"))
+            assertTrue(received.await(2,TimeUnit.SECONDS))
+        }
+    }
     @Test fun `closing or expiry makes a session unreachable`() {
         val closed=PhoneSearchServer("127.0.0.1",{}); closed.close()
         assertTrue(runCatching { request(closed) }.isFailure)
