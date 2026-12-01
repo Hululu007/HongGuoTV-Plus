@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "76e5eac36efb782f76a28863d5b05812b9eeb89c",
-  "versionCode": 131,
-  "versionName": "0.0.131",
+  "sourceCommit": "4c2f925ed15fe9fabaf7029256e46695be775ae4",
+  "versionCode": 132,
+  "versionName": "0.0.132",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.131",
+  "tag": "hongguotv-bate-v0.0.132",
   "apk": {
-    "name": "HongguoTV-0.0.131.apk",
+    "name": "HongguoTV-0.0.132.apk",
     "size": 5826448,
-    "sha256": "8a23b1a577e72443d91b0835aebafaa9e78619d0afcdd9ef2fde569902a4306b",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.131/HongguoTV-0.0.131.apk"
+    "sha256": "71378426dc4e1db138e3c8edaeed07addae05bf00f64fa21d4d4c1e92cd595f0",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.132/HongguoTV-0.0.132.apk"
   },
-  "notes": "【其他功能与问题修复】\n- perf: 启动/切标签提速与弹幕连续性优化"
+  "notes": "【播放与播放器】\n- perf: 切标签视频秒开——启动阶段批量预解析播放地址（对齐竞品 preload/v1）"
 }
