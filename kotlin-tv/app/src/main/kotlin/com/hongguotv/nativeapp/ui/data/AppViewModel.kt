@@ -163,12 +163,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _startupCandidates = MutableStateFlow<List<Series>>(emptyList())
     val startupCandidates: StateFlow<List<Series>> = _startupCandidates.asStateFlow()
     private var startupFillJob: Job? = null
-    /**
-     * 三个剧种（真人/漫剧/AI）首部的独立预热 Job。必须从 startupFillJob 拆出来：
-     * feed 刷新会 cancel 后者，若预热挂在它里面，用户一切标签就白预热了。
-     * 独立 Job 保证预热结果稳定落在 categoryPools + JS model 缓存里，供左右键切标签秒开。
-     */
-    private var categoryWarmJob: Job? = null
     /** 冷启动临时 8 路的兜底恢复 Job：feed 起播失败时后台补齐不会启动，靠它按时恢复。 */
     private var startupBoostRestoreJob: Job? = null
 
@@ -3432,9 +3426,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 只触发一次；失败路径（无 seed / 用户已按返回放行）什么都不做。
      */
     fun notifyStartupPlaybackReady() {
-        // 三个剧种首部预热独立触发：不依赖 feed 刷新结果，也不被它 cancel。
-        // 用户随时可能按左右键切标签，预热必须稳定落缓存，否则就是冷 detail + 视频现场解析。
-        warmStartupCategories()
         val seed = startupBackfillSeed
         if (seed.isEmpty()) return
         startupBackfillSeed = emptyList()
@@ -3497,24 +3488,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.awaitAll()
             }
-        }
-        // 冷启动密集期结束（正常完成 / 被取消 / 异常）：恢复用户并发档位。
-        // 连同 boostStartupConcurrency 的延时兜底，覆盖 feed 起播失败、补齐未启动的路径。
-        startupFillJob?.invokeOnCompletion { restoreStartupConcurrency() }
-    }
 
-    /**
-     * 独立预热三个剧种（真人/漫剧/AI）首部：填 detail 到 categoryPools + 首集 vid 批量预解析进
-     * JS model 缓存。这样左右键切标签时 loadCategoryFirst 命中缓存、stream() 命中预热 model，
-     * 零现场签名取流。用独立 job 避免被 feed 刷新 cancel；逐个串行避免瞬间 6 个调用占满闸门。
-     */
-    private fun warmStartupCategories() {
-        categoryWarmJob?.cancel()
-        categoryWarmJob = viewModelScope.launch(Dispatchers.IO) {
-            // 首集已在播放（本 job 由 notifyStartupPlaybackReady 触发），只留很短让路窗口
-            // 给首帧资源释放；原 1.5s 太久，用户启动后立刻切真人剧时预热还没做完，
-            // 这正是「真人剧标签跟手但视频完全跟不上」的原因。缩短到 300ms 尽早完成预热。
-            delay(300L)
+            // 电视 CPU 弱、JS 执行慢：首集与切剧池就绪后的空闲期，按顺序预热真人/漫剧/AI
+            // 三个剧种的首部（每个 home+1 detail，命中即存 VM 缓存）。逐个预热而非并发，
+            // 避免瞬间 6 个调用把 4 路 runtime 闸门占满、反过来拖慢正在播放的首集取流。
+            // 回退说明：0.0.134 曾把它拆成独立 job 并提前到 300ms 抢跑，与首集取流/feed
+            // 同抢 JS 闸门，导致首集取流协程饿死（诊断记录停在 CLEAR_END、无 STREAM_RESOLVE_BEGIN）。
+            delay(1_500L)
             val categoryFirstVids = mutableListOf<String>()
             for (category in listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)) {
                 if (!isActive) break
@@ -3523,6 +3503,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (isActive && categoryFirstVids.isNotEmpty()) batchPreloadVideos(categoryFirstVids)
         }
+        // 冷启动密集期结束（正常完成 / 被取消 / 异常）：恢复用户并发档位。
+        // 连同 boostStartupConcurrency 的延时兜底，覆盖 feed 起播失败、补齐未启动的路径。
+        startupFillJob?.invokeOnCompletion { restoreStartupConcurrency() }
     }
 
     /**
