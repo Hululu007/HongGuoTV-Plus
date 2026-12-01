@@ -362,6 +362,13 @@ fun PlayerScreen(
             session.clearSeasonNotice()
         }
     }
+    // 自动连播到第 2 集起：第一层选剧态自动进入第二层完整控制层。
+    // 只认 session 的自动连播通知（本集自然播完推进），手动切集/切剧不动；
+    // 这样用户在第一层不操作时，本集播完会自动进下一集并把控制层展开，符合「自动播放第二集进入第二层」。
+    val autoAdvancedNotice = session.autoAdvancedNotice
+    LaunchedEffect(autoAdvancedNotice) {
+        if (autoAdvancedNotice > 0L && introLayer) introLayer = false
+    }
     // 自动降低分辨率：降档后仍返回 1080p 时提示一次，停留久一点让用户看清。
     // 提示带所属集号：若消费前已切到别的集，旧提示直接作废，不串台。
     val downgradeNotice = session.downgradeNotice
@@ -832,11 +839,12 @@ fun PlayerScreen(
                         .padding(horizontal = d(22), vertical = d(14)),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    StartupKeyHint("◀ ▶", "切换剧种")
+                    // 第一层四个键帽统一用「确定」的金色强调样式，不再只突出确定键。
+                    StartupKeyHint("◀ ▶", "切换剧种", accent = true)
                     Spacer(Modifier.width(d(16)))
                     Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
                     Spacer(Modifier.width(d(16)))
-                    StartupKeyHint("▲ ▼", "切换剧目")
+                    StartupKeyHint("▲ ▼", "切换剧目", accent = true)
                     Spacer(Modifier.width(d(16)))
                     Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
                     Spacer(Modifier.width(d(16)))
@@ -844,7 +852,7 @@ fun PlayerScreen(
                     Spacer(Modifier.width(d(16)))
                     Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
                     Spacer(Modifier.width(d(16)))
-                    StartupKeyHint("返回", "回到首页")
+                    StartupKeyHint("返回", "回到首页", accent = true)
                 }
             }
         }

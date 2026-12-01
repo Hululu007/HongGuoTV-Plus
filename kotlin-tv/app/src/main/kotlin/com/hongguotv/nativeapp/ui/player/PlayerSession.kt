@@ -145,6 +145,15 @@ class PlayerSession(
     fun clearDowngradeNotice() { downgradeNotice = null; downgradeNoticeIndex = -1 }
 
     /**
+     * 自动连播推进集号的通知（单调递增计数，UI 层监听变化即可）。
+     * 只在本集自然播完、由 session 自动进下一集时自增；手动切集/切剧不动。
+     * 第一层选剧态据此自动进入第二层完整控制层。
+     */
+    var autoAdvancedNotice: Long by mutableLongStateOf(0L)
+        private set
+    private fun noticeAutoAdvanced() { autoAdvancedNotice++ }
+
+    /**
      * 错误归属，界面据此给不同的补救动作：
      * `decode` 解码/分辨率 → 兼容模式重试；`source` 取流与分段 → 重新获取地址；`other` 只重试。
      * 之前不区分，"片段不可用"也会显示「兼容模式重试」，而那条路复用同一条失效地址，点了必然再错。
@@ -527,6 +536,7 @@ class PlayerSession(
                     playing = false
                     // playlist 已包含下一集时由 Media3 自己过渡，不能再手动 prepare(index+1)。
                     if (library.autoNext && !queuedAppended && index < episodes.lastIndex) {
+                        noticeAutoAdvanced()
                         prepare(index + 1, 0L)
                     } else if (library.autoNext && library.autoSeason && index == episodes.lastIndex) {
                         // 本季最后一集播完且开启跨季连播：异步取下一季，在同一会话内接着播。
@@ -555,6 +565,7 @@ class PlayerSession(
                 // AUTO transition 表示当前集自然播完；先保存完播，避免下一集开始后旧集仍未完成。
                 save(completed = true, report = true)
                 completedIndex = index
+                noticeAutoAdvanced()
             }
             applyEpisodeTransition(newIndex)
         }
