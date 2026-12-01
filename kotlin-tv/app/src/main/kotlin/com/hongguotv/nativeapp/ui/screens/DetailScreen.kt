@@ -489,6 +489,7 @@ private fun DetailHero(
                         tone = ButtonTone.Primary,
                         focusRequester = playFocus,
                         upFocus = backFocus.takeIf { showBack },
+                        heroEmphasis = true,
                     )
                     TvButton(
                         text = if (state.favorite) "已收藏" else "加入收藏",
