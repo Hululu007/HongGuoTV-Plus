@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "4e8693312b273c1e47e424878240f9e80eb23570",
-  "versionCode": 129,
-  "versionName": "0.0.129",
+  "sourceCommit": "c02ddfa8882bf3ca2835c645ba40dcbbd6da1088",
+  "versionCode": 130,
+  "versionName": "0.0.130",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.129",
+  "tag": "hongguotv-bate-v0.0.130",
   "apk": {
-    "name": "HongguoTV-0.0.129.apk",
+    "name": "HongguoTV-0.0.130.apk",
     "size": 5826448,
-    "sha256": "82139c1b43dfdd49454680fcbf4ca6a2d69a5de448f9eb96b0f90270c09e29cb",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.129/HongguoTV-0.0.129.apk"
+    "sha256": "1d1d60cf275ff608c74d374b78ddda78afc5ac06b2f3821f8511bd81c687c8ad",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.130/HongguoTV-0.0.130.apk"
   },
-  "notes": "【播放与播放器】\n- 流光金框只保留在立即播放：Hero 去掉收藏/详情的流光，详情页主播放按钮开启流光\n【其他功能与问题修复】\n- 首页Hero提示文案精简为极简对仗：左右键 切换 · 确定键 进入\n- 首页Hero提示文案改为对仗双操作：左右键切换海报 · 确定键进入操作\n- 首页Hero：去掉整幅大金框改为提示条胶囊边框，按钮层内左右移焦全程不滚动"
+  "notes": "【播放与播放器】\n- feat: 播放器第一层加入左右键切换剧种标签（推荐/真人/漫剧/AI剧）"
 }
