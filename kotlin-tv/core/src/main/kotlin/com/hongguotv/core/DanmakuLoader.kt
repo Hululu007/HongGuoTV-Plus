@@ -16,7 +16,10 @@ class DanmakuLoader(
     private val seriesId: String,
     private val vid: String,
     @Volatile var durationMs: Long,
-    private val leadMs: Long = 60_000L,
+    // 预取提前量：与渲染层的 SCHEDULE_AHEAD_MS(120s) 对齐。电视 CPU 弱、JS 4 路并发闸门
+    // 常被首屏/切剧/切标签的 detail 抢占，弹幕窗口调用会排队；把缓冲从 60s 加厚到 120s，
+    // 让播放位置前方始终有足够弹幕，扛得住较长的 runtime 争抢，避免「播一段就没弹幕」。
+    private val leadMs: Long = 120_000L,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val comments = ArrayList<Danmaku>()

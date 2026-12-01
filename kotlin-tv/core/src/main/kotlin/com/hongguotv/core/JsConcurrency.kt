@@ -32,9 +32,28 @@ object JsConcurrencySettings {
     @Volatile
     private var current: JsConcurrency = JsConcurrency.BALANCED
 
-    fun get(): JsConcurrency = current
+    /**
+     * 内存态临时档位覆盖：仅用于「启动播放推荐」的冷启动密集期临时放开到 8 路。
+     * 不写 prefs、不改变 [current]（用户设置），[get] 优先返回它。
+     * JsRuntimeThreads 每次借 runtime 前读 [get]，档位 key 一变动态闸门自动调整许可数，
+     * 因此提档/恢复都无需重建 runtime。null 表示无覆盖。
+     */
+    @Volatile
+    private var temporaryOverride: JsConcurrency? = null
+
+    fun get(): JsConcurrency = temporaryOverride ?: current
 
     fun set(key: String?) {
         current = JsConcurrency.of(key)
+    }
+
+    /** 临时提到指定档位（如冷启动 8 路）。不写 prefs，恢复见 [clearTemporary]。 */
+    fun setTemporary(level: JsConcurrency) {
+        temporaryOverride = level
+    }
+
+    /** 清除临时档位，回到用户设置。幂等。 */
+    fun clearTemporary() {
+        temporaryOverride = null
     }
 }

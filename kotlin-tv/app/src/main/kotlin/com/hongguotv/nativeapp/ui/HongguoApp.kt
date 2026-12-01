@@ -720,8 +720,9 @@ private fun PlayerRoute(
         startupCandidates = effectiveCandidates,
         startupIndex = route.startupIndex,
         onSwitchSeries = onSwitchSeries,
-        // 第一层左右键切剧种：走 VM 按类型加载带分集的候选池（VM 内缓存，来回切零网络）。
+        // 第一层左右键切剧种：首部优先立即播，其余后台补全（VM 内缓存，来回切零网络）。
         onLoadCategory = { cat -> vm.loadStartupCategory(cat) },
+        onLoadCategoryFirst = { cat -> vm.loadCategoryFirst(cat) },
         sleepState = sleepState,
         onSetSleep = { mode, value, action -> vm.setSleep(mode, value, action) },
         onSleepAction = { action -> vm.setSleepAction(action) },

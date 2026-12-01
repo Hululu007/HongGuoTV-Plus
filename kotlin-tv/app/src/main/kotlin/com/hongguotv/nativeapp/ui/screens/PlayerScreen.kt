@@ -138,6 +138,8 @@ fun PlayerScreen(
     onSwitchSeries: (Int) -> Unit = {},
     /** 第一层左右键切剧种：按类型加载带分集的候选池；返回空表示该类暂无内容。 */
     onLoadCategory: suspend (StartupCategory) -> List<com.hongguotv.core.Series> = { emptyList() },
+    /** 切剧种时优先取首部（最多 2 次调用），命中即播，避免等整池导致按下几秒无反应。 */
+    onLoadCategoryFirst: suspend (StartupCategory) -> com.hongguotv.core.Series? = { null },
     /** 定时关闭：应用级状态与操作，面板在本页内联弹出。 */
     sleepState: com.hongguotv.nativeapp.ui.data.SleepTimerUiState = com.hongguotv.nativeapp.ui.data.SleepTimerUiState(),
     onSetSleep: (com.hongguotv.nativeapp.ui.data.SleepMode, Int, com.hongguotv.nativeapp.ui.data.SleepAction) -> Unit = { _, _, _ -> },
@@ -219,41 +221,50 @@ fun PlayerScreen(
 
     /**
      * 第一层左右键切剧种：切到目标类型后立即播该类型的第一部。
-     * 推荐类直接切回 feed 池；其他类走 [onLoadCategory] 拉带分集的池（VM 内有缓存）。
-     * 加载期间锁住 categorySwitching，连按左右键不会重复拉；失败只提示、不打断当前播放。
+     *
+     * 响应分三段，保证「按下就有反应」：
+     *  ① 同步切标签高亮 + 提示（零延迟，标签栏瞬间响应遥控器）；
+     *  ② 首部优先：只拉 1 部（home + 1 detail），拿到立即切播，不等整池；
+     *  ③ 后台补全整池供上下键切剧，命中 VM 缓存时零网络。
+     * categorySwitching 覆盖②③的网络段，期间连按忽略，避免标签与画面不一致。
      */
     fun switchCategory(delta: Int) {
         val categories = StartupCategory.entries
+        // 加载在途时连按直接忽略：此时若先切标签再 return，会出现「标签变了但剧没切」的不一致。
+        // 首部通常 1~2 次调用就返回，锁定期极短。
         if (categories.size <= 1 || categorySwitching) return
         val currentIdx = categories.indexOf(startupCategory)
         val next = (currentIdx + delta + categories.size) % categories.size
         if (next == currentIdx) return
         val target = categories[next]
+
+        // ① 立即反馈：标签高亮 + 提示先切，绝不等待网络。
+        startupCategory = target
+        currentStartupIndex = 0
+        seekHint = target.label
+        hintToken++
+
         if (target == StartupCategory.RECOMMEND) {
-            // 回到推荐：用 feed 池第一部；池还没就绪就只切标签，等后台补齐再能切剧。
-            startupCategory = target
-            currentStartupIndex = 0
+            // 回到推荐：feed 池第一部就在内存里，零等待。
             startupCandidates.firstOrNull()?.let { first ->
                 if (first.episodes.isNotEmpty()) session.switchSeries(first, first.episodes)
             }
-            seekHint = "推荐"
-            hintToken++
             return
         }
         categorySwitching = true
         categoryScope.launch {
+            // ② 首部优先：命中缓存或只拉一次 detail，拿到即播。
+            val first = onLoadCategoryFirst(target)
+            if (first != null && first.episodes.isNotEmpty()) {
+                categoryCandidates = listOf(first)
+                // 首部若正是当前剧（switchSeries 会忽略同 ID），提示仍给出，避免用户以为没生效。
+                session.switchSeries(first, first.episodes)
+            }
+            // ③ 后台补整池：VM 内有对象缓存，首部也复用了 detail 缓存，通常只补剩余几部。
             val pool = onLoadCategory(target)
             if (pool.isNotEmpty()) {
                 categoryCandidates = pool
-                startupCategory = target
-                // 目标第一部若正是当前剧（switchSeries 会忽略同 ID），顺延到第二部保证有切换反馈。
-                val firstIndex = if (pool[0].id == session.series.id && pool.size > 1) 1 else 0
-                currentStartupIndex = firstIndex
-                val first = pool[firstIndex]
-                session.switchSeries(first, first.episodes)
-                seekHint = target.label
-                hintToken++
-            } else {
+            } else if (first == null) {
                 seekHint = "${target.label}暂无内容"
                 hintToken++
             }

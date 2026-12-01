@@ -162,6 +162,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _startupCandidates = MutableStateFlow<List<Series>>(emptyList())
     val startupCandidates: StateFlow<List<Series>> = _startupCandidates.asStateFlow()
     private var startupFillJob: Job? = null
+    /** 冷启动临时 8 路的兜底恢复 Job：feed 起播失败时后台补齐不会启动，靠它按时恢复。 */
+    private var startupBoostRestoreJob: Job? = null
+
+    /**
+     * 「启动时播放推荐」冷启动密集期：临时把 JS 并发提到 8 路（内存态，不改用户配置）。
+     * 恢复时机双保险：
+     *  - 后台补齐 Job [startupFillJob] 完成时（正常密集期结束，见 consume 里的 invokeOnCompletion）；
+     *  - 延时兜底 [STARTUP_BOOST_MAX_MS]，覆盖 feed 起播失败、补齐未启动的路径。
+     * 两者都调用 [restoreStartupConcurrency]，幂等。
+     */
+    private fun boostStartupConcurrency() {
+        JsConcurrencySettings.setTemporary(JsConcurrency.EXTREME)
+        startupBoostRestoreJob?.cancel()
+        startupBoostRestoreJob = viewModelScope.launch {
+            delay(STARTUP_BOOST_MAX_MS)
+            restoreStartupConcurrency()
+        }
+    }
+
+    /** 恢复用户设置的并发档位（清除临时覆盖），幂等。 */
+    private fun restoreStartupConcurrency() {
+        JsConcurrencySettings.clearTemporary()
+        startupBoostRestoreJob?.cancel()
+        startupBoostRestoreJob = null
+    }
 
     /**
      * 第一层左右键切剧种：按类型加载的候选池缓存。
@@ -417,6 +442,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setJsConcurrency(key: String) {
         val level = JsConcurrency.of(key)
         prefs.edit().putString("jsConcurrency", level.key).apply()
+        // 用户在设置页手动改档：清掉冷启动临时覆盖，让选择立即生效（即使在启动密集期内）。
+        JsConcurrencySettings.clearTemporary()
+        startupBoostRestoreJob?.cancel()
+        startupBoostRestoreJob = null
         JsConcurrencySettings.set(level.key)
         touchSettings()
         toast("任务并发 · ${level.label}（${level.hint}）")
@@ -3313,6 +3342,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return@withContext emptyList()
         }
 
+        // 「启动时播放推荐」开启：冷启动密集期临时放开到 8 路（内存态，不写用户配置）。
+        // 电视 CPU 弱、JS 执行慢，8 路让 feed 首屏/后台补齐/剧种预热/弹幕取窗一起加速。
+        // 密集期结束后恢复用户档位（后台补齐完成时 invokeOnCompletion + 延时兜底双保险）。
+        // 开关关闭时上面已 return，这里不会执行 → 完全走用户配置，不受影响。
+        boostStartupConcurrency()
+
         // ① 缓存命中：带分集的剧单直接起播，零网络零等待。
         val cached = library.cachedStartupFeed()
         if (cached.isNotEmpty()) {
@@ -3407,7 +3442,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.awaitAll()
             }
+
+            // 电视 CPU 弱、JS 执行慢：首集与切剧池就绪后的空闲期，按顺序预热真人/漫剧/AI
+            // 三个剧种的首部（每个 home+1 detail，命中即存 VM 缓存）。这样用户第一次按左右键
+            // 切标签时几乎零等待。逐个预热而非并发，避免瞬间 6 个调用把 4 路 runtime 闸门占满、
+            // 反过来拖慢正在播放的弹幕取窗。整池留给真正切过去时后台补全。
+            delay(1_500L)
+            for (category in listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)) {
+                if (!isActive) break
+                runCatching { loadCategoryFirst(category) }
+            }
         }
+        // 冷启动密集期结束（正常完成 / 被取消 / 异常）：恢复用户并发档位。
+        // 连同 boostStartupConcurrency 的延时兜底，覆盖 feed 起播失败、补齐未启动的路径。
+        startupFillJob?.invokeOnCompletion { restoreStartupConcurrency() }
+    }
+
+    /**
+     * 第一层左右键切剧种：只取目标类型的**第一部**（最多 2 次调用：home + 1 detail），
+     * 让切标签按下后能尽快起播，不等整池。命中缓存则零等待。
+     *
+     * 与 [loadStartupCategory] 的分工：本方法负责「首部立即可播」，后者负责后台把整池补齐。
+     * 电视 CPU 弱、JS 默认 4 路并发，一次拉 9 个调用会排队成 3 批、按下后几秒无反应；
+     * 拆成首部 2 个调用后反馈从秒级降到一次 detail 的时间。
+     */
+    suspend fun loadCategoryFirst(category: StartupCategory): Series? = withContext(Dispatchers.IO) {
+        if (category == StartupCategory.RECOMMEND) {
+            return@withContext _startupCandidates.value.firstOrNull()
+        }
+        categoryPools[category]?.firstOrNull()?.let { return@withContext it }
+        val type = category.contentType ?: return@withContext null
+        val first = runCatching { repository.home(1, type).items }
+            .getOrDefault(emptyList())
+            .firstOrNull { it.id.isNotBlank() } ?: return@withContext null
+        val episodes = if (first.episodes.isNotEmpty()) {
+            first.episodes
+        } else {
+            runCatching { repository.detail(first.id).episodes }.getOrDefault(emptyList())
+        }
+        if (episodes.isEmpty()) return@withContext null
+        val filled = first.copy(episodes = episodes)
+        // 先放 1 部占位：既让首部立即可播，又让随后补整池时首部命中 detail 缓存不重复取。
+        categoryPools[category] = listOf(filled)
+        filled
     }
 
     /**
@@ -3423,7 +3500,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (category == StartupCategory.RECOMMEND) {
             return@withContext _startupCandidates.value
         }
-        categoryPools[category]?.let { if (it.isNotEmpty()) return@withContext it }
+        // 已有完整池（>1 部）直接命中；只有 1 部首部占位时继续补全，不能把它当完整池。
+        categoryPools[category]?.let { if (it.size > 1) return@withContext it }
         val type = category.contentType ?: return@withContext emptyList()
         val raw = runCatching { repository.home(1, type).items }
             .getOrDefault(emptyList())
@@ -3431,14 +3509,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .distinctBy { it.id }
             .take(STARTUP_CATEGORY_POOL_SIZE)
         if (raw.isEmpty()) return@withContext emptyList()
+        // 复用首部优先阶段已填好的分集，避免对第一部重复拉 detail。
+        val cachedFirst = categoryPools[category]?.firstOrNull()
         // 分类页不带分集：并发补 detail（与「接着看」同源），只保留拿到分集的剧。
         val filled = coroutineScope {
             raw.map { series ->
                 async(Dispatchers.IO) {
-                    val episodes = if (series.episodes.isNotEmpty()) {
-                        series.episodes
-                    } else {
-                        runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
+                    val episodes = when {
+                        cachedFirst != null && series.id == cachedFirst.id -> cachedFirst.episodes
+                        series.episodes.isNotEmpty() -> series.episodes
+                        else -> runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
                     }
                     if (episodes.isNotEmpty()) series.copy(episodes = episodes) else null
                 }
@@ -4295,6 +4375,12 @@ private const val STARTUP_PREFETCH_NEIGHBORS = 8
  * 取 8：够上下键连切一阵，又把切标签时的 detail 请求数控制在可接受范围。
  */
 private const val STARTUP_CATEGORY_POOL_SIZE = 8
+
+/**
+ * 冷启动临时 8 路并发的最长兜底时长。正常由后台补齐完成时恢复；本值是上限，
+ * 防止 feed 起播失败、补齐未启动导致 8 路残留。20s 足够覆盖一次冷启动密集期。
+ */
+private const val STARTUP_BOOST_MAX_MS = 20_000L
 
 /** 手机号区号循环列表：首项 +86 为默认，其余为常用国际区号。 */
 private val COUNTRY_CODES = listOf("+86", "+852", "+886", "+1", "+44", "+81", "+82")
