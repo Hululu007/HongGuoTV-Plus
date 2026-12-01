@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "4c2f925ed15fe9fabaf7029256e46695be775ae4",
-  "versionCode": 132,
-  "versionName": "0.0.132",
+  "sourceCommit": "17108c56c4cea1ff223e082406f8776feed5744d",
+  "versionCode": 133,
+  "versionName": "0.0.133",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.132",
+  "tag": "hongguotv-bate-v0.0.133",
   "apk": {
-    "name": "HongguoTV-0.0.132.apk",
+    "name": "HongguoTV-0.0.133.apk",
     "size": 5826448,
-    "sha256": "71378426dc4e1db138e3c8edaeed07addae05bf00f64fa21d4d4c1e92cd595f0",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.132/HongguoTV-0.0.132.apk"
+    "sha256": "946369dfc8bcd1c4ca14804fad0b47d9c81743cd131f97db6eea29c486f27774",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.133/HongguoTV-0.0.133.apk"
   },
-  "notes": "【播放与播放器】\n- perf: 切标签视频秒开——启动阶段批量预解析播放地址（对齐竞品 preload/v1）"
+  "notes": "【其他功能与问题修复】\n- perf: 预热缓存跨调用持久化 + 按 TV 场景收敛预热规模"
 }
