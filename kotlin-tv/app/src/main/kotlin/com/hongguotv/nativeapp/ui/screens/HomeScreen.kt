@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.matchParentSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
@@ -313,7 +312,7 @@ fun HomeScreen(
                                                 scope.launch {
                                                     suppressHeroScroll.value = true
                                                     repeat(12) {
-                                                        if (playFocus.tryRequestFocus()) break
+                                                        if (playFocus.tryRequestFocus()) return@repeat
                                                         withFrameNanos { }
                                                     }
                                                     // 多留两帧，确保 bringIntoView 请求已按「不滚动」处理完，
@@ -411,11 +410,11 @@ fun HomeScreen(
                         }
                         // 浏览层获焦：整块 Hero 亮起一圈静态金框，和海报卡片的焦点语言一致，
                         // 明确告诉用户「焦点落在主视觉上了」。进入按钮层后锚点失焦、金框消失，
-                        // 焦点反馈接力给按钮的流光框。matchParentSize 只覆盖不占布局，不参与焦点。
+                        // 焦点反馈接力给按钮的流光框。fillMaxSize 只覆盖不占布局，不参与焦点。
                         if (heroBrowseFocused) {
                             Box(
                                 Modifier
-                                    .matchParentSize()
+                                    .fillMaxSize()
                                     .border(d(2.5f), Gold.Core.copy(alpha = 0.9f), RoundedCornerShape(d(10)))
                                     .focusProperties { canFocus = false },
                             )

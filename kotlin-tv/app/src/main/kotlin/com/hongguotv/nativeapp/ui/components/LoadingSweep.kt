@@ -20,7 +20,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.drawRoundRect
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Rouge
 import com.hongguotv.nativeapp.ui.theme.d
@@ -125,10 +124,8 @@ fun DrawScope.drawFlowingGoldFrame(
                 Gold.Bright.copy(alpha = 0f),
                 Color.Transparent,
             ),
-            startX = x,
-            startY = 0f,
-            endX = x + band,
-            endY = bh,
+            start = Offset(x, 0f),
+            end = Offset(x + band, bh),
         ),
         topLeft = topLeft,
         size = box,

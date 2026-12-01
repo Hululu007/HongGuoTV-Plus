@@ -250,6 +250,8 @@ fun TvButton(
         animationSpec = infiniteRepeatable(tween(1900, easing = LinearEasing), RepeatMode.Restart),
         label = "hero-btn-flow-progress",
     )
+    // 金框描边宽度在 composable 上下文换算成 px：d() 是 @Composable，不能进 DrawScope lambda。
+    val heroStrokePx = with(LocalDensity.current) { d(2.4f).toPx() }
     val scale by animateFloatAsState(
         when {
             pressed -> 0.97f
@@ -303,7 +305,7 @@ fun TvButton(
                 drawContent()
                 drawFlowingGoldFrame(
                     progress = flowProgress,
-                    strokePx = d(2.4f).toPx(),
+                    strokePx = heroStrokePx,
                     cornerRadiusPx = size.height / 2f,
                 )
             } else Modifier)
