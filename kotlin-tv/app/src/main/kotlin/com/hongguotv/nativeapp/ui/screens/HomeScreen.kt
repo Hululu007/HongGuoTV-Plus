@@ -412,8 +412,8 @@ fun HomeScreen(
                             }
                         }
                         // 浏览层获焦：不再给整块 Hero 描大金框（太抢眼、盖过海报本身），
-                        // 改为只把右下角操作提示框成胶囊，并随呼吸明暗。两句对仗：
-                        // 「左右键 切换海报 · 确定键 进入操作」，一次把两个操作都讲清。
+                        // 改为只把右下角操作提示框成胶囊，并随呼吸明暗。极简对仗：
+                        // 「左右键 切换 · 确定键 进入」，不堆宾语、清爽不挡画面。
                         // 焦点进按钮层后锚点失焦、提示整条消失，反馈接力给按钮的流光框。
                         if (heroBrowseFocused) {
                             Row(
@@ -441,7 +441,7 @@ fun HomeScreen(
                                 )
                                 Spacer(Modifier.width(d(4)))
                                 Text(
-                                    "切换海报",
+                                    "切换",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = Gold.Bright.copy(alpha = pulse),
                                     fontWeight = FontWeight.Medium,
@@ -461,7 +461,7 @@ fun HomeScreen(
                                 )
                                 Spacer(Modifier.width(d(4)))
                                 Text(
-                                    "进入操作",
+                                    "进入",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = Gold.Bright.copy(alpha = pulse),
                                     fontWeight = FontWeight.Medium,
