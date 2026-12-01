@@ -114,6 +114,7 @@ import com.hongguotv.nativeapp.DanmakuView
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.ui.data.RemoteKey
 import com.hongguotv.nativeapp.ui.data.SettingsSnapshot
+import com.hongguotv.nativeapp.ui.data.StartupCategory
 import com.hongguotv.nativeapp.ui.theme.d
 import com.hongguotv.nativeapp.ui.theme.ui
 import kotlinx.coroutines.Job
@@ -135,6 +136,8 @@ fun PlayerScreen(
     startupIndex: Int = 0,
     /** 第一层上下键切剧：回调候选列表中的目标索引，由外层拉新剧分集后重建播放器。 */
     onSwitchSeries: (Int) -> Unit = {},
+    /** 第一层左右键切剧种：按类型加载带分集的候选池；返回空表示该类暂无内容。 */
+    onLoadCategory: suspend (StartupCategory) -> List<com.hongguotv.core.Series> = { emptyList() },
     /** 定时关闭：应用级状态与操作，面板在本页内联弹出。 */
     sleepState: com.hongguotv.nativeapp.ui.data.SleepTimerUiState = com.hongguotv.nativeapp.ui.data.SleepTimerUiState(),
     onSetSleep: (com.hongguotv.nativeapp.ui.data.SleepMode, Int, com.hongguotv.nativeapp.ui.data.SleepAction) -> Unit = { _, _, _ -> },
@@ -150,6 +153,15 @@ fun PlayerScreen(
     // 当前选中的候选序号：切剧不再重建 route，改在本会话内更新这个本地状态，
     // 导览进度条与集数显示随之变化（原来是从 route.startupIndex 传入、靠重建刷新）。
     var currentStartupIndex by remember { mutableIntStateOf(startupIndex) }
+    // 第一层当前剧种标签：推荐用 feed 的 startupCandidates，其余用 onLoadCategory 现拉的池。
+    var startupCategory by remember { mutableStateOf(StartupCategory.RECOMMEND) }
+    // 非推荐类的候选池；「推荐」标签下不适用（直接用外面的 startupCandidates）。
+    var categoryCandidates by remember { mutableStateOf<List<com.hongguotv.core.Series>>(emptyList()) }
+    // 当前生效的候选池：推荐跟随外层后台补齐的 startupCandidates，其余用现拉池。
+    val activeCandidates = if (startupCategory == StartupCategory.RECOMMEND) startupCandidates else categoryCandidates
+    // 切剧种进行中：加载 detail 时给个即时提示，避免连按左右键重复触发。
+    var categorySwitching by remember { mutableStateOf(false) }
+    val categoryScope = rememberCoroutineScope()
     // 进播放页直接出画面：控制层（进度条 + 底部选项）初始隐藏，不给「先闪一层 UI 再收起」的过程。
     // 遥控器按确定随时叫出来；此前是 true，开播瞬间会盖住画面底部一大块。
     var controlsVisible by remember { mutableStateOf(false) }
@@ -192,17 +204,61 @@ fun PlayerScreen(
         interaction++
     }
 
-    /** 第一层上下键切剧：在候选列表内循环，越过首尾回到另一端。 */
+    /** 第一层上下键切剧：在当前剧种候选池内循环，越过首尾回到另一端。 */
     fun switchStartupSeries(delta: Int) {
-        if (startupCandidates.isEmpty()) return
-        val next = (currentStartupIndex + delta + startupCandidates.size) % startupCandidates.size
+        if (activeCandidates.isEmpty()) return
+        val next = (currentStartupIndex + delta + activeCandidates.size) % activeCandidates.size
         if (next == currentStartupIndex) return
-        val target = startupCandidates[next]
+        val target = activeCandidates[next]
         if (target.episodes.isEmpty()) return
         // 会话内换剧：复用当前播放器与画面层，不重建 route/session，避免切换时黑屏闪一下。
         // 同时更新本地候选序号，导览进度条与「全 N 集」随之刷新。
         session.switchSeries(target, target.episodes)
         currentStartupIndex = next
+    }
+
+    /**
+     * 第一层左右键切剧种：切到目标类型后立即播该类型的第一部。
+     * 推荐类直接切回 feed 池；其他类走 [onLoadCategory] 拉带分集的池（VM 内有缓存）。
+     * 加载期间锁住 categorySwitching，连按左右键不会重复拉；失败只提示、不打断当前播放。
+     */
+    fun switchCategory(delta: Int) {
+        val categories = StartupCategory.entries
+        if (categories.size <= 1 || categorySwitching) return
+        val currentIdx = categories.indexOf(startupCategory)
+        val next = (currentIdx + delta + categories.size) % categories.size
+        if (next == currentIdx) return
+        val target = categories[next]
+        if (target == StartupCategory.RECOMMEND) {
+            // 回到推荐：用 feed 池第一部；池还没就绪就只切标签，等后台补齐再能切剧。
+            startupCategory = target
+            currentStartupIndex = 0
+            startupCandidates.firstOrNull()?.let { first ->
+                if (first.episodes.isNotEmpty()) session.switchSeries(first, first.episodes)
+            }
+            seekHint = "推荐"
+            hintToken++
+            return
+        }
+        categorySwitching = true
+        categoryScope.launch {
+            val pool = onLoadCategory(target)
+            if (pool.isNotEmpty()) {
+                categoryCandidates = pool
+                startupCategory = target
+                // 目标第一部若正是当前剧（switchSeries 会忽略同 ID），顺延到第二部保证有切换反馈。
+                val firstIndex = if (pool[0].id == session.series.id && pool.size > 1) 1 else 0
+                currentStartupIndex = firstIndex
+                val first = pool[firstIndex]
+                session.switchSeries(first, first.episodes)
+                seekHint = target.label
+                hintToken++
+            } else {
+                seekHint = "${target.label}暂无内容"
+                hintToken++
+            }
+            categorySwitching = false
+        }
     }
 
     /** 按用户配置分派遥控器动作。 */
@@ -379,7 +435,9 @@ fun PlayerScreen(
                             // 内联面板（弹幕/定时）打开时，方向键必须交给面板内的焦点控件，
                             // 否则会被这里当成快进消费，面板里左右调档就失灵了。
                             if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
-                            seek(-session.seekStepMillis, "快退 ${session.seekStepMillis / 1000} 秒")
+                            // 第一层：左右键切剧种标签；第二层：沿用快退。
+                            if (introLayer && startupCandidates.isNotEmpty()) switchCategory(-1)
+                            else seek(-session.seekStepMillis, "快退 ${session.seekStepMillis / 1000} 秒")
                             true
                         } else {
                             // 焦点还在控制层按钮间移动：重置自动收起计时，避免操作中途状态栏消失。
@@ -390,7 +448,8 @@ fun PlayerScreen(
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         if (!controlsVisible) {
                             if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
-                            seek(session.seekStepMillis, "快进 ${session.seekStepMillis / 1000} 秒")
+                            if (introLayer && startupCandidates.isNotEmpty()) switchCategory(1)
+                            else seek(session.seekStepMillis, "快进 ${session.seekStepMillis / 1000} 秒")
                             true
                         } else {
                             interaction++
@@ -649,6 +708,29 @@ fun PlayerScreen(
                         )
                     }
                     Spacer(Modifier.height(d(16)))
+                    // 剧种标签栏：左右键切换，选中的金色实心、其余描边。第一层专属。
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        StartupCategory.entries.forEach { cat ->
+                            val selected = cat == startupCategory
+                            Text(
+                                cat.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) Color(0xFF1A1206) else Paper.Secondary,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(d(99)))
+                                    .background(if (selected) Gold.Bright else Color(0x1AFFFFFF))
+                                    .border(
+                                        d(1),
+                                        if (selected) Gold.Bright else Color(0x33FFFFFF),
+                                        RoundedCornerShape(d(99)),
+                                    )
+                                    .padding(horizontal = d(12), vertical = d(5)),
+                            )
+                            Spacer(Modifier.width(d(8)))
+                        }
+                    }
+                    Spacer(Modifier.height(d(14)))
                     // 剧名：全站最大的字阶，收字距，最多两行。
                     Text(
                         session.series.title,
@@ -660,7 +742,7 @@ fun PlayerScreen(
                     Spacer(Modifier.height(d(14)))
                     // 元信息：全 N 集胭脂红胶囊 + 标签，缺项自动隐去，不留空档。
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        val episodeCount = startupCandidates.getOrNull(currentStartupIndex)?.episodes?.size ?: 0
+                        val episodeCount = activeCandidates.getOrNull(currentStartupIndex)?.episodes?.size ?: 0
                         if (episodeCount > 0) {
                             Text(
                                 "全 $episodeCount 集",
@@ -698,9 +780,9 @@ fun PlayerScreen(
                         )
                     }
                     // 候选导览：金色进度轨道 + 序号，比纯文字更直观。
-                    if (startupCandidates.size > 1) {
+                    if (activeCandidates.size > 1) {
                         Spacer(Modifier.height(d(26)))
-                        StartupProgressRail(startupCandidates.size, currentStartupIndex)
+                        StartupProgressRail(activeCandidates.size, currentStartupIndex)
                     }
                 }
 
@@ -715,14 +797,18 @@ fun PlayerScreen(
                         .padding(horizontal = d(22), vertical = d(14)),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    StartupKeyHint("◀ ▶", "切换剧种")
+                    Spacer(Modifier.width(d(16)))
+                    Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
+                    Spacer(Modifier.width(d(16)))
                     StartupKeyHint("▲ ▼", "切换剧目")
-                    Spacer(Modifier.width(d(18)))
+                    Spacer(Modifier.width(d(16)))
                     Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
-                    Spacer(Modifier.width(d(18)))
+                    Spacer(Modifier.width(d(16)))
                     StartupKeyHint("确定", "进入播放", accent = true)
-                    Spacer(Modifier.width(d(18)))
+                    Spacer(Modifier.width(d(16)))
                     Box(Modifier.width(d(1)).height(d(18)).background(Color(0x2EFFFFFF)))
-                    Spacer(Modifier.width(d(18)))
+                    Spacer(Modifier.width(d(16)))
                     StartupKeyHint("返回", "回到首页")
                 }
             }

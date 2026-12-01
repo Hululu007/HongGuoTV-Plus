@@ -96,6 +96,17 @@ import org.json.JSONObject
  * 全应用唯一的数据入口。网络与解析在 IO 线程完成，本地片单在主线程读写，
  * 页面只订阅不可变状态，避免旧实现里到处手动刷新 View 的碎片化逻辑。
  */
+/**
+ * 播放器第一层的剧种标签。左右键在这些标签间切换，切到哪类就播哪类第一部。
+ * [contentType] 为 null 表示「推荐」——直接复用 feed 的启动候选池，不走分类页。
+ */
+enum class StartupCategory(val label: String, val contentType: ContentType?) {
+    RECOMMEND("推荐", null),
+    SHORT("真人剧", ContentType.SHORT),
+    COMIC("漫剧", ContentType.COMIC),
+    AI("AI剧", ContentType.AI),
+}
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     val repository = ContentRepository()
@@ -151,6 +162,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _startupCandidates = MutableStateFlow<List<Series>>(emptyList())
     val startupCandidates: StateFlow<List<Series>> = _startupCandidates.asStateFlow()
     private var startupFillJob: Job? = null
+
+    /**
+     * 第一层左右键切剧种：按类型加载的候选池缓存。
+     * 推荐类直接复用 [_startupCandidates]（feed 自带分集）；真人/漫剧/AI 走 [repository.home]
+     * 拿剧单后用 [playbackDetail] 补分集，缓存起来，来回切标签不再重复拉 detail。
+     */
+    private val categoryPools = mutableMapOf<StartupCategory, List<Series>>()
 
     /**
      * 播放页是否可见。热更新在播放中不切换脚本：
@@ -3376,7 +3394,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val ranked = pool.values.take(STARTUP_TARGET_CANDIDATES)
             _startupCandidates.value = ranked
             library.cacheStartupFeed(fresh.values.take(STARTUP_TARGET_CANDIDATES).toList())
+
+            // 对齐竞品「切剧无解析」：候选池就绪后，把前 N 部的首集播放地址并行预取进
+            // HongguoJsStreamSource 的静态缓存。此刻首集已进播放器（本方法由
+            // notifyStartupPlaybackReady 触发），不再抢占起播门控；上下切剧时 stream()
+            // 直接命中缓存，省掉「签名网络取 model + 解析地址」那一段等待。
+            // 只预取首集、失败静默、受 isActive 约束，用户离开时随 startupFillJob 一起取消。
+            coroutineScope {
+                ranked.take(STARTUP_PREFETCH_NEIGHBORS).map { series ->
+                    async(Dispatchers.IO) {
+                        if (isActive) prefetchPlayback(series.id, series.episodes.firstOrNull())
+                    }
+                }.awaitAll()
+            }
         }
+    }
+
+    /**
+     * 第一层左右键切剧种：按类型拿候选池（每部都带分集，拿到即可起播）。
+     *
+     * - 推荐：直接用 feed 的 [startupCandidates]（已带分集），零网络。
+     * - 真人/漫剧/AI：走 [repository.home]（catalogPage，官方分类页）拿剧单。分类页不下发
+     *   分集 vid，所以对每部用 [playbackDetail] 补 episodes——与「接着看」同一套详情接口。
+     *   只取前 [STARTUP_CATEGORY_POOL_SIZE] 部，避免切一次标签就拉十几次 detail。
+     * 结果按类型缓存，来回切标签命中缓存即零网络；失败返回空由 UI 提示，不破坏当前播放。
+     */
+    suspend fun loadStartupCategory(category: StartupCategory): List<Series> = withContext(Dispatchers.IO) {
+        if (category == StartupCategory.RECOMMEND) {
+            return@withContext _startupCandidates.value
+        }
+        categoryPools[category]?.let { if (it.isNotEmpty()) return@withContext it }
+        val type = category.contentType ?: return@withContext emptyList()
+        val raw = runCatching { repository.home(1, type).items }
+            .getOrDefault(emptyList())
+            .filter { it.id.isNotBlank() }
+            .distinctBy { it.id }
+            .take(STARTUP_CATEGORY_POOL_SIZE)
+        if (raw.isEmpty()) return@withContext emptyList()
+        // 分类页不带分集：并发补 detail（与「接着看」同源），只保留拿到分集的剧。
+        val filled = coroutineScope {
+            raw.map { series ->
+                async(Dispatchers.IO) {
+                    val episodes = if (series.episodes.isNotEmpty()) {
+                        series.episodes
+                    } else {
+                        runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
+                    }
+                    if (episodes.isNotEmpty()) series.copy(episodes = episodes) else null
+                }
+            }.awaitAll().filterNotNull()
+        }
+        if (filled.isNotEmpty()) categoryPools[category] = filled
+        filled
+    }
+
+    /** 清空剧种候选池缓存：脚本热更新后剧 ID / 分集可能变，避免用到旧数据。 */
+    fun clearStartupCategoryPools() {
+        categoryPools.clear()
     }
 
     // ---- 画面 ----
@@ -4005,6 +4079,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 启动 feed 快照也是旧脚本拉的：剧 ID / 分集 vid 可能对新脚本失效，
         // 清掉，下次启动走实时拉取重建，避免拿旧 vid 起播失败。
         library.clearStartupFeed()
+        // 第一层剧种候选池同理，避免旧脚本的分集 vid 混进新脚本。
+        clearStartupCategoryPools()
     }
 
     /** 播放页可见性由路由驱动：播放中不切脚本，退出后补一次。 */
@@ -4206,6 +4282,19 @@ private const val STARTUP_FEED_PAGES = 5
 private const val STARTUP_TARGET_CANDIDATES = 12
 /** 首屏起播快照只取 1 部：feed 绝对优先，拿到即起播，其余由后台补齐，不占门控时间。 */
 private const val STARTUP_FIRST_PAGE_TAKE = 1
+/**
+ * 启动候选池就绪后，后台预取首集地址的数量（对齐竞品「切剧无解析」）。
+ * 把前 N 部的首集播放地址提前灌进 HongguoJsStreamSource 的静态缓存，
+ * 用户上下切剧时 stream() 直接命中缓存，不必现走「签名网络取 model + 地址」。
+ * 取 8：覆盖常见连切深度，又不至于让 8 路并发取流拖慢首帧后的主线程与网络。
+ */
+private const val STARTUP_PREFETCH_NEIGHBORS = 8
+
+/**
+ * 第一层按剧种切标签时，每类候选池最多准备多少部（每部都要补一次 detail 拿分集）。
+ * 取 8：够上下键连切一阵，又把切标签时的 detail 请求数控制在可接受范围。
+ */
+private const val STARTUP_CATEGORY_POOL_SIZE = 8
 
 /** 手机号区号循环列表：首项 +86 为默认，其余为常用国际区号。 */
 private val COUNTRY_CODES = listOf("+86", "+852", "+886", "+1", "+44", "+81", "+82")
