@@ -1805,6 +1805,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 真批量预解析播放地址（对齐竞品 multi_video_model/preload/v1）：把一批分集 vid
+     * 一次性交给脚本，走官方批量接口解析并写进 JS 侧 appVideoModels 缓存（长 TTL）。
+     * 这样切剧/切标签时 stream() -> resolveMedia -> oo() 命中缓存，零网络、无感解析。
+     *
+     * 失败静默：旧脚本没有 preloadVideos 导出时返回 legacy=true，调用方无需关心；
+     * 真正播放时若未命中缓存，仍走原来的现场解析路径，不影响可用性。
+     */
+    private suspend fun batchPreloadVideos(vids: List<String>) = withContext(Dispatchers.IO) {
+        if (vids.isEmpty()) return@withContext
+        val js = HongguoJsStore.getOrNull(getApplication(), repository.http) ?: return@withContext
+        // 预热是尽力而为：导出不存在（旧脚本）/网络失败都静默，不影响真正播放。
+        runCatching { js.call("preloadVideos", vids) }
+    }
+
     /** 预取首集播放地址 + 预热播放域名的 TLS；失败静默，真正播放时会再取一次。 */
     private fun prefetchPlayback(seriesId: String, episodeId: String?) {
         val episode = episodeId?.takeIf { it.isNotBlank() } ?: return
@@ -3435,8 +3450,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // notifyStartupPlaybackReady 触发），不再抢占起播门控；上下切剧时 stream()
             // 直接命中缓存，省掉「签名网络取 model + 解析地址」那一段等待。
             // 只预取首集、失败静默、受 isActive 约束，用户离开时随 startupFillJob 一起取消。
+            val neighbors = ranked.take(STARTUP_PREFETCH_NEIGHBORS)
+            // 先走真批量预解析（竞品 preload/v1）：一次请求把附近 N 部首集 vid 灌进 JS
+            // appVideoModels 长 TTL 缓存。旧脚本没有该导出时静默降级到下面的逐个 prefetch。
+            if (isActive) {
+                val batchVids = neighbors.mapNotNull { it.episodes.firstOrNull() }
+                    .filter { it.isNotBlank() }
+                batchPreloadVideos(batchVids)
+            }
             coroutineScope {
-                ranked.take(STARTUP_PREFETCH_NEIGHBORS).map { series ->
+                neighbors.map { series ->
                     async(Dispatchers.IO) {
                         if (isActive) prefetchPlayback(series.id, series.episodes.firstOrNull())
                     }
@@ -3448,10 +3471,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 切标签时几乎零等待。逐个预热而非并发，避免瞬间 6 个调用把 4 路 runtime 闸门占满、
             // 反过来拖慢正在播放的弹幕取窗。整池留给真正切过去时后台补全。
             delay(1_500L)
+            val categoryFirstVids = mutableListOf<String>()
             for (category in listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)) {
                 if (!isActive) break
-                runCatching { loadCategoryFirst(category) }
+                // 剧种首部不只要填 detail vid，还要把首集播放地址预热：否则用户按左右键
+                // 切到该标签时，switchSeries -> prepare -> stream() 会现场走一次 resolveMedia
+                // （JS 签名 + 网络取 model），电视上就是「标签秒切、视频等半天」。
+                // 这里先填 detail，循环后把三个首部 vid 一次性批量预解析进 JS 长 TTL 缓存。
+                val first = runCatching { loadCategoryFirst(category) }.getOrNull()
+                first?.episodes?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { categoryFirstVids.add(it) }
             }
+            // 三个剧种首部一次性批量预解析（对齐竞品 preload/v1）：切标签时命中缓存即播。
+            if (isActive && categoryFirstVids.isNotEmpty()) batchPreloadVideos(categoryFirstVids)
         }
         // 冷启动密集期结束（正常完成 / 被取消 / 异常）：恢复用户并发档位。
         // 连同 boostStartupConcurrency 的延时兜底，覆盖 feed 起播失败、补齐未启动的路径。
