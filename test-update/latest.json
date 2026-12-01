@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "ace1b30612799c9671aa0f0965e18d51e838308f",
-  "versionCode": 128,
-  "versionName": "0.0.128",
+  "sourceCommit": "4e8693312b273c1e47e424878240f9e80eb23570",
+  "versionCode": 129,
+  "versionName": "0.0.129",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.128",
+  "tag": "hongguotv-bate-v0.0.129",
   "apk": {
-    "name": "HongguoTV-0.0.128.apk",
+    "name": "HongguoTV-0.0.129.apk",
     "size": 5826448,
-    "sha256": "d66828e02781ae53d8dcab5cd45b6143c731ce8f1258e61d9c1c17e624d6c5fa",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.128/HongguoTV-0.0.128.apk"
+    "sha256": "82139c1b43dfdd49454680fcbf4ca6a2d69a5de448f9eb96b0f90270c09e29cb",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.129/HongguoTV-0.0.129.apk"
   },
-  "notes": "【其他功能与问题修复】\n- 修复首页片单海报铺满：用 BoxWithConstraints 实测宽度等分，与剧场同口径，消除第6张露边"
+  "notes": "【播放与播放器】\n- 流光金框只保留在立即播放：Hero 去掉收藏/详情的流光，详情页主播放按钮开启流光\n【其他功能与问题修复】\n- 首页Hero提示文案精简为极简对仗：左右键 切换 · 确定键 进入\n- 首页Hero提示文案改为对仗双操作：左右键切换海报 · 确定键进入操作\n- 首页Hero：去掉整幅大金框改为提示条胶囊边框，按钮层内左右移焦全程不滚动"
 }
