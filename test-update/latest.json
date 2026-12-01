@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "17108c56c4cea1ff223e082406f8776feed5744d",
-  "versionCode": 133,
-  "versionName": "0.0.133",
+  "sourceCommit": "e805666f5059536ee2ec0fe33f009afd52a17721",
+  "versionCode": 134,
+  "versionName": "0.0.134",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.133",
+  "tag": "hongguotv-bate-v0.0.134",
   "apk": {
-    "name": "HongguoTV-0.0.133.apk",
+    "name": "HongguoTV-0.0.134.apk",
     "size": 5826448,
-    "sha256": "946369dfc8bcd1c4ca14804fad0b47d9c81743cd131f97db6eea29c486f27774",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.133/HongguoTV-0.0.133.apk"
+    "sha256": "ff6f230be34a86dce14d372f540bf8adcdd01669229b76ce008705e565ed21ee",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.134/HongguoTV-0.0.134.apk"
   },
-  "notes": "【其他功能与问题修复】\n- perf: 预热缓存跨调用持久化 + 按 TV 场景收敛预热规模"
+  "notes": "【网络与接口】\n- perf: 切标签/连播体验优化 + 接口版本自动更新修复"
 }
