@@ -12,7 +12,9 @@ import java.security.MessageDigest
  *   output/main.br      脚本（HGJS 头 + AES-256-CBC 密文 + Brotli，解密解压后才是明文 JS）
  *
  * 下载链路与解密校验见 playback-js 的 JsScriptUpdater。
- * 线路实测（2026-11）：gh-proxy / ghfast / ghproxy.net / raw / jsDelivr 均可达；
+ * 线路实测（2026-11）：gh-proxy / ghfast / ghproxy.net / raw 均可达；
+ * jsDelivr 虽可达，但 @main 分支快照会长期缓存旧版（实测停在 v1.0.7），
+ * 因此只用于脚本字节下载的兜底，绝不参与清单竞速（见 [MANIFEST_ORDER]）。
  * api.github.com 匿名调用会 403（未认证限流 60 次/小时），只作最后兜底。
  */
 enum class ScriptTransport {
@@ -65,6 +67,16 @@ enum class ScriptChannel(
         /** 竞速顺序：国内可达性优先，API 放最后（匿名易 403）。 */
         val ORDER: List<ScriptChannel> =
             listOf(GH_PROXY, GHFAST, GHMIRROR, RAW, JSDELIVR, API)
+
+        /**
+         * 清单竞速专用线路：排除 JSDELIVR。
+         * index.json 决定版本号与两道摘要，必须实时；jsDelivr 的 @main 分支快照
+         * 会长期缓存旧版（实测稳定停在 v1.0.7），抢先返回会让 App 拿旧清单，
+         * 表现为「已是最新」从而不再更新，甚至把脚本拉回旧版。
+         * jsDelivr 仍留在 [ORDER] 里作为脚本字节下载的兜底，下载后有摘要校验兜底。
+         */
+        val MANIFEST_ORDER: List<ScriptChannel> =
+            listOf(GH_PROXY, GHFAST, GHMIRROR, RAW, API)
     }
 }
 

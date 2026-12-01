@@ -123,6 +123,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 
+/**
+ * 切剧种后「整池补全」相对首部起播的错峰延时。给视频的 resolveMedia（另一次 js.call）
+ * 先让路，避免 9 个 detail 和视频解析抢同一把 JS 并发闸门导致「视频跟不上」。
+ * 300ms 足够让首部取流进入闸门，又不至于让整池补全明显滞后。
+ */
+private const val CATEGORY_FILL_DELAY_MS = 300L
+
 @UnstableApi
 @Composable
 fun PlayerScreen(
@@ -152,7 +159,8 @@ fun PlayerScreen(
 ) {
     val context = LocalContext.current
     // 第一层：启动选剧模式。进入即自动播放当前剧，画面上只显示简洁的切剧提示 + 操作说明；
-    // 确定键进入第二层（完整控制层），不打断播放。手动点剧进来时直接是第二层，行为不变。
+    // 停留在本剧、本集播完自动连播下一集，不再定时退出。确定键进入第二层（完整控制层），
+    // 不打断播放。手动点剧进来时直接是第二层，行为不变。
     var introLayer by remember { mutableStateOf(startupCandidates.isNotEmpty()) }
     // 当前选中的候选序号：切剧不再重建 route，改在本会话内更新这个本地状态，
     // 导览进度条与集数显示随之变化（原来是从 route.startupIndex 传入、靠重建刷新）。
@@ -163,8 +171,11 @@ fun PlayerScreen(
     var categoryCandidates by remember { mutableStateOf<List<com.hongguotv.core.Series>>(emptyList()) }
     // 当前生效的候选池：推荐跟随外层后台补齐的 startupCandidates，其余用现拉池。
     val activeCandidates = if (startupCategory == StartupCategory.RECOMMEND) startupCandidates else categoryCandidates
-    // 切剧种进行中：加载 detail 时给个即时提示，避免连按左右键重复触发。
+    // 首部起播进行中：只覆盖「首部 home+detail+起播」这段（约两次 JS 调用），过后立即释放，
+    // 让连按标签永远跟手。整池补全不再占用此锁，避免慢剧种把标签卡死。
     var categorySwitching by remember { mutableStateOf(false) }
+    // 整池补全的代次：快速连切时，旧标签的后台补池结果必须作废，不能覆盖新标签的池。
+    var categoryFillToken by remember { mutableIntStateOf(0) }
     val categoryScope = rememberCoroutineScope()
     // 进播放页直接出画面：控制层（进度条 + 底部选项）初始隐藏，不给「先闪一层 UI 再收起」的过程。
     // 遥控器按确定随时叫出来；此前是 true，开播瞬间会盖住画面底部一大块。
@@ -232,16 +243,18 @@ fun PlayerScreen(
     /**
      * 第一层左右键切剧种：切到目标类型后立即播该类型的第一部。
      *
-     * 响应分三段，保证「按下就有反应」：
+     * 三段解耦，保证「标签跟手 + 视频优先 + 连按不卡」：
      *  ① 同步切标签高亮 + 提示（零延迟，标签栏瞬间响应遥控器）；
-     *  ② 首部优先：只拉 1 部（home + 1 detail），拿到立即切播，不等整池；
-     *  ③ 后台补全整池供上下键切剧，命中 VM 缓存时零网络。
-     * categorySwitching 覆盖②③的网络段，期间连按忽略，避免标签与画面不一致。
+     *  ② 首部优先：只拉 1 部（home + 1 detail），拿到立即切播。categorySwitching
+     *     只覆盖这段，过后立即释放——不再等整池，连按标签永远跟手；
+     *  ③ 整池补全放到独立后台协程，且延迟到首部视频起播之后，避免 9 个 detail
+     *     和视频的 resolveMedia 抢同一把 JS 并发闸门（这是「视频跟不上」的根因）。
+     *     用 categoryFillToken 作废旧标签的补池结果，防止快速连切串台。
      */
     fun switchCategory(delta: Int) {
         val categories = StartupCategory.entries
-        // 加载在途时连按直接忽略：此时若先切标签再 return，会出现「标签变了但剧没切」的不一致。
-        // 首部通常 1~2 次调用就返回，锁定期极短。
+        // 只在「首部起播」在途时忽略连按；这段通常 1~2 次 JS 调用，极短。
+        // 整池补全不在锁内，慢剧种（漫剧/AI）不会再把标签卡死。
         if (categories.size <= 1 || categorySwitching) return
         val currentIdx = categories.indexOf(startupCategory)
         val next = (currentIdx + delta + categories.size) % categories.size
@@ -253,32 +266,43 @@ fun PlayerScreen(
         currentStartupIndex = 0
         seekHint = target.label
         hintToken++
+        // 新一次切标签：作废之前所有后台补池任务。
+        val fillToken = ++categoryFillToken
 
         if (target == StartupCategory.RECOMMEND) {
             // 回到推荐：feed 池第一部就在内存里，零等待。
             startupCandidates.firstOrNull()?.let { first ->
-                if (first.episodes.isNotEmpty()) session.switchSeries(first, first.episodes)
+                if (first.episodes.isNotEmpty()) {
+                    categoryCandidates = listOf(first)
+                    session.switchSeries(first, first.episodes)
+                }
             }
             return
         }
         categorySwitching = true
         categoryScope.launch {
-            // ② 首部优先：命中缓存或只拉一次 detail，拿到即播。
+            // ② 首部优先：命中缓存或只拉一次 detail，拿到即播；随后立即释放锁。
             val first = onLoadCategoryFirst(target)
             if (first != null && first.episodes.isNotEmpty()) {
                 categoryCandidates = listOf(first)
                 // 首部若正是当前剧（switchSeries 会忽略同 ID），提示仍给出，避免用户以为没生效。
                 session.switchSeries(first, first.episodes)
             }
-            // ③ 后台补整池：VM 内有对象缓存，首部也复用了 detail 缓存，通常只补剩余几部。
-            val pool = onLoadCategory(target)
-            if (pool.isNotEmpty()) {
-                categoryCandidates = pool
-            } else if (first == null) {
+            // 首部起播已发出，立刻解锁——后面的整池补全绝不阻塞连按。
+            categorySwitching = false
+            if (first == null) {
                 seekHint = "${target.label}暂无内容"
                 hintToken++
             }
-            categorySwitching = false
+
+            // ③ 整池补全：错峰到首部视频起播之后，避免和 resolveMedia 抢 JS 闸门。
+            // 先给视频解析让路（resolveMedia 是另一次 js.call），再后台补齐供上下键切剧。
+            kotlinx.coroutines.delay(CATEGORY_FILL_DELAY_MS)
+            if (fillToken != categoryFillToken) return@launch   // 已被后续连切作废
+            val pool = onLoadCategory(target)
+            if (pool.isNotEmpty() && fillToken == categoryFillToken) {
+                categoryCandidates = pool
+            }
         }
     }
 
@@ -321,18 +345,8 @@ fun PlayerScreen(
         delay(5000)
         if (session.playing && !session.buffering && !episodesOpen && !danmakuOpen && !sleepOpen) controlsVisible = false
     }
-    // 启动选剧第一层：视频首帧真正渲染后 10 秒自动收起导览层，进入第二层纯播放（不弹控制层）。
-    // 以 (firstFrameGeneration, firstFrameReady) 为 key：切剧会让 generation 递增并暂时把 ready 归零，
-    // 新剧首帧到达后重新计时；期间用户按确定/上下键产生 interaction，也会取消本次自动收起，
-    // 不打断用户正在做的选剧操作。
-    LaunchedEffect(session.firstFrameGeneration, session.firstFrameReady, introLayer, interaction) {
-        if (!introLayer || !session.firstFrameReady || controlsVisible) return@LaunchedEffect
-        delay(10_000L)
-        if (introLayer && session.firstFrameReady && !controlsVisible) {
-            introLayer = false
-            interaction++
-        }
-    }
+    // 第一层不再自动倒计时进入第二层：停留在本剧，当前集播完后由 session 层的
+    // 自动连播（autoNext）无缝进入下一集。想进第二层由用户主动按确定键。
     LaunchedEffect(hintToken) {
         if (hintToken == 0) return@LaunchedEffect
         delay(hintDuration)

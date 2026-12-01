@@ -138,7 +138,9 @@ class JsScriptUpdater(
     // ------------------------------------------------------------------ 网络
 
     private suspend fun fetchManifest(): Pair<ScriptManifest, ScriptChannel> {
-        val tasks = ScriptChannel.ORDER.map { channel ->
+        // 清单必须用实时线路：jsDelivr 的 @main 快照会缓存旧版（实测停在 v1.0.7），
+        // 抢先返回会让版本比对拿到旧摘要，导致误判「已是最新」而不再更新。
+        val tasks = ScriptChannel.MANIFEST_ORDER.map { channel ->
             suspend {
                 val raw = requestText(channel, ScriptChannel.MANIFEST_PATH, MANIFEST_MAX_CHARS)
                 ScriptManifest.parse(raw) to channel

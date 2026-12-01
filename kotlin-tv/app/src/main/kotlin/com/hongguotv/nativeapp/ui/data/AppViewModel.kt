@@ -89,6 +89,7 @@ import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -162,6 +163,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _startupCandidates = MutableStateFlow<List<Series>>(emptyList())
     val startupCandidates: StateFlow<List<Series>> = _startupCandidates.asStateFlow()
     private var startupFillJob: Job? = null
+    /**
+     * 三个剧种（真人/漫剧/AI）首部的独立预热 Job。必须从 startupFillJob 拆出来：
+     * feed 刷新会 cancel 后者，若预热挂在它里面，用户一切标签就白预热了。
+     * 独立 Job 保证预热结果稳定落在 categoryPools + JS model 缓存里，供左右键切标签秒开。
+     */
+    private var categoryWarmJob: Job? = null
     /** 冷启动临时 8 路的兜底恢复 Job：feed 起播失败时后台补齐不会启动，靠它按时恢复。 */
     private var startupBoostRestoreJob: Job? = null
 
@@ -193,7 +200,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 推荐类直接复用 [_startupCandidates]（feed 自带分集）；真人/漫剧/AI 走 [repository.home]
      * 拿剧单后用 [playbackDetail] 补分集，缓存起来，来回切标签不再重复拉 detail。
      */
-    private val categoryPools = mutableMapOf<StartupCategory, List<Series>>()
+    private val categoryPools = ConcurrentHashMap<StartupCategory, List<Series>>()
 
     /**
      * 播放页是否可见。热更新在播放中不切换脚本：
@@ -3425,6 +3432,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 只触发一次；失败路径（无 seed / 用户已按返回放行）什么都不做。
      */
     fun notifyStartupPlaybackReady() {
+        // 三个剧种首部预热独立触发：不依赖 feed 刷新结果，也不被它 cancel。
+        // 用户随时可能按左右键切标签，预热必须稳定落缓存，否则就是冷 detail + 视频现场解析。
+        warmStartupCategories()
         val seed = startupBackfillSeed
         if (seed.isEmpty()) return
         startupBackfillSeed = emptyList()
@@ -3487,28 +3497,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.awaitAll()
             }
-
-            // 电视 CPU 弱、JS 执行慢：首集与切剧池就绪后的空闲期，按顺序预热真人/漫剧/AI
-            // 三个剧种的首部（每个 home+1 detail，命中即存 VM 缓存）。这样用户第一次按左右键
-            // 切标签时几乎零等待。逐个预热而非并发，避免瞬间 6 个调用把 4 路 runtime 闸门占满、
-            // 反过来拖慢正在播放的弹幕取窗。整池留给真正切过去时后台补全。
-            delay(1_500L)
-            val categoryFirstVids = mutableListOf<String>()
-            for (category in listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)) {
-                if (!isActive) break
-                // 剧种首部不只要填 detail vid，还要把首集播放地址预热：否则用户按左右键
-                // 切到该标签时，switchSeries -> prepare -> stream() 会现场走一次 resolveMedia
-                // （JS 签名 + 网络取 model），电视上就是「标签秒切、视频等半天」。
-                // 这里先填 detail，循环后把三个首部 vid 一次性批量预解析进 JS 长 TTL 缓存。
-                val first = runCatching { loadCategoryFirst(category) }.getOrNull()
-                first?.episodes?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { categoryFirstVids.add(it) }
-            }
-            // 三个剧种首部一次性批量预解析（preload/v1 接口）：切标签时命中缓存即播。
-            if (isActive && categoryFirstVids.isNotEmpty()) batchPreloadVideos(categoryFirstVids)
         }
         // 冷启动密集期结束（正常完成 / 被取消 / 异常）：恢复用户并发档位。
         // 连同 boostStartupConcurrency 的延时兜底，覆盖 feed 起播失败、补齐未启动的路径。
         startupFillJob?.invokeOnCompletion { restoreStartupConcurrency() }
+    }
+
+    /**
+     * 独立预热三个剧种（真人/漫剧/AI）首部：填 detail 到 categoryPools + 首集 vid 批量预解析进
+     * JS model 缓存。这样左右键切标签时 loadCategoryFirst 命中缓存、stream() 命中预热 model，
+     * 零现场签名取流。用独立 job 避免被 feed 刷新 cancel；逐个串行避免瞬间 6 个调用占满闸门。
+     */
+    private fun warmStartupCategories() {
+        categoryWarmJob?.cancel()
+        categoryWarmJob = viewModelScope.launch(Dispatchers.IO) {
+            // 首集已在播放（本 job 由 notifyStartupPlaybackReady 触发），只留很短让路窗口
+            // 给首帧资源释放；原 1.5s 太久，用户启动后立刻切真人剧时预热还没做完，
+            // 这正是「真人剧标签跟手但视频完全跟不上」的原因。缩短到 300ms 尽早完成预热。
+            delay(300L)
+            val categoryFirstVids = mutableListOf<String>()
+            for (category in listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)) {
+                if (!isActive) break
+                val first = runCatching { loadCategoryFirst(category) }.getOrNull()
+                first?.episodes?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { categoryFirstVids.add(it) }
+            }
+            if (isActive && categoryFirstVids.isNotEmpty()) batchPreloadVideos(categoryFirstVids)
+        }
     }
 
     /**
@@ -4162,7 +4176,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 新脚本已落盘：当前能切就立刻切，播放中则等退回主界面再切。 */
+    /** 新脚本已落盘：当前能切就立刻切，播放中则挂起，等下一集开始或退回主界面再切。 */
     private suspend fun applyInstalledScript() {
         if (playerVisible) {
             scriptSwitchPending = true
@@ -4225,6 +4239,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 换集时（下一集已开始取流）把挂起的新脚本切上。
+     *
+     * 用户在播放页连看时不会主动退出，若只靠 setPlayerVisible 兜底，脚本会一直挂起，
+     * 表现为「接口版本不自动更新」。换集是天然的切换窗口：新集的流已交给播放器，
+     * 切脚本只重建 JS 门面、清缓存、重拉首页，不碰 ExoPlayer，当前集不中断。
+     *
+     * 延迟 SCRIPT_SWITCH_EPISODE_DELAY_MS 让下一集 resolveMedia 先进入 JS 闸门、
+     * 首帧稳定后再切，避免切脚本的 loadHome 抢闸门拖慢换集。
+     * 用脚本切换开始时捕获的 token 防止「刚切完又来一次换集回调」重复切换。
+     */
+    fun flushPendingScriptOnEpisode() {
+        if (!scriptSwitchPending || scriptSwitching) return
+        viewModelScope.launch {
+            delay(SCRIPT_SWITCH_EPISODE_DELAY_MS)
+            // 这期间可能已退出播放页被 setPlayerVisible 切掉，或又在切别的：不再重复。
+            if (!scriptSwitchPending || scriptSwitching) return@launch
+            if (!playerVisible) {
+                // 已退出播放页：交给 setPlayerVisible 那条路径，避免两处竞态。
+                return@launch
+            }
+            scriptSwitchPending = false
+            switchToInstalledScript()
+        }
+    }
+
     // ---------------------------------------------------------------- 定时关闭
 
     /**
@@ -4272,6 +4312,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 播放器一集播完推进到下一集时调用：集数模式递减，到点则触发动作。 */
     fun onEpisodeEnded() {
+        // 换集窗口：把播放中挂起的新脚本切上（放在定时判断前，任何定时模式都触发）。
+        flushPendingScriptOnEpisode()
         if (!sleepTimer.active || _sleepState.value.mode != SleepMode.EPISODES) return
         if (sleepTimer.episodeEnded()) fireSleep()
         else _sleepState.update { it.copy(countdownText = sleepCountdownText()) }
@@ -4406,6 +4448,12 @@ private const val SCRIPT_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000L
 private const val MANUAL_SCRIPT_HINT_MS = 2_500L
 /** 新脚本就绪时等首屏收尾的上限；超时就直接切，不等首页。 */
 private const val SCRIPT_SWITCH_WAIT_MS = 20_000L
+/**
+ * 播放中挂起的新脚本，在换集后延迟多久切。给下一集的取流/首帧先让路：
+ * 切脚本会 reload 并重新 loadHome（又一次 JS 调用），太早会和下一集的 resolveMedia
+ * 抢同一把 JS 并发闸门，拖慢换集。800ms 足够下一集取流进闸门，又不至于让版本号久等。
+ */
+private const val SCRIPT_SWITCH_EPISODE_DELAY_MS = 800L
 
 /**
  * 启动播放候选：第 1 页只等 1 次运行时 + 网络即起播（约 2 部、都带分集）；

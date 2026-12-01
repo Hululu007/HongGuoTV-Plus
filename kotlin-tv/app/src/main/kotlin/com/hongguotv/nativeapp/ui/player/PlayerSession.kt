@@ -120,9 +120,8 @@ class PlayerSession(
     /**
      * 当前剧/集的首帧是否已真正渲染（由 onRenderedFirstFrame 置位，切集/换剧时归零）。
      * 与 [ready] 的区别：ready 语义是媒体 READY/接管完成，可能在备用层手动置位；
-     * 这里严格对应「屏幕上真的出画了」，供启动选剧层「首帧后 N 秒进入第二层」计时使用。
-     * 每次 prepare 递增 generation，UI 用 (generation, firstFrameReady) 做 key，
-     * 这样连按切剧时旧计时会被新的 generation 作废，不会把第一层提前收起。
+     * 这里严格对应「屏幕上真的出画了」。
+     * 每次 prepare 递增 generation 并归零，供首帧渲染的事件时序判断使用。
      */
     var firstFrameReady by mutableStateOf(false)
         private set
@@ -744,7 +743,7 @@ class PlayerSession(
         /** 接管后首帧出现：先收掉重叠期的旧层，再等 350ms 稳定窗，避免"画面已出却闪一下转圈"。 */
         override fun onRenderedFirstFrame() {
             if (released || owner !== player) return
-            // 首帧真正出画：供启动选剧层「首帧后 N 秒进入第二层」计时；接管换层时同样会回调。
+            // 首帧真正出画：记录渲染事实，与诊断事件同源；接管换层时同样会回调。
             firstFrameReady = true
             PlaybackDiagnostics.event("FIRST_FRAME_RENDERED", "main player rendered first frame", mapOf(
                 "episodeIndex" to index, "positionMs" to owner.currentPosition,
@@ -1171,8 +1170,7 @@ class PlayerSession(
     fun prepare(targetIndex: Int, startMs: Long, allowStandbyWait: Boolean = true) {
         if (released) return
         if (targetIndex !in episodes.indices) return
-        // 新一轮准备作废上一轮的首帧计时：UI 以 (firstFrameGeneration, firstFrameReady) 为 key，
-        // 递增 generation 让「首帧后 N 秒进入第二层」的旧计时随切集/切剧自动取消。
+        // 新一轮准备重置首帧状态：递增 generation、归零 ready，保证首帧事件与当前剧/集对应。
         firstFrameGeneration += 1
         firstFrameReady = false
         PlaybackDiagnostics.event("PREPARE_BEGIN", "prepare target=${targetIndex + 1}", mapOf(
