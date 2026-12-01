@@ -223,6 +223,11 @@ fun HomeScreen(
                               .height(d(452))
                               .onFocusChanged { focus ->
                                   heroFocused = focus.hasFocus
+                                  // 焦点真正离开 Hero 焦点组（如下移进片单）时，才恢复默认
+                                  // bringIntoView 滚动，让片单之间的焦点浏览照常滚动。
+                                  // 组内转移（浏览锚点→按钮、按钮→按钮）不会触发 hasFocus=false，
+                                  // 抑制状态因而持续覆盖整个 Hero 内导航，不再中途露边/滚动。
+                                  if (!focus.hasFocus) suppressHeroScroll.value = false
                                   // 焦点从「接着看」回到主视觉时，列表往往还停在 hero 被顶出屏幕的位置，
                                   // 聚焦元素只保证自身可见，hero 顶部仍在屏外。这里主动把首项拉回顶部。
                                   if (
@@ -307,8 +312,8 @@ fun HomeScreen(
                                             Key.Enter, Key.NumPadEnter, Key.DirectionCenter -> {
                                                 // 焦点从顶部锚点落到 Hero 底部按钮，requestFocus 默认的
                                                 // bringIntoView 会把按钮「带入视口」、连带把整块 Hero 向上推。
-                                                // Hero 本就完整显示，这次滚动纯属多余。跳转期间临时抑制
-                                                // 滚动（见 suppressHeroScroll），让焦点移动但画面纹丝不动。
+                                                // Hero 本就完整显示，这次滚动纯属多余。进入按钮层时开启
+                                                // 抑制（见 suppressHeroScroll），让焦点移动但画面纹丝不动。
                                                 // Crossfade 目标节点可能刚 attach；失败时等布局完成再重试。
                                                 scope.launch {
                                                     suppressHeroScroll.value = true
@@ -316,10 +321,10 @@ fun HomeScreen(
                                                         if (playFocus.tryRequestFocus()) return@repeat
                                                         withFrameNanos { }
                                                     }
-                                                    // 多留两帧，确保 bringIntoView 请求已按「不滚动」处理完，
-                                                    // 再恢复默认滚动行为，避免影响之后片单间的焦点浏览。
-                                                    repeat(2) { withFrameNanos { } }
-                                                    suppressHeroScroll.value = false
+                                                    // 抑制状态保持到焦点真正离开 Hero 焦点组为止：
+                                                    // 由外层 focusGroup 的 onFocusChanged 在失焦时清除。
+                                                    // 这样按钮之间左右移动（立即播放→加入收藏→详情）
+                                                    // 同样不触发 bringIntoView 滚动，Hero 画面始终不动。
                                                 }
                                                 true
                                             }
@@ -409,22 +414,23 @@ fun HomeScreen(
                                 )
                             }
                         }
-                        // 浏览层获焦：整块 Hero 亮起一圈静态金框，和海报卡片的焦点语言一致，
-                        // 明确告诉用户「焦点落在主视觉上了」。进入按钮层后锚点失焦、金框消失，
-                        // 焦点反馈接力给按钮的流光框。fillMaxSize 只覆盖不占布局，不参与焦点。
-                        if (heroBrowseFocused) {
-                            Box(
-                                Modifier
-                                    .fillMaxSize()
-                                    .border(d(2.5f), Gold.Core.copy(alpha = 0.9f), RoundedCornerShape(d(10)))
-                                    .focusProperties { canFocus = false },
-                            )
-                        }
+                        // 浏览层获焦：不再给整块 Hero 描大金框（太抢眼、盖过海报本身），
+                        // 改为只把右下角「按确定进入操作」提示条框成胶囊，并随呼吸明暗。
+                        // 焦点进按钮层后锚点失焦、提示整条消失，反馈接力给按钮的流光框。
                         if (heroBrowseFocused) {
                             Row(
                                 Modifier
                                     .align(Alignment.BottomEnd)
-                                    .padding(end = ui.gutter, bottom = d(22))
+                                    .padding(end = ui.gutter, bottom = d(20))
+                                    // 胶囊边框 + 微暗底，让提示在任何海报亮度下都读得清；
+                                    // 边框与文字共用呼吸相位 hintPulse，一起明暗而非各自闪。
+                                    .background(Color(0x990B0D12), RoundedCornerShape(99.dp))
+                                    .border(
+                                        d(1.5f),
+                                        Gold.Core.copy(alpha = (0.35f + 0.5f * hintPulse).coerceIn(0f, 1f)),
+                                        RoundedCornerShape(99.dp),
+                                    )
+                                    .padding(horizontal = d(16), vertical = d(9))
                                     .focusProperties { canFocus = false },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
