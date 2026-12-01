@@ -136,6 +136,8 @@ fun PlayerScreen(
     startupIndex: Int = 0,
     /** 第一层上下键切剧：回调候选列表中的目标索引，由外层拉新剧分集后重建播放器。 */
     onSwitchSeries: (Int) -> Unit = {},
+    /** 切剧后滚动预热附近剧首集（每次播放预解析附近一批，越切越有缓存）。 */
+    onPreloadNeighbors: (List<com.hongguotv.core.Series>) -> Unit = {},
     /** 第一层左右键切剧种：按类型加载带分集的候选池；返回空表示该类暂无内容。 */
     onLoadCategory: suspend (StartupCategory) -> List<com.hongguotv.core.Series> = { emptyList() },
     /** 切剧种时优先取首部（最多 2 次调用），命中即播，避免等整池导致按下几秒无反应。 */
@@ -217,6 +219,14 @@ fun PlayerScreen(
         // 同时更新本地候选序号，导览进度条与「全 N 集」随之刷新。
         session.switchSeries(target, target.episodes)
         currentStartupIndex = next
+        // 滚动预热附近剧首集：TV 遥控器连切深度浅，取 6 部，够覆盖连切又不拖慢启动。
+        // fire-and-forget 不阻塞切剧，
+        // 已在 JS 缓存里的 vid 由脚本侧 h() 等价逻辑跳过，重复调用零网络。
+        val window = 6
+        val neighbors = (1..window).mapNotNull { off ->
+            activeCandidates.getOrNull((next + off) % activeCandidates.size)
+        }
+        onPreloadNeighbors(neighbors)
     }
 
     /**

@@ -1806,7 +1806,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 真批量预解析播放地址（对齐竞品 multi_video_model/preload/v1）：把一批分集 vid
+     * 真批量预解析播放地址（走 multi_video_model/preload/v1 接口）：把一批分集 vid
      * 一次性交给脚本，走官方批量接口解析并写进 JS 侧 appVideoModels 缓存（长 TTL）。
      * 这样切剧/切标签时 stream() -> resolveMedia -> oo() 命中缓存，零网络、无感解析。
      *
@@ -1818,6 +1818,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val js = HongguoJsStore.getOrNull(getApplication(), repository.http) ?: return@withContext
         // 预热是尽力而为：导出不存在（旧脚本）/网络失败都静默，不影响真正播放。
         runCatching { js.call("preloadVideos", vids) }
+    }
+
+    /**
+     * 切剧时滚动预热「附近剧」的首集（TV 遥控器连切深度浅，取 6 部）。
+     * 由播放器切剧回调触发、fire-and-forget，不阻塞切剧本身；失败静默。
+     */
+    fun preloadNeighborSeries(series: List<com.hongguotv.core.Series>) {
+        if (series.isEmpty()) return
+        val vids = series.mapNotNull { it.episodes.firstOrNull()?.takeIf { v -> v.isNotBlank() } }.distinct()
+        if (vids.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) { runCatching { batchPreloadVideos(vids) } }
     }
 
     /** 预取首集播放地址 + 预热播放域名的 TLS；失败静默，真正播放时会再取一次。 */
@@ -3445,18 +3456,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _startupCandidates.value = ranked
             library.cacheStartupFeed(fresh.values.take(STARTUP_TARGET_CANDIDATES).toList())
 
-            // 对齐竞品「切剧无解析」：候选池就绪后，把前 N 部的首集播放地址并行预取进
+            // 切剧无解析：候选池就绪后，把前 N 部的首集播放地址并行预取进
             // HongguoJsStreamSource 的静态缓存。此刻首集已进播放器（本方法由
             // notifyStartupPlaybackReady 触发），不再抢占起播门控；上下切剧时 stream()
             // 直接命中缓存，省掉「签名网络取 model + 解析地址」那一段等待。
             // 只预取首集、失败静默、受 isActive 约束，用户离开时随 startupFillJob 一起取消。
             val neighbors = ranked.take(STARTUP_PREFETCH_NEIGHBORS)
-            // 先走真批量预解析（竞品 preload/v1）：一次请求把附近 N 部首集 vid 灌进 JS
-            // appVideoModels 长 TTL 缓存。旧脚本没有该导出时静默降级到下面的逐个 prefetch。
+            // 先走真批量预解析（preload/v1 接口）：一次请求把 vid 灌进 JS model 缓存。
+            // 关键：缓存是跨 js.call 持久的（脚本侧 host.cache 桥），预热结果这次真的能活到
+            // 下一次 resolveMedia。composition 分两块：
+            //  ① 当前正在播的首部剧「前 N 集」——解决「下一集也要加载好久」（连播命中缓存）；
+            //  ② 其余邻剧首集——解决上下切剧秒开。
+            // 总数不超过缓存上限，失败静默，旧脚本无导出时降级到下面的逐个 prefetch。
             if (isActive) {
-                val batchVids = neighbors.mapNotNull { it.episodes.firstOrNull() }
-                    .filter { it.isNotBlank() }
-                batchPreloadVideos(batchVids)
+                val batchVids = LinkedHashSet<String>()
+                // ① 首部剧前 N 集（下一集预热）
+                ranked.firstOrNull()?.episodes?.take(STARTUP_SAME_SERIES_PRELOAD)
+                    ?.filter { it.isNotBlank() }?.let { batchVids.addAll(it) }
+                // ② 邻剧首集，凑到缓存上限
+                for (series in neighbors) {
+                    if (batchVids.size >= STARTUP_MODEL_CACHE_LIMIT) break
+                    series.episodes.firstOrNull()?.takeIf { it.isNotBlank() }?.let { batchVids.add(it) }
+                }
+                batchPreloadVideos(batchVids.toList())
             }
             coroutineScope {
                 neighbors.map { series ->
@@ -3481,7 +3503,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val first = runCatching { loadCategoryFirst(category) }.getOrNull()
                 first?.episodes?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { categoryFirstVids.add(it) }
             }
-            // 三个剧种首部一次性批量预解析（对齐竞品 preload/v1）：切标签时命中缓存即播。
+            // 三个剧种首部一次性批量预解析（preload/v1 接口）：切标签时命中缓存即播。
             if (isActive && categoryFirstVids.isNotEmpty()) batchPreloadVideos(categoryFirstVids)
         }
         // 冷启动密集期结束（正常完成 / 被取消 / 异常）：恢复用户并发档位。
@@ -4394,12 +4416,21 @@ private const val STARTUP_TARGET_CANDIDATES = 12
 /** 首屏起播快照只取 1 部：feed 绝对优先，拿到即起播，其余由后台补齐，不占门控时间。 */
 private const val STARTUP_FIRST_PAGE_TAKE = 1
 /**
- * 启动候选池就绪后，后台预取首集地址的数量（对齐竞品「切剧无解析」）。
+ * 启动候选池就绪后，后台预取首集地址的数量。
  * 把前 N 部的首集播放地址提前灌进 HongguoJsStreamSource 的静态缓存，
  * 用户上下切剧时 stream() 直接命中缓存，不必现走「签名网络取 model + 地址」。
- * 取 8：覆盖常见连切深度，又不至于让 8 路并发取流拖慢首帧后的主线程与网络。
+ * 取 8：TV 用遥控器上下键连切深度浅，8 部已覆盖一屏多轮切换；取太多只会拖慢启动填充。
+ * 真正让切剧变快的是 JS 侧跨调用缓存持久化（预热结果能活到下一次播放），不是把数量堆大。
  */
 private const val STARTUP_PREFETCH_NEIGHBORS = 8
+/**
+ * 当前播放剧「前 N 集」的批量预热数量，解决「下一集也要加载好久」。
+ * 与邻剧首集、剧种首部共用一个 model 缓存；取前若干集覆盖连播深度。
+ * TV 连播是主场景，保留 4 集（规模不大，且直接对应「下一集慢」）。
+ */
+private const val STARTUP_SAME_SERIES_PRELOAD = 4
+/** JS 侧跨调用 model 缓存上限（appVideoModels 16 条 LRU）。预热总数不超过它，避免相互淘汰。 */
+private const val STARTUP_MODEL_CACHE_LIMIT = 16
 
 /**
  * 第一层按剧种切标签时，每类候选池最多准备多少部（每部都要补一次 detail 拿分集）。

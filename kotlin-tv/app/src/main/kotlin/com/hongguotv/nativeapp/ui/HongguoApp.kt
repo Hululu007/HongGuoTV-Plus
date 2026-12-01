@@ -720,6 +720,8 @@ private fun PlayerRoute(
         startupCandidates = effectiveCandidates,
         startupIndex = route.startupIndex,
         onSwitchSeries = onSwitchSeries,
+        // 切剧后滚动预热附近剧首集：每次播放预解析附近一批，越切越有缓存。
+        onPreloadNeighbors = vm::preloadNeighborSeries,
         // 第一层左右键切剧种：首部优先立即播，其余后台补全（VM 内缓存，来回切零网络）。
         onLoadCategory = { cat -> vm.loadStartupCategory(cat) },
         onLoadCategoryFirst = { cat -> vm.loadCategoryFirst(cat) },
