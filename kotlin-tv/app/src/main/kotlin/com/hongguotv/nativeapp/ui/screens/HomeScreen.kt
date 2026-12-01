@@ -18,6 +18,7 @@ import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -539,34 +540,42 @@ private fun ShelfBlock(
                 }
             }
         } else {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = ui.gutter),
-                horizontalArrangement = Arrangement.spacedBy(d(16)),
-            ) {
-                itemsIndexed(shelf.entries, key = { _, entry -> entry.series.id }) { index, entry ->
-                    PosterCard(
-                        series = entry.series,
-                        onClick = { onDetail(entry.series) },
-                        subtitle = entry.label,
-                        progress = entry.progress,
-                        rank = entry.rank,
-                        width = shelfCardWidth(posterColumns),
-                        focusRequester = if (index == 0) firstFocus else null,
-                        upFocus = upFocus,
-                    )
+            // 用父容器实测宽度等分，而不是 Configuration 的 screenWidthDp：
+            // 后者是取整的整数 dp，与经过 scale 缩放的 gutter/gap 混算会有小数误差，
+            // 表现为「本该铺满 5 张，第 6 张却露一条」。剧场页的 Grid 走的是实测宽度，
+            // 这里对齐同一口径，任何屏幕都刚好铺满、不多露。
+            BoxWithConstraints {
+                val cardWidth = shelfCardWidth(posterColumns, maxWidth)
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = ui.gutter),
+                    horizontalArrangement = Arrangement.spacedBy(d(16)),
+                ) {
+                    itemsIndexed(shelf.entries, key = { _, entry -> entry.series.id }) { index, entry ->
+                        PosterCard(
+                            series = entry.series,
+                            onClick = { onDetail(entry.series) },
+                            subtitle = entry.label,
+                            progress = entry.progress,
+                            rank = entry.rank,
+                            width = cardWidth,
+                            focusRequester = if (index == 0) firstFocus else null,
+                            upFocus = upFocus,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-/** 按「每行几部」换算卡片宽度，按屏幕宽度等分铺满（与剧场页一致）。
+/** 按「每行几部」把父容器实测宽度等分铺满（与剧场页 GridCells.Fixed 同口径）。
+ *  [availableWidth] 必须传 BoxWithConstraints 的 maxWidth 实测值，不能用 screenWidthDp
+ *  （后者是取整整数，与缩放后的 gutter/gap 混算会漏出下一条海报）。
  *  自动（0）跟随屏幕：compact 屏 5 列、大屏 6 列；手动沿用所选 3~8 列。 */
 @Composable
 @androidx.compose.runtime.ReadOnlyComposable
-private fun shelfCardWidth(columns: Int): androidx.compose.ui.unit.Dp {
+private fun shelfCardWidth(columns: Int, availableWidth: androidx.compose.ui.unit.Dp): androidx.compose.ui.unit.Dp {
     val effective = if (columns in 3..8) columns else if (ui.compact) 5 else 6
-    val screen = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
     val gap = d(16)
-    return (screen - ui.gutter * 2 - gap * (effective - 1)) / effective
+    return (availableWidth - ui.gutter * 2 - gap * (effective - 1)) / effective
 }
