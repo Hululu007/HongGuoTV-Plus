@@ -35,9 +35,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -415,7 +412,8 @@ fun HomeScreen(
                             }
                         }
                         // 浏览层获焦：不再给整块 Hero 描大金框（太抢眼、盖过海报本身），
-                        // 改为只把右下角「按确定进入操作」提示条框成胶囊，并随呼吸明暗。
+                        // 改为只把右下角操作提示框成胶囊，并随呼吸明暗。两句对仗：
+                        // 「左右键 切换海报 · 确定键 进入操作」，一次把两个操作都讲清。
                         // 焦点进按钮层后锚点失焦、提示整条消失，反馈接力给按钮的流光框。
                         if (heroBrowseFocused) {
                             Row(
@@ -434,17 +432,38 @@ fun HomeScreen(
                                     .focusProperties { canFocus = false },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(
-                                    Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    tint = Gold.Bright.copy(alpha = hintPulse),
-                                    modifier = Modifier.size(d(15)),
-                                )
-                                Spacer(Modifier.width(d(6)))
+                                val pulse = hintPulse
                                 Text(
-                                    "按确定进入操作",
+                                    "左右键",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Gold.Bright.copy(alpha = hintPulse),
+                                    color = Gold.Bright.copy(alpha = pulse),
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Spacer(Modifier.width(d(4)))
+                                Text(
+                                    "切换海报",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Gold.Bright.copy(alpha = pulse),
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Spacer(Modifier.width(d(12)))
+                                Text(
+                                    "·",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Gold.Core.copy(alpha = (0.35f + 0.4f * pulse).coerceIn(0f, 1f)),
+                                )
+                                Spacer(Modifier.width(d(12)))
+                                Text(
+                                    "确定键",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Gold.Bright.copy(alpha = pulse),
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Spacer(Modifier.width(d(4)))
+                                Text(
+                                    "进入操作",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Gold.Bright.copy(alpha = pulse),
                                     fontWeight = FontWeight.Medium,
                                 )
                             }
