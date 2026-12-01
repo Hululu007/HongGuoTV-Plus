@@ -42,12 +42,7 @@ class HongguoJsStreamSource(
         val data = JSONObject(result.data ?: "{}")
         val url = data.optString("url").trim()
         if (url.isEmpty()) throw IOException("脚本未返回播放地址")
-        // 线上脚本 resolveMedia 的出口字段是 decryptionKey（hex 串），不是 key。
-        // 读错字段会让 key 恒为 null，加密流被当成明文 mp4 解析，表现为 JS 取流成功、
-        // ExoPlayer 初始化正常却一直没有首帧（一直在缓冲）。兼容旧脚本可能返回的 key。
-        val keyRaw = data.optString("decryptionKey").trim()
-            .ifEmpty { data.optString("key").trim() }
-        val key = keyRaw.takeIf { it.isNotEmpty() }?.let { decodeKey(it) }
+        val key = data.optString("key").trim().takeIf { it.isNotEmpty() }?.let { decodeKey(it) }
         val quality = data.optInt("quality")
         val info = StreamInfo(
             url = url,
