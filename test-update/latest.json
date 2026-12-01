@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "c02ddfa8882bf3ca2835c645ba40dcbbd6da1088",
-  "versionCode": 130,
-  "versionName": "0.0.130",
+  "sourceCommit": "76e5eac36efb782f76a28863d5b05812b9eeb89c",
+  "versionCode": 131,
+  "versionName": "0.0.131",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.130",
+  "tag": "hongguotv-bate-v0.0.131",
   "apk": {
-    "name": "HongguoTV-0.0.130.apk",
+    "name": "HongguoTV-0.0.131.apk",
     "size": 5826448,
-    "sha256": "1d1d60cf275ff608c74d374b78ddda78afc5ac06b2f3821f8511bd81c687c8ad",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.130/HongguoTV-0.0.130.apk"
+    "sha256": "8a23b1a577e72443d91b0835aebafaa9e78619d0afcdd9ef2fde569902a4306b",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.131/HongguoTV-0.0.131.apk"
   },
-  "notes": "【播放与播放器】\n- feat: 播放器第一层加入左右键切换剧种标签（推荐/真人/漫剧/AI剧）"
+  "notes": "【其他功能与问题修复】\n- perf: 启动/切标签提速与弹幕连续性优化"
 }
