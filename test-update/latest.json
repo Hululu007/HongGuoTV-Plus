@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "6c5a4b52523269b42e688fa6294cac90ffc9ac7a",
-  "versionCode": 127,
-  "versionName": "0.0.127",
+  "sourceCommit": "ace1b30612799c9671aa0f0965e18d51e838308f",
+  "versionCode": 128,
+  "versionName": "0.0.128",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.127",
+  "tag": "hongguotv-bate-v0.0.128",
   "apk": {
-    "name": "HongguoTV-0.0.127.apk",
+    "name": "HongguoTV-0.0.128.apk",
     "size": 5826448,
-    "sha256": "9e673704ce97bf259044eaf8afe49f30a909ab77bcee13e43f48cac99299a5d2",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.127/HongguoTV-0.0.127.apk"
+    "sha256": "d66828e02781ae53d8dcab5cd45b6143c731ce8f1258e61d9c1c17e624d6c5fa",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.128/HongguoTV-0.0.128.apk"
   },
-  "notes": "【播放与播放器】\n- 优化播放启动与列表反馈：feed切剧防闪/十秒进二层、云同步状态保持、演员榜焦点崩溃、标签切换流光提示\n【焦点与遥控器】\n- 优化首页 Hero 焦点体验：浏览层金框与确定提示、按钮层流光金框跟随焦点、确定进入不滚动\n【其他功能与问题修复】\n- 修复 Hero 改动在 CI 上的编译错误：Composable 越界调用、Gradient/import/循环语法\n- 首页片单优化：去掉查看全部按钮 + 自动列数按屏幕铺满\n- 修复取消预约后复活：拉全量分页校验 + 墓碑24h宽限期 + 重新预约识别"
+  "notes": "【其他功能与问题修复】\n- 修复首页片单海报铺满：用 BoxWithConstraints 实测宽度等分，与剧场同口径，消除第6张露边"
 }
