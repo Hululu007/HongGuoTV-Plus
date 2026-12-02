@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "3d8739ccfea32c4c9704bf8b7706b975f1359fdf",
-  "versionCode": 137,
-  "versionName": "0.0.137",
+  "sourceCommit": "34ea9a9659ab963cdbc87c1a333e4fce91a3e36e",
+  "versionCode": 138,
+  "versionName": "0.0.138",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.137",
+  "tag": "hongguotv-bate-v0.0.138",
   "apk": {
-    "name": "HongguoTV-0.0.137.apk",
+    "name": "HongguoTV-0.0.138.apk",
     "size": 5859248,
-    "sha256": "2c5312d26da498f49b3e554f0bfe0d682263633cc13a9a5dde0c38c7cf8f9903",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.137/HongguoTV-0.0.137.apk"
+    "sha256": "36f39acdc2d1e282fdb2fef378e5fcd67e7714e4575acf819b24ee339c971673",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.138/HongguoTV-0.0.138.apk"
   },
-  "notes": "【焦点与遥控器】\n- docs: README官网风重写+特色功能板块(CI注入标记修复) | feat: 导航直达项统一样式+应用列表补全(LEANBACK/包可见) | 首页可隐藏且焦点兜底 | 次序面板动效与焦点边界\n【其他功能与问题修复】\n- fix: 移除多余的 animateItem 顶层 import，修复 CI 编译失败（保留动效，animateItem 为 LazyItemScope 成员扩展无需 import）"
+  "notes": "【焦点与遥控器】\n- fix: 焦点 exit 守卫改用 Compose 1.8 稳定 API onExit\n- fix: 次序调到顶/底后焦点外逃到顶栏 - 内容区加 exit 边界守卫\n- feat: 恢复设置页切换动画(纯绘制层,不碰布局与焦点)\n- fix: 修复布局页焦点切换闪退(Place was called on a node placed already)"
 }
