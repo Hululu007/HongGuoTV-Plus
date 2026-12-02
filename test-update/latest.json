@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "1d6723226a236f1da1ec1307c91eb6cbbffd7ad7",
-  "versionCode": 135,
-  "versionName": "0.0.135",
+  "sourceCommit": "c62b74c3baf0225cd98168c125b37725ca3bda44",
+  "versionCode": 136,
+  "versionName": "0.0.136",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.135",
+  "tag": "hongguotv-bate-v0.0.136",
   "apk": {
-    "name": "HongguoTV-0.0.135.apk",
-    "size": 5842832,
-    "sha256": "4d2ef452a78b55db19e0177a642815030b6ddd8c298e38cd60e36bb4b79e6f04",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.135/HongguoTV-0.0.135.apk"
+    "name": "HongguoTV-0.0.136.apk",
+    "size": 5859216,
+    "sha256": "8fce68089145ddb7a022c738053609ae2ac883675b3c036563baa25d260e61ec",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.136/HongguoTV-0.0.136.apk"
   },
-  "notes": "【其他功能与问题修复】\n- fix: 覆盖安装重启修复+第一层均衡选剧与预取+连播进第二层\n- Revert \"fix: 回退启动预热抢跑，修复 0.0.134 首集取流/feed 卡死\"\n- fix: 回退启动预热抢跑，修复 0.0.134 首集取流/feed 卡死"
+  "notes": "【界面与交互】\n- feat: 布局分区(导航次序/显隐/直达)+首页信标可配推荐放映/链路状态+Logo选中旋转与辉光呼吸"
 }
