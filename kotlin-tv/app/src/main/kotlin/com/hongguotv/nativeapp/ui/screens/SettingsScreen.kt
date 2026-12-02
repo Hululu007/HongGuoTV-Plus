@@ -62,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -226,6 +227,15 @@ fun SettingsScreen(
                 // 内容区自成焦点组：切换分类时旧行被移除，focusRestorer 会把焦点
                 // 收回到组内仍存在的项，避免「换一栏后光标消失」。
                 .focusRequester(contentFocus)
+                // 焦点锁在内容区：上下方向走到顶/底时不再外逃到顶栏导航。
+                // 只在"离开本组"时拦截 Up/Down，组内(次序↔显隐)的正常上下移动、
+                // 以及左右切分类都不受影响，也不吞任何按键事件。
+                .focusProperties { exit = { dir ->
+                    when (dir) {
+                        FocusDirection.Up, FocusDirection.Down -> FocusRequester.Cancel
+                        else -> FocusRequester.Default
+                    }
+                } }
                 .focusGroup()
                 .focusRestorer()
                 // 分类切换淡入：纯绘制层，不参与布局与焦点几何。
