@@ -229,8 +229,11 @@ fun SettingsScreen(
             val id = shortcutFocusId
             // 优先落到指定直达项；没有指定或 attach 失败时退回添加按钮，再退回内容区锚点。
             var ok = false
-            if (id != null) ok = runCatching { shortcutRequesters[id]?.requestFocus() }.getOrDefault(false)
-            if (!ok) ok = runCatching { shortcutReturnFocus.requestFocus() }.getOrDefault(false)
+            if (id != null) {
+                val req = shortcutRequesters[id]
+                if (req != null) ok = runCatching { req.requestFocus() }.isSuccess
+            }
+            if (!ok) ok = runCatching { shortcutReturnFocus.requestFocus() }.isSuccess
             if (!ok) runCatching { contentFocus.requestFocus() }
             shortcutFocusId = null
         }
