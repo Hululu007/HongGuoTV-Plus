@@ -977,17 +977,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                 else -> Tab.entries.firstOrNull { it.name == key }?.label ?: key
             } + if (hidden) " · 隐藏" else ""
             val grabbed = grabbedKey == key
-            // 三态：抓起中=红、聚焦待命=金、普通=暗。金表示「可抓起」，红表示「正在抓」。
+            // 三态：聚焦待命=红框+默认底(与其它设置项同步)，抓起中=红底红框，普通=暗。
+            // 金色只作小提示点缀，不铺大面积。
             val rowInteraction = remember { MutableInteractionSource() }
             val rowFocused by rowInteraction.collectIsFocusedAsState()
             val accent = when {
                 grabbed -> Rouge.Bright
-                rowFocused -> Gold.Bright
+                rowFocused -> Rouge.Bright
                 else -> Color.Transparent
             }
             val rowBg = when {
                 grabbed -> Color(0x26F2415A)
-                rowFocused -> Color(0x18E7BE7C)
+                rowFocused -> Color(0x14FFFFFF)
                 else -> Color(0x08FFFFFF)
             }
             val requester = orderRequesters.getOrPut(index) { FocusRequester() }
@@ -1038,7 +1039,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                         .background(
                             when {
                                 grabbed -> Color(0x40F2415A)
-                                rowFocused -> Color(0x40E7BE7C)
+                                rowFocused -> Color(0x18FFFFFF)
                                 isShortcut -> Color(0x26E7BE7C)
                                 else -> Color(0x18FFFFFF)
                             }
@@ -1050,7 +1051,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                         style = MaterialTheme.typography.labelMedium,
                         color = when {
                             grabbed -> Rouge.Bright
-                            rowFocused -> Gold.Bright
+                            rowFocused -> Rouge.Bright
                             isShortcut -> Gold.Bright
                             else -> Paper.Primary
                         },
@@ -1067,7 +1068,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                         grabbed -> Text(
                             "↑↓ 移动中 · 确定放下",
                             style = MaterialTheme.typography.labelSmall,
-                            color = Rouge.Bright,
+                            color = Gold.Bright,
                         )
                         rowFocused -> Text(
                             "确定抓起 · 上下键排序",
@@ -1081,7 +1082,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                     contentDescription = null,
                     tint = when {
                         grabbed -> Rouge.Bright
-                        rowFocused -> Gold.Bright
+                        rowFocused -> Rouge.Bright
                         else -> Paper.Disabled
                     },
                     modifier = Modifier.size(d(20)),
