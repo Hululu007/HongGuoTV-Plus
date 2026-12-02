@@ -171,10 +171,9 @@ fun PlayerScreen(
     var categoryCandidates by remember { mutableStateOf<List<com.hongguotv.core.Series>>(emptyList()) }
     // 当前生效的候选池：推荐跟随外层后台补齐的 startupCandidates，其余用现拉池。
     val activeCandidates = if (startupCategory == StartupCategory.RECOMMEND) startupCandidates else categoryCandidates
-    // 首部起播进行中：只覆盖「首部 home+detail+起播」这段（约两次 JS 调用），过后立即释放，
-    // 让连按标签永远跟手。整池补全不再占用此锁，避免慢剧种把标签卡死。
-    var categorySwitching by remember { mutableStateOf(false) }
-    // 整池补全的代次：快速连切时，旧标签的后台补池结果必须作废，不能覆盖新标签的池。
+    // 切标签代次：每次按键 ++，首部加载与整池补全都按代次作废旧结果。
+    // 取代原先的 categorySwitching 锁——那把锁在首部加载期间直接 return 掉后续按键，
+    // 连按时标签根本不跟手。现在每次按键都立即切标签，旧协程结果作废而非吞键。
     var categoryFillToken by remember { mutableIntStateOf(0) }
     val categoryScope = rememberCoroutineScope()
     // 进播放页直接出画面：控制层（进度条 + 底部选项）初始隐藏，不给「先闪一层 UI 再收起」的过程。
@@ -244,18 +243,16 @@ fun PlayerScreen(
      * 第一层左右键切剧种：切到目标类型后立即播该类型的第一部。
      *
      * 三段解耦，保证「标签跟手 + 视频优先 + 连按不卡」：
-     *  ① 同步切标签高亮 + 提示（零延迟，标签栏瞬间响应遥控器）；
-     *  ② 首部优先：只拉 1 部（home + 1 detail），拿到立即切播。categorySwitching
-     *     只覆盖这段，过后立即释放——不再等整池，连按标签永远跟手；
+     *  ① 同步切标签高亮 + 提示（零延迟，标签栏瞬间响应遥控器），并 ++categoryFillToken
+     *     作废旧加载——不再用锁吞按键，连按每一击都即时反映到标签；
+     *  ② 首部优先：只拉 1 部（home + 1 detail），拿到立即切播；代次过期说明用户又切了别的
+     *     标签，结果直接丢弃，绝不把画面切回旧标签；
      *  ③ 整池补全放到独立后台协程，且延迟到首部视频起播之后，避免 9 个 detail
      *     和视频的 resolveMedia 抢同一把 JS 并发闸门（这是「视频跟不上」的根因）。
-     *     用 categoryFillToken 作废旧标签的补池结果，防止快速连切串台。
      */
     fun switchCategory(delta: Int) {
         val categories = StartupCategory.entries
-        // 只在「首部起播」在途时忽略连按；这段通常 1~2 次 JS 调用，极短。
-        // 整池补全不在锁内，慢剧种（漫剧/AI）不会再把标签卡死。
-        if (categories.size <= 1 || categorySwitching) return
+        if (categories.size <= 1) return
         val currentIdx = categories.indexOf(startupCategory)
         val next = (currentIdx + delta + categories.size) % categories.size
         if (next == currentIdx) return
@@ -266,7 +263,7 @@ fun PlayerScreen(
         currentStartupIndex = 0
         seekHint = target.label
         hintToken++
-        // 新一次切标签：作废之前所有后台补池任务。
+        // 新一次切标签：作废之前所有在途的首部加载与补池结果。
         val fillToken = ++categoryFillToken
 
         if (target == StartupCategory.RECOMMEND) {
@@ -279,17 +276,16 @@ fun PlayerScreen(
             }
             return
         }
-        categorySwitching = true
         categoryScope.launch {
-            // ② 首部优先：命中缓存或只拉一次 detail，拿到即播；随后立即释放锁。
+            // ② 首部优先：命中缓存或只拉一次 detail，拿到即播。
             val first = onLoadCategoryFirst(target)
+            // 代次过期＝用户已切到别的标签，旧结果丢弃，不把画面切回旧剧种。
+            if (fillToken != categoryFillToken) return@launch
             if (first != null && first.episodes.isNotEmpty()) {
                 categoryCandidates = listOf(first)
                 // 首部若正是当前剧（switchSeries 会忽略同 ID），提示仍给出，避免用户以为没生效。
                 session.switchSeries(first, first.episodes)
             }
-            // 首部起播已发出，立刻解锁——后面的整池补全绝不阻塞连按。
-            categorySwitching = false
             if (first == null) {
                 seekHint = "${target.label}暂无内容"
                 hintToken++

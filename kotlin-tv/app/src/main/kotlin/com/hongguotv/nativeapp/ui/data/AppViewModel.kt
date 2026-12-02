@@ -3560,11 +3560,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun notifyStartupPlaybackReady() {
         // 三个剧种首部预热独立触发：不依赖 feed 刷新结果，也不被它 cancel。
         // 用户随时可能按左右键切标签，预热必须稳定落缓存，否则就是冷 detail + 视频现场解析。
-        warmStartupCategories()
+        val warmJob = warmStartupCategories()
         val seed = startupBackfillSeed
         if (seed.isEmpty()) return
         startupBackfillSeed = emptyList()
-        refreshStartupFeedInBackground(seed = seed)
+        refreshStartupFeedInBackground(seed = seed, warmJob = warmJob)
     }
 
     /**
@@ -3572,9 +3572,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 全网失败时保留现有缓存与候选，不动它们——不能让一次网络抖动清掉能播的快照。
      * [seed] 是已有的候选（缓存命中时的缓存 / 未命中时的首屏页），用于补位避免切剧池缩水。
      */
-    private fun refreshStartupFeedInBackground(seed: List<Series>) {
+    private fun refreshStartupFeedInBackground(seed: List<Series>, warmJob: Job?) {
         startupFillJob?.cancel()
         startupFillJob = viewModelScope.launch(Dispatchers.IO) {
+            // 等剧种首部预热落缓存后再补整池：两批同时起会塞满 JS 闸门，
+            // 把「切标签命中缓存」的时间往后推。预热是独立 job 不被本 job cancel，
+            // join 可取消，不会死锁；预热失败/被取消也照常继续补池。
+            if (warmJob != null && warmJob.isActive) runCatching { warmJob.join() }
+            if (!isActive) return@launch
             val fresh = LinkedHashMap<String, Series>()
             for (page in 1..STARTUP_FEED_PAGES) {
                 if (!isActive) break
@@ -3670,28 +3675,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  ② 首集 vid 批量预解析进 JS model 缓存（batchPreloadVideos）；
      *  ③ 首集播放地址 prefetchPlayback 灌进 HongguoJsStreamSource 静态缓存——
      *     这样切标签后 stream() 连签名网络都省掉，直接命中地址缓存秒开。
-     * 用独立 job 避免被 feed 刷新 cancel；逐个串行避免瞬间多个调用占满 JS 闸门。
+     * 用独立 job 避免被 feed 刷新 cancel。
+     *
+     * 三个剧种并发铺开、不再 delay + 串行：本 job 由首帧真正出画后触发，首集 resolveMedia
+     * 已完成，不存在抢闸门；并发让 categoryPools 与地址缓存尽早填满，用户开机后立刻连切
+     * 标签也能命中缓存，而不是撞上还没轮到的冷剧种。
      */
-    private fun warmStartupCategories() {
+    private fun warmStartupCategories(): Job? {
         categoryWarmJob?.cancel()
         categoryWarmJob = viewModelScope.launch(Dispatchers.IO) {
-            // 首集已在播放（本 job 由 notifyStartupPlaybackReady 触发），只留很短让路窗口
-            // 给首帧资源释放；原 1.5s 太久，用户启动后立刻切真人剧时预热还没做完，
-            // 这正是「真人剧标签跟手但视频完全跟不上」的原因。缩短到 300ms 尽早完成预热。
-            delay(300L)
-            val categoryFirstVids = mutableListOf<String>()
-            for (category in listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)) {
-                if (!isActive) break
-                val first = runCatching { loadCategoryFirst(category) }.getOrNull()
-                val firstVid = first?.episodes?.firstOrNull()?.takeIf { it.isNotBlank() }
-                if (first != null && firstVid != null) {
-                    categoryFirstVids.add(firstVid)
-                    // ③ 首集地址灌进静态缓存：切标签 stream() 直接命中，零现场解析。
-                    prefetchPlayback(first.id, firstVid)
-                }
+            val targets = listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)
+            // ① 三剧种首部并发拉（每个最多 home + detail 两次调用），命中即缓存进 categoryPools。
+            val firsts = coroutineScope {
+                targets.map { category ->
+                    async(Dispatchers.IO) { category to runCatching { loadCategoryFirst(category) }.getOrNull() }
+                }.awaitAll()
             }
+            if (!isActive) return@launch
+            val valid = firsts.mapNotNull { (_, first) -> first }
+            val categoryFirstVids = valid.mapNotNull { it.episodes.firstOrNull()?.takeIf { vid -> vid.isNotBlank() } }
+            // ③ 首集地址并发灌进静态缓存：切标签 stream() 直接命中，零现场解析。
+            coroutineScope {
+                valid.forEach { first ->
+                    val firstVid = first.episodes.firstOrNull()?.takeIf { it.isNotBlank() }
+                    if (firstVid != null) async(Dispatchers.IO) { prefetchPlayback(first.id, firstVid) }
+                }
+            }.awaitAll()
+            // ② 首集 vid 批量预解析，供连播/切集命中。
             if (isActive && categoryFirstVids.isNotEmpty()) batchPreloadVideos(categoryFirstVids)
         }
+        return categoryWarmJob
     }
 
     /**

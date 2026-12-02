@@ -274,9 +274,8 @@ fun HongguoApp(vm: AppViewModel) {
                 startupCandidates = candidates,
                 startupIndex = 0,
             )
-            // 首集已进播放器、取流地址在 consume 阶段预取完毕，此刻再补最新 feed，
-            // 不和首集 resolveMedia 抢全局串行 runtime（见 VM.notifyStartupPlaybackReady）。
-            vm.notifyStartupPlaybackReady()
+            // 剧种预热 + feed 补齐推迟到「首集真正出画」后触发（见 PlayerRoute 的
+            // firstFrameReady 监听），不再在 route 提交这一刻抢首集 resolveMedia 的闸门。
         }
         startupGate = false
     }
@@ -737,6 +736,17 @@ private fun PlayerRoute(
             session.release()
             // 首页栏目重排延后一帧：别和「详情页重新上屏」抢同一帧的主线程。
             vm.syncWatchHistoryDeferred()
+        }
+    }
+    // 启动选剧第一层：等首集「真正出画」后才铺剧种预热与 feed 补齐。
+    // 用 firstFrameReady（onRenderedFirstFrame 置位）而不是 ready/route 提交——后者在首集
+    // 还在解析地址时就已成立，预热会挤进同一把 JS 闸门，正是「标签切过去视频跟不上」的根因。
+    // 带 startupCandidates 才算启动放映；普通点剧进来不触发。只烧一次，避免切剧/换集重跑。
+    var startupWarmed by remember(route.series.id) { mutableStateOf(false) }
+    LaunchedEffect(session.firstFrameReady) {
+        if (!startupWarmed && session.firstFrameReady && route.startupCandidates.isNotEmpty()) {
+            startupWarmed = true
+            vm.notifyStartupPlaybackReady()
         }
     }
     // 切后台暂停、回前台恢复：Activity 不随 Compose 页面 dispose，切后台时播放器会继续播。
