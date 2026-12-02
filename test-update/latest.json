@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "c62b74c3baf0225cd98168c125b37725ca3bda44",
-  "versionCode": 136,
-  "versionName": "0.0.136",
+  "sourceCommit": "3d8739ccfea32c4c9704bf8b7706b975f1359fdf",
+  "versionCode": 137,
+  "versionName": "0.0.137",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.136",
+  "tag": "hongguotv-bate-v0.0.137",
   "apk": {
-    "name": "HongguoTV-0.0.136.apk",
-    "size": 5859216,
-    "sha256": "8fce68089145ddb7a022c738053609ae2ac883675b3c036563baa25d260e61ec",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.136/HongguoTV-0.0.136.apk"
+    "name": "HongguoTV-0.0.137.apk",
+    "size": 5859248,
+    "sha256": "2c5312d26da498f49b3e554f0bfe0d682263633cc13a9a5dde0c38c7cf8f9903",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.137/HongguoTV-0.0.137.apk"
   },
-  "notes": "【界面与交互】\n- feat: 布局分区(导航次序/显隐/直达)+首页信标可配推荐放映/链路状态+Logo选中旋转与辉光呼吸"
+  "notes": "【焦点与遥控器】\n- docs: README官网风重写+特色功能板块(CI注入标记修复) | feat: 导航直达项统一样式+应用列表补全(LEANBACK/包可见) | 首页可隐藏且焦点兜底 | 次序面板动效与焦点边界\n【其他功能与问题修复】\n- fix: 移除多余的 animateItem 顶层 import，修复 CI 编译失败（保留动效，animateItem 为 LazyItemScope 成员扩展无需 import）"
 }
