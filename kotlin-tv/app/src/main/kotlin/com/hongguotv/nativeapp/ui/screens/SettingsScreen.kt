@@ -177,6 +177,8 @@ fun SettingsScreen(
 
     // 导航次序「抓起-放下」：grabbedKey 为当前被抓起的条目；其余条目焦点正常流动。
     var grabbedKey by remember { mutableStateOf<String?>(null) }
+    // 抓起那一刻的原始位置；返回键要「放回原位 + 焦点跟随回原位」时用它。
+    var grabOriginIndex by remember { mutableStateOf(-1) }
     // 次序行按显示位置绑定 FocusRequester：条目移动后用「新位置」的 requester 把光标带回
     // 被抓条目（无 key item 按位置复用，必须显式指定，否则光标停在旧位置）。
     val orderRequesters = remember { mutableMapOf<Int, FocusRequester>() }
@@ -191,21 +193,46 @@ fun SettingsScreen(
         }
     }
     // 分类/显隐变化会让次序条目增减，及时清掉失效的抓起态，避免悬空 requester。
-    LaunchedEffect(section) { grabbedKey = null }
+    LaunchedEffect(section) {
+        grabbedKey = null
+        grabOriginIndex = -1
+    }
+    // 抓起态的分层返回：本 BackHandler 比 HongguoApp 顶层那个 route 返回更深、注册更晚，
+    // 优先消费返回键。第一下只「放回原位」（条目移回、焦点跟随），不退出设置页；
+    // 抓起态已清空后，返回键才会冒泡到顶层退出，形成有层次的返回。
+    BackHandler(enabled = grabbedKey != null) {
+        val key = grabbedKey
+        if (key != null) {
+            val keys = navLayout.orderedKeys().toMutableList()
+            val current = keys.indexOf(key)
+            val origin = grabOriginIndex
+            if (current >= 0 && origin >= 0 && current != origin) {
+                val step = if (current > origin) -1 else 1
+                repeat(kotlin.math.abs(current - origin)) { vm.moveNavKey(key, step) }
+            }
+            grabbedKey = null
+            if (origin >= 0) grabFocusIndex = origin
+        }
+    }
 
     // 右侧内容区焦点锚点：分类导轨按「右/下」时精确落到内容区首个可聚焦项；
     // 聚焦组内请求焦点会自动交给组内第一个可聚焦子项。
     val contentFocus = remember { FocusRequester() }
-    // 应用直达操作（添加/改名/删除）完成后把焦点稳稳带回内容区，避免弹窗关闭或
-    // 条目移除后焦点锚点失效、光标跳到顶栏或消失。
+    // 应用直达操作完成后回焦：新增/改名落到「那一条」直达应用，取消/失败再退回添加按钮。
     val shortcutReturnFocus = remember { FocusRequester() }
+    // 每条直达应用按 id 绑定 requester，供操作后精确落回该项。
+    val shortcutRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    var shortcutFocusId by remember { mutableStateOf<String?>(null) }
     var shortcutFocusTick by remember { mutableStateOf(0) }
     LaunchedEffect(shortcutFocusTick) {
         if (shortcutFocusTick > 0) {
-            // 优先回到「＋添加直达应用」按钮（就在直达区，符合操作位置）；满额时该按钮
-            // disabled 不可聚焦，则退回内容区焦点组锚点，保证焦点绝不跑丢到顶栏。
-            val ok = runCatching { shortcutReturnFocus.requestFocus() }.getOrDefault(false)
+            val id = shortcutFocusId
+            // 优先落到指定直达项；没有指定或 attach 失败时退回添加按钮，再退回内容区锚点。
+            var ok = false
+            if (id != null) ok = runCatching { shortcutRequesters[id]?.requestFocus() }.getOrDefault(false)
+            if (!ok) ok = runCatching { shortcutReturnFocus.requestFocus() }.getOrDefault(false)
             if (!ok) runCatching { contentFocus.requestFocus() }
+            shortcutFocusId = null
         }
     }
     // 切换反馈只在绘制层做(alpha)，动画值仅在 graphicsLayer lambda 内读取，
@@ -292,12 +319,17 @@ fun SettingsScreen(
                         vm = vm,
                         grabbedKey = grabbedKey,
                         orderRequesters = orderRequesters,
-                        onGrab = { grabbedKey = it },
+                        onGrab = { key, fromIndex ->
+                            grabbedKey = key
+                            // 抓起瞬间记下原始位置，返回键据此放回原位。
+                            if (key != null) grabOriginIndex = fromIndex
+                        },
                         onMove = { key, delta, toIndex ->
                             vm.moveNavKey(key, delta)
                             grabFocusIndex = toIndex
                         },
                         shortcutReturnFocus = shortcutReturnFocus,
+                        shortcutRequesters = shortcutRequesters,
                         onPickShortcut = { shortcutPicker = true },
                         onRename = { shortcutRename = it },
                         onShortcutChanged = { shortcutFocusTick++ },
@@ -361,10 +393,14 @@ fun SettingsScreen(
         ShortcutPickerDialog(
             apps = remember { vm.launchableApps() },
             onPick = { label, pkg ->
-                vm.addShortcut(label, pkg)
+                // 新增成功后直接落到新加的那一条直达应用；失败则清空目标退回添加按钮。
+                shortcutFocusId = vm.addShortcut(label, pkg)
                 shortcutFocusTick++
             },
             onDismiss = {
+                // 不清 shortcutFocusId：点选应用时 onPick 会先设目标、紧接着走这里关闭弹窗，
+                // 若在此清空会把新增项的回焦目标抹掉。成功回焦后 LaunchedEffect 会自行清零；
+                // 纯取消时目标本就是 null，落到添加按钮，行为一致。
                 shortcutPicker = false
                 shortcutFocusTick++
             },
@@ -375,9 +411,12 @@ fun SettingsScreen(
             current = target.label,
             onSave = {
                 vm.renameShortcut(target.id, it)
+                // 改名后落回刚改的那一条直达应用。
+                shortcutFocusId = target.id
                 shortcutFocusTick++
             },
             onDismiss = {
+                // 同上：保存时 onSave 已设回焦目标，这里不清空，避免抹掉目标。
                 shortcutRename = null
                 shortcutFocusTick++
             },
@@ -900,9 +939,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
     vm: AppViewModel,
     grabbedKey: String?,
     orderRequesters: MutableMap<Int, FocusRequester>,
-    onGrab: (String?) -> Unit,
+    onGrab: (String?, Int) -> Unit,
     onMove: (String, Int, Int) -> Unit,
     shortcutReturnFocus: FocusRequester,
+    shortcutRequesters: MutableMap<String, FocusRequester>,
     onPickShortcut: () -> Unit,
     onRename: (com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut) -> Unit,
     onShortcutChanged: () -> Unit,
@@ -937,6 +977,19 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                 else -> Tab.entries.firstOrNull { it.name == key }?.label ?: key
             } + if (hidden) " · 隐藏" else ""
             val grabbed = grabbedKey == key
+            // 三态：抓起中=红、聚焦待命=金、普通=暗。金表示「可抓起」，红表示「正在抓」。
+            val rowInteraction = remember { MutableInteractionSource() }
+            val rowFocused by rowInteraction.collectIsFocusedAsState()
+            val accent = when {
+                grabbed -> Rouge.Bright
+                rowFocused -> Gold.Bright
+                else -> Color.Transparent
+            }
+            val rowBg = when {
+                grabbed -> Color(0x26F2415A)
+                rowFocused -> Color(0x18E7BE7C)
+                else -> Color(0x08FFFFFF)
+            }
             val requester = orderRequesters.getOrPut(index) { FocusRequester() }
             Row(
                 Modifier
@@ -947,13 +1000,15 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                     }
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(d(13)))
-                    .background(if (grabbed) Color(0x24FFFFFF) else Color(0x08FFFFFF))
+                    .background(rowBg)
                     .border(
-                        d(1.2f),
-                        if (grabbed) Rouge.Bright else Color.Transparent,
+                        d(if (grabbed || rowFocused) 1.6f else 1.2f),
+                        accent,
                         RoundedCornerShape(d(13)),
                     )
-                    .clickable { onGrab(if (grabbed) null else key) }
+                    .clickable(interactionSource = rowInteraction, indication = null) {
+                        onGrab(if (grabbed) null else key, index)
+                    }
                     // 仅抓起态消费上下键做连续移动，光标跟随被抓条目；放下态完全不拦截，
                     // 焦点照常从次序流到显隐区。绘制层相关，不参与 measure/placement。
                     .onPreviewKeyEvent { event ->
@@ -980,13 +1035,25 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                     Modifier
                         .size(d(30))
                         .clip(CircleShape)
-                        .background(if (isShortcut) Color(0x26E7BE7C) else Color(0x18FFFFFF)),
+                        .background(
+                            when {
+                                grabbed -> Color(0x40F2415A)
+                                rowFocused -> Color(0x40E7BE7C)
+                                isShortcut -> Color(0x26E7BE7C)
+                                else -> Color(0x18FFFFFF)
+                            }
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         "${index + 1}",
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (isShortcut) Gold.Bright else Paper.Primary,
+                        color = when {
+                            grabbed -> Rouge.Bright
+                            rowFocused -> Gold.Bright
+                            isShortcut -> Gold.Bright
+                            else -> Paper.Primary
+                        },
                     )
                 }
                 Spacer(Modifier.width(d(14)))
@@ -996,18 +1063,27 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                         style = MaterialTheme.typography.titleSmall,
                         color = if (hidden) Paper.Disabled else Paper.Primary,
                     )
-                    if (grabbed) {
-                        Text(
+                    when {
+                        grabbed -> Text(
                             "↑↓ 移动中 · 确定放下",
                             style = MaterialTheme.typography.labelSmall,
                             color = Rouge.Bright,
+                        )
+                        rowFocused -> Text(
+                            "确定抓起 · 上下键排序",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Gold.Bright,
                         )
                     }
                 }
                 Icon(
                     Icons.Rounded.DragIndicator,
                     contentDescription = null,
-                    tint = if (grabbed) Rouge.Bright else Paper.Disabled,
+                    tint = when {
+                        grabbed -> Rouge.Bright
+                        rowFocused -> Gold.Bright
+                        else -> Paper.Disabled
+                    },
                     modifier = Modifier.size(d(20)),
                 )
             }
@@ -1067,7 +1143,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
             )
             Spacer(Modifier.height(d(8)))
             Row(horizontalArrangement = Arrangement.spacedBy(d(10))) {
-                TvButton("改名", onClick = { onRename(s) }, tone = ButtonTone.Ghost)
+                TvButton(
+                    "改名",
+                    onClick = { onRename(s) },
+                    tone = ButtonTone.Ghost,
+                    // 作为该条直达应用的回焦落点：新增/改名后焦点回到这里，而不是添加按钮。
+                    focusRequester = shortcutRequesters.getOrPut(s.id) { FocusRequester() },
+                )
                 TvButton("删除", onClick = {
                     vm.removeShortcut(s.id)
                     onShortcutChanged()

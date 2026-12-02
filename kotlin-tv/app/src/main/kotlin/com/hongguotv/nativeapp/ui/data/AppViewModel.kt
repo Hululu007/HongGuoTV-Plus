@@ -3113,18 +3113,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         commitNavLayout(layout.copy(hidden = next))
     }
 
-    /** 新增直达项，返回是否成功（达到上限或包名重复时失败）。 */
-    fun addShortcut(label: String, packageName: String): Boolean {
+    /** 新增直达项，返回新 id 供回焦；失败（达到上限或包名重复）返回 null。 */
+    fun addShortcut(label: String, packageName: String): String? {
         val layout = _navLayout.value
         val pkg = packageName.trim()
-        if (pkg.isBlank()) return false
+        if (pkg.isBlank()) return null
         if (layout.shortcuts.size >= com.hongguotv.nativeapp.ui.nav.NavLayout.MAX_SHORTCUTS) {
             toast("直达最多 ${com.hongguotv.nativeapp.ui.nav.NavLayout.MAX_SHORTCUTS} 个")
-            return false
+            return null
         }
         if (layout.shortcuts.any { it.packageName.equals(pkg, ignoreCase = true) }) {
             toast("这个应用已经在直达里了")
-            return false
+            return null
         }
         val item = com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut(
             id = "s" + System.currentTimeMillis().toString(36),
@@ -3136,7 +3136,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             order = layout.order + item.key,
         ))
         toast("已添加直达 · ${item.label}")
-        return true
+        return item.id
     }
 
     fun removeShortcut(id: String) {
