@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "34ea9a9659ab963cdbc87c1a333e4fce91a3e36e",
-  "versionCode": 138,
-  "versionName": "0.0.138",
+  "sourceCommit": "d564876ac611e45b9aa0648cdcbe9c4ca181841e",
+  "versionCode": 139,
+  "versionName": "0.0.139",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.138",
+  "tag": "hongguotv-bate-v0.0.139",
   "apk": {
-    "name": "HongguoTV-0.0.138.apk",
+    "name": "HongguoTV-0.0.139.apk",
     "size": 5859248,
-    "sha256": "36f39acdc2d1e282fdb2fef378e5fcd67e7714e4575acf819b24ee339c971673",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.138/HongguoTV-0.0.138.apk"
+    "sha256": "c335a4ee3aab928ab0af114884021ccc7b9a24740eb5ae6a4dda312ab74acdae",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.139/HongguoTV-0.0.139.apk"
   },
-  "notes": "【焦点与遥控器】\n- fix: 焦点 exit 守卫改用 Compose 1.8 稳定 API onExit\n- fix: 次序调到顶/底后焦点外逃到顶栏 - 内容区加 exit 边界守卫\n- feat: 恢复设置页切换动画(纯绘制层,不碰布局与焦点)\n- fix: 修复布局页焦点切换闪退(Place was called on a node placed already)"
+  "notes": "【界面与交互】\n- feat: 布局页次序改抓起-放下交互,应用直达操作后回焦"
 }
