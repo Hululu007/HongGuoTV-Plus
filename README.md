@@ -1,19 +1,56 @@
 <div align="center">
 
-<h1>红果TV</h1>
+![红果TV 图标](kotlin-tv/docs/app图标-i.webp)
 
-<p><b>在电视上，安静地看完一整部短剧。</b></p>
+# 红果TV
 
-<p><sub>Kotlin · Jetpack Compose · Media3 / ExoPlayer · QuickJS　｜　单包约 5 MB　｜　只用遥控器</sub></p>
+### 在电视上，安静地看完一整部短剧。
+
+**红果TV，不止于红果**　｜　小体积，大容量
+
+<sub>原生 Kotlin · Jetpack Compose · Media3 / ExoPlayer · QuickJS　｜　单包约 5 MB</sub>
+
+ 
+
+![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin\&logoColor=white)
+
+![Android TV](https://img.shields.io/badge/Platform-Android%20TV-3DDC84?logo=android\&logoColor=white)
+
+![minSdk](https://img.shields.io/badge/minSdk-26%20%28Android%208%29-blue)
+
+![License](https://img.shields.io/badge/License-GPL--3.0-orange)
+
+ 
+
+**[下载安装](#下载)　·　[浏览界面](#界面一览)　·　[与众不同之处](#它与众不同的地方)**
 
 </div>
 
+![红果TV 首页](kotlin-tv/docs/首页.jpg)
+
+<p align="center"><sub>首页 · 开机即进推荐流，五向键选剧</sub></p>
+
 ---
 
-红果TV 是一个 Android TV 端的红果短剧客户端。界面用原生 Kotlin + Compose 从头写，播放走 ExoPlayer。
-**数据层不在安装包里**——目录、详情、播放地址、弹幕、账号，全部由一份云端下发的 `main.js` 在设备本地执行。
+## 装一次，然后一直进化
 
-改脚本不用重新发版。这是这个项目唯一重要的设计。
+红果TV 把界面写在安装包里，把**会变的部分**交给一份云端下发的 `main.js`——目录、详情、播放地址、弹幕、账号，全部在设备本地由脚本执行。
+
+接口改了、解析换了、加了新页面，**推一次脚本就行，电视上不用升级**。这是这个项目唯一重要的设计决定。
+
+<table><tr><td style="vertical-align:top"><p><strong>🎬　打开就看</strong>
+
+开机直达推荐流，不用在层层菜单里翻找</p></td><td style="vertical-align:top"><p><strong>🎮　全程五向键</strong>
+
+选剧、翻页、输验证码、调弹幕，一个遥控器走完</p></td><td style="vertical-align:top"><p><strong>⚡　首屏不等网</strong>
+
+有缓存直接上屏，零请求；切走后才静默刷新</p></td></tr><tr><td style="vertical-align:top"><p><strong>🔄　脚本热更新</strong>
+
+改接口不动安装包，最长 5 分钟自动换上新脚本</p></td><td style="vertical-align:top"><p><strong>🛡️　失败也能活</strong>
+
+六路竞速取清单，逐项校验，坏了回退旧版</p></td><td style="vertical-align:top"><p><strong>📺　为电视而生</strong>
+
+大屏布局、清晰焦点，不依赖触摸和鼠标</p></td></tr></table>
 
 ## 下载
 
@@ -35,71 +72,62 @@
 - [查看测试版 0.0.136 发布说明](https://github.com/xycvip/HongGuoTV/releases/tag/hongguotv-bate-v0.0.136)
 <!-- TEST_RELEASE_INFO_END -->
 
-> 两个包名不同，可以同时装，版本号各自独立。测试版是调试用的，可能会有严重BUG，不要下载
+> 两个包名不同，可以同时装，版本号各自独立。测试版是调试用的，可能会有严重 BUG，不要下载。
 
 ## 界面一览
 
-<div align="center">
+<p align="center"><sub>每一屏都为遥控器而设计。五向键走完全部流程——选剧、翻页、输验证码、调弹幕，不用触摸，也不用鼠标。</sub></p>
 
-<p>每一屏都为遥控器而设计。五向键走完全部流程——选剧、翻页、输验证码、调弹幕，不用触摸，也不用鼠标。</p>
+<table><tr><td><p><strong>首页 · 正在热播</strong>
+<img src="kotlin-tv/docs/首页.jpg" alt="首页" width="420" style="display:block;max-width:100%;height:auto;object-fit:contain"></p></td><td><p><strong>剧场 · 分类点播</strong>
+<img src="kotlin-tv/docs/剧场.jpg" alt="剧场" width="420" style="display:block;max-width:100%;height:auto;object-fit:contain"></p></td></tr><tr><td><p><strong>排行榜 · 每日更新</strong>
+<img src="kotlin-tv/docs/排行榜.jpg" alt="排行榜" width="420" style="display:block;max-width:100%;height:auto;object-fit:contain"></p></td><td><p><strong>设置 · 播放与画面</strong>
+<img src="kotlin-tv/docs/设置.jpg" alt="设置" width="420" style="display:block;max-width:100%;height:auto;object-fit:contain"></p></td></tr><tr><td><p><strong>搜索 · 屏幕键盘</strong>
+<img src="kotlin-tv/docs/搜索.jpg" alt="搜索" width="420" style="display:block;max-width:100%;height:auto;object-fit:contain"></p></td><td><p><strong>投播 · 扫码推屏</strong>
+<img src="kotlin-tv/docs/投播.jpg" alt="投播" width="420" style="display:block;max-width:100%;height:auto;object-fit:contain"></p></td></tr></table>
 
-<table>
-  <tr>
-    <td align="center" width="50%"><b>首页 · 正在热播</b><br><img src="kotlin-tv/docs/首页.jpg" alt="首页" width="420"></td>
-    <td align="center" width="50%"><b>剧场 · 分类点播</b><br><img src="kotlin-tv/docs/剧场.jpg" alt="剧场" width="420"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>排行榜 · 每日更新</b><br><img src="kotlin-tv/docs/排行榜.jpg" alt="排行榜" width="420"></td>
-    <td align="center"><b>设置 · 播放与画面</b><br><img src="kotlin-tv/docs/设置.jpg" alt="设置" width="420"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>搜索 · 屏幕键盘</b><br><img src="kotlin-tv/docs/搜索.jpg" alt="搜索" width="420"></td>
-    <td align="center"><b>投播 · 扫码推屏</b><br><img src="kotlin-tv/docs/投播.jpg" alt="投播" width="420"></td>
-  </tr>
-</table>
+<p align="center"><b>应用入口</b>　<sub>桌面图标与电视横幅</sub></p>
 
-<p><b>四套图标 · 四张横幅</b><br>应用入口的样式可以在设置里随时更换。</p>
+<p align="center">
+<img src="kotlin-tv/docs/app图标-i.webp" alt="红果TV 桌面图标" width="96" style="display:block;margin:0 auto">
+</p>
 
-<table>
-  <tr>
-    <td align="center"><b>H</b><br><img src="kotlin-tv/docs/app图标-h.webp" alt="图标 H" width="88"></td>
-    <td align="center"><b>I</b><br><img src="kotlin-tv/docs/app图标-i.webp" alt="图标 I" width="88"></td>
-    <td align="center"><b>J</b><br><img src="kotlin-tv/docs/app图标-j.webp" alt="图标 J" width="88"></td>
-    <td align="center"><b>K</b><br><img src="kotlin-tv/docs/app图标-k.webp" alt="图标 K" width="88"></td>
-  </tr>
-</table>
+<p align="center">
+<img src="kotlin-tv/docs/横幅-i.webp" alt="红果TV 电视横幅" width="420" style="display:block;margin:0 auto;max-width:100%;height:auto">
+</p>
+
+## 它与众不同的地方
+
+<p align="center"><sub>有些功能你未必天天用，但用过一次就会记住。</sub></p>
 
 <table>
   <tr>
-    <td align="center"><img src="kotlin-tv/docs/横幅-h.webp" alt="横幅 H" width="420"></td>
-    <td align="center"><img src="kotlin-tv/docs/横幅-i.webp" alt="横幅 I" width="420"></td>
+    <td width="50%" valign="top"><b>💠　信标：既是 Logo，也是状态灯</b><br><br><sub>顶栏那枚四叶灯，是品牌标识，也是首页、搜索、播放、剧场四项接口的实时状态。检测时旋转，平时呼吸；点一下，可在「推荐放映」与「链路诊断」之间切换。</sub></td>
+    <td width="50%" valign="top"><b>🎬　双播放器无感连播</b><br><br><sub>第二个播放器在隐藏画面里把下一集渲染出首帧，正片播完直接接管。没有黑屏，没有「正在解析」，衔接几乎察觉不到。</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="kotlin-tv/docs/横幅-j.webp" alt="横幅 J" width="420"></td>
-    <td align="center"><img src="kotlin-tv/docs/横幅-k.webp" alt="横幅 K" width="420"></td>
+    <td width="50%" valign="top"><b>🟩　绿屏自动降档</b><br><br><sub>渲染前就识别会绿屏的非 8 对齐 1080p 片源，自动降到能正常播放的分辨率。绿块从不出现在画面上，也不用你手动调清晰度。</sub></td>
+    <td width="50%" valign="top"><b>📡　投播</b><br><br><sub>扫码把手机里的分享文案推到电视播放。二维码做成登机牌票根的样子，远距离也一眼看清。</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>🚀　应用直达</b><br><br><sub>把电视上的任意 App 塞进顶栏，一键唤起 TVBox 之类，退出后回到红果 TV。次序、显隐、名字都能自己定。</sub></td>
+    <td width="50%" valign="top"><b>⌨️　搜索：屏幕 + 原生双键盘</b><br><br><sub>系统输入法和自带屏幕键盘随时切，支持拼音首字母。没有输入法的电视也能正常搜片。</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>🔁　账号双向同步（实验性）</b><br><br><sub>手机与电视的收藏、历史、预约双向合并。首次可选覆盖方向，之后自动按双向同步走。</sub></td>
+    <td width="50%" valign="top"><b>📦　一个包，不分 32 / 64 位</b><br><br><sub>32 位和 64 位处理器装的是同一个 APK，不用挑架构。完整功能压到约 5 MB。</sub></td>
   </tr>
 </table>
-
-</div>
-
-## 四个关键决定
-
-| 决定 | 为什么 |
-| --- | --- |
-| **数据层放云端** | APK 里没有任何业务脚本。启动只做一件事：确认本地有一份能跑的 `main.js`。接口变了、解析改了、加了新页面，推脚本就行，用户不用升级 |
-| **失败也得能活** | 六条线路竞速取清单（GitHub 直连加几个加速镜像），逐项校验才落盘：长度、HTML 嗅探、尾部 `module.exports`、sha256、QuickJS 编译通过。旧版留一份 `main.js.prev`，坏了能退回去 |
-| **首屏不等网络** | 有缓存直接上屏，零请求。用户切到别的页面后，才静默补一次刷新；一直停在首页超过 45 秒再兜底。回首页超过 5 分钟才重拉 |
-| **只认遥控器** | 五向键走完全部流程：选剧、翻页、输手机号、敲验证码、调弹幕。登录页自带屏幕数字键盘，不依赖电视输入法 |
 
 ## 工程结构
 
-| 模块 | 职责 |
-| --- | --- |
-| `app` | Compose 界面、页面导航、播放器、遥控器焦点、账号与设置 |
-| `core` | 内容仓库、网络（DNS / 连接池 / 重试）、脚本清单与更新、书架历史、备份 |
-| `playback-js` | QuickJS 运行时、脚本落盘与校验、JS 门面（目录 / 详情 / 取流 / 账号 / 弹幕） |
-| `playback-media` | MP4 解析、加密样本处理、远程 seek、断点重试 |
-| `playback-api` | `StreamInfo` / `StreamSource` 抽象，播放器只认这一层 |
+| 模块               | 职责                                                |
+| ---------------- | ------------------------------------------------- |
+| `app`            | Compose 界面、页面导航、播放器、遥控器焦点、账号与设置                   |
+| `core`           | 内容仓库、网络（DNS / 连接池 / 重试）、脚本清单与更新、书架历史、备份           |
+| `playback-js`    | QuickJS 运行时、脚本落盘与校验、JS 门面（目录 / 详情 / 取流 / 账号 / 弹幕） |
+| `playback-media` | MP4 解析、加密样本处理、远程 seek、断点重试                        |
+| `playback-api`   | `StreamInfo` / `StreamSource` 抽象，播放器只认这一层         |
 
 ## 构建
 
@@ -111,7 +139,7 @@ cd kotlin-tv
 ./gradlew :app:assembleRelease   # 正式包 com.x.hongguotv
 ```
 
-- `minSdk 26`（Android 8.0），产物 `armeabi-v7a` + `arm64-v8a`
+- `minSdk 26`（Android 8.0）；32 位与 64 位原生库打进同一个 APK，不分处理器架构，装一个包即可
 - 签名读 `kotlin-tv/keystore.properties`，这个文件不入库
 - 版本号在 `version.properties` 与 `test-version.properties`，发布工作流自动递增
 
@@ -130,15 +158,14 @@ HongGuoAPI
 
 推一次 `input/*.js`，工作流生成 `index.json` 和加密脚本，客户端下载后按密文摘要校验 → AES 解密（key=SHA-256(pin)，pin 与 CI 的 SCRIPT_KEY 一致）→ Brotli 解压 → 明文摘要校验 → QuickJS 编译，全部通过才切换。客户端最长 5 分钟后自己换上新脚本。
 
-客户端这边的节奏：启动 1.5 秒后查清单 → 哈希一样就零下载 → 有更新后台拉、校验、原子落盘 →
-等首屏空闲再重建 JS 实例，立刻生效。**播放中不切换**，退出播放页时补上。
+客户端这边的节奏：启动 1.5 秒后查清单 → 哈希一样就零下载 → 有更新后台拉、校验、原子落盘 → 等首屏空闲再重建 JS 实例，立刻生效。**播放中不切换**，退出播放页时补上。
 
 脚本能调用的宿主接口，见 [JS 接口消费清单](kotlin-tv/docs/JS接口消费清单.md)。
 
 ## 来源与许可
 
-派生自 [N3urda/hongguoTV](https://github.com/N3urda/hongguoTV) 与 [jycao2/hongguoTV](https://github.com/jycao2/hongguoTV)：
-原生工程骨架、内容访问与播放基础设施来自前者，账号、弹幕、片源、备份等实现与后者有继承关系。
+派生自 [N3urda/hongguoTV](https://github.com/N3urda/hongguoTV) 与 [jycao2/hongguoTV](https://github.com/jycao2/hongguoTV)：<br>
+原生工程骨架、内容访问与播放基础设施来自前者，账号、弹幕、片源、备份等实现与后者有继承关系。<br>
 本项目重写了界面层和网络层，把业务脚本整体移出了 APK。
 
 `MediaCrypto` 等媒体处理与签名算法移植自 drpys，六头签名参考 fyworld/hongguoTV，原始著作权归各自权利人。

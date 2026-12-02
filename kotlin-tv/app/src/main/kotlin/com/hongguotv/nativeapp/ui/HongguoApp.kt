@@ -79,6 +79,9 @@ fun HongguoApp(vm: AppViewModel) {
             .associate { it.id to FocusRequester() }
     }
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
+    val topBarAnchored = tab == Tab.ACCOUNT || navEntries.any { entry ->
+        entry is com.hongguotv.nativeapp.ui.nav.NavEntry.Builtin && entry.tab == tab
+    }
     var route by remember { mutableStateOf<Route>(Route.Main) }
     // 启动门控：开关开启时，feed 就绪前显示启动态而不是首页——满足「打开就播 feed、不闪首页」。
     // feed 拿到后直接进播放器；失败/关闭则放行到首页。一次开机只判定一次，返回首页不会重播。
@@ -502,7 +505,9 @@ fun HongguoApp(vm: AppViewModel) {
                         libraryEntry = libraryEntry,
                         settingsEntry = settingsEntry,
                         accountEntry = accountEntry,
-                        upFocus = tabAnchors[tab],
+                        // 顶栏锚点被隐藏时该 requester 从未 attach；传下去会被内容区「上」键
+                        // 当作焦点目标，落到悬空 requester 直接闪退。不可见时传 null 降级几何搜索。
+                        upFocus = tabAnchors[tab].takeIf { topBarAnchored },
                         contentReturnTick = contentReturnTick,
                     )
                     TopBar(

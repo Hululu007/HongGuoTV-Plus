@@ -9,9 +9,11 @@ import android.net.Uri
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.animateItem
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -839,15 +841,29 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
     ordered.forEachIndexed { index, key ->
         item("order:$key") {
             val isShortcut = key.startsWith("shortcut:")
-            val hidden = if (isShortcut) shortcutById[key]?.enabled == false else key in navLayout.hidden
+            val locked = key in com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEYS
+            val hidden = if (isShortcut) shortcutById[key]?.enabled == false else !locked && key in navLayout.hidden
             val label = when {
-                key == com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEY -> "设置 · 固定"
                 isShortcut -> shortcutById[key]?.label ?: key
                 else -> Tab.entries.firstOrNull { it.name == key }?.label ?: key
             } + if (hidden) " · 隐藏" else ""
+            val atTop = index == 0
+            val atBottom = index == ordered.lastIndex
             Row(
                 Modifier
                     .fillMaxWidth()
+                    // 首尾行吞掉越界方向键，焦点停在行内而不是跳到顶栏导航。
+                    .onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) false
+                        else (atTop && event.key == Key.DirectionUp) ||
+                            (atBottom && event.key == Key.DirectionDown)
+                    }
+                    .animateItem(
+                        placementSpec = spring(
+                            stiffness = Spring.StiffnessMediumLow,
+                            dampingRatio = Spring.DampingRatioLowBouncy,
+                        ),
+                    )
                     .clip(RoundedCornerShape(d(13)))
                     .background(Color(0x08FFFFFF))
                     .padding(horizontal = d(16), vertical = d(10)),
@@ -885,11 +901,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
         Spacer(Modifier.height(d(16)))
         Text("导航显隐", style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(d(4)))
-        Text("内置页与直达项都可隐藏；设置不可隐藏，避免无法返回本页。", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
+        Text("设置固定显示；其余内置页（含首页）与直达项可隐藏。", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
         Spacer(Modifier.height(d(12)))
     }
     com.hongguotv.nativeapp.ui.nav.NavLayout.BUILTIN_KEYS.forEach { key ->
-        if (key == com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEY) return@forEach
+        if (key in com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEYS) return@forEach
         val tab = Tab.entries.firstOrNull { it.name == key } ?: return@forEach
         val hidden = key in navLayout.hidden
         item("hide:$key") {
@@ -954,23 +970,24 @@ private fun NavStepButton(text: String, enabled: Boolean, onClick: () -> Unit) {
         Modifier
             .size(d(34))
             .clip(RoundedCornerShape(d(9)))
-            .background(if (focused && enabled) Rouge.Veil else Color(0x12FFFFFF))
+            .background(if (focused) Rouge.Veil else Color(0x12FFFFFF))
             .border(
                 d(1f),
                 when {
-                    !enabled -> Color.Transparent
                     focused -> Rouge.Bright
+                    !enabled -> Color(0x1AFFFFFF)
                     else -> Color(0x1FFFFFFF)
                 },
                 RoundedCornerShape(d(9)),
             )
-            .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick),
+            // 不用 enabled=false 卸载焦点，改在点击时判边界，保证上下键能停靠。
+            .clickable(interactionSource = interaction, indication = null) { if (enabled) onClick() },
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
             style = MaterialTheme.typography.titleSmall,
-            color = if (enabled) (if (focused) Paper.Pure else Paper.Secondary) else Paper.Disabled,
+            color = if (focused) Paper.Pure else if (enabled) Paper.Secondary else Paper.Disabled,
         )
     }
 }

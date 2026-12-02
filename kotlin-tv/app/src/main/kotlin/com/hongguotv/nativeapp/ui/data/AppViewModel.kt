@@ -3102,9 +3102,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         commitNavLayout(layout.copy(order = keys))
     }
 
-    /** 切换内置项显隐。设置是防呆项，永不隐藏。 */
+    /** 切换内置项显隐。设置是防呆项，永不隐藏；首页隐藏后的焦点由守卫兜底。 */
     fun setNavHidden(key: String, hidden: Boolean) {
-        if (key == com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEY) {
+        if (key in com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEYS) {
             toast("设置不能隐藏")
             return
         }
@@ -3166,22 +3166,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 设备上可启动的应用（label → 包名），供「导航直达」选择面板展示。 */
     fun launchableApps(): List<Pair<String, String>> {
-        val pm = getApplication<Application>().packageManager
-        val intent = android.content.Intent(android.content.Intent.ACTION_MAIN)
-            .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(intent, 0)
-        return apps.mapNotNull { info ->
-            val pkg = info.activityInfo.packageName
-            val label = info.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrBlank() } ?: return@mapNotNull null
-            if (pkg == getApplication<Application>().packageName) return@mapNotNull null
-            label to pkg
-        }.distinctBy { it.second }.sortedBy { it.first }
+        val ctx = getApplication<Application>()
+        val pm = ctx.packageManager
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<Pair<String, String>>()
+        // 同时收集桌面与电视两类启动入口，避免只声明 LEANBACK 的应用被漏掉。
+        listOf(
+            android.content.Intent.CATEGORY_LAUNCHER,
+            android.content.Intent.CATEGORY_LEANBACK_LAUNCHER,
+        ).forEach { category ->
+            val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(category)
+            pm.queryIntentActivities(intent, 0).forEach { info ->
+                val pkg = info.activityInfo.packageName
+                if (pkg == ctx.packageName || pkg in seen) return@forEach
+                val label = info.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrBlank() } ?: return@forEach
+                seen += pkg
+                result += label to pkg
+            }
+        }
+        return result.sortedBy { it.first }
     }
 
     /** 启动直达应用；未安装时给出提示，当前页面保持不变。 */
     fun launchShortcut(packageName: String, label: String) {
         val ctx = getApplication<Application>()
-        val launch = ctx.packageManager.getLaunchIntentForPackage(packageName)
+        val pm = ctx.packageManager
+        val launch = pm.getLaunchIntentForPackage(packageName)
+            ?: run {
+                // 只声明电视入口的应用拿不到默认启动 Intent，显式取其 LEANBACK 入口。
+                val intent = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .addCategory(android.content.Intent.CATEGORY_LEANBACK_LAUNCHER)
+                    .setPackage(packageName)
+                pm.queryIntentActivities(intent, 0).firstOrNull()?.let { info ->
+                    android.content.Intent(android.content.Intent.ACTION_MAIN)
+                        .setClassName(info.activityInfo.packageName, info.activityInfo.name)
+                }
+            }
         if (launch == null) {
             toast("未安装 $label")
             return

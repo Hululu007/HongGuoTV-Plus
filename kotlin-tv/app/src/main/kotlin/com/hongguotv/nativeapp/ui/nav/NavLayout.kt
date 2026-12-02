@@ -34,7 +34,8 @@ data class NavLayout(
     companion object {
         val BUILTIN_KEYS: List<String> = listOf("HOME", "THEATER", "RANK", "LIBRARY", "SETTINGS")
         val DEFAULT_ORDER: List<String> = BUILTIN_KEYS
-        const val LOCKED_KEY: String = "SETTINGS"
+        /** 设置是返回入口，恒定可见；首页可隐藏，隐藏时焦点由 upFocus 守卫兜底降级。 */
+        val LOCKED_KEYS: Set<String> = setOf("SETTINGS")
         const val MAX_SHORTCUTS: Int = 5
     }
 
@@ -42,9 +43,9 @@ data class NavLayout(
     fun visibleEntries(): List<NavEntry> {
         val byKey = shortcuts.associateBy { it.key }
         return order.mapNotNull { key ->
-            if (key in hidden && key != LOCKED_KEY) return@mapNotNull null
+            if (key in hidden && key !in LOCKED_KEYS) return@mapNotNull null
             when {
-                key == LOCKED_KEY -> NavEntry.Builtin(Tab.SETTINGS)
+                key in LOCKED_KEYS -> Tab.entries.firstOrNull { it.name == key && it.inTopBar }?.let { NavEntry.Builtin(it) }
                 key.startsWith("shortcut:") -> byKey[key]?.takeIf { it.enabled }
                 else -> Tab.entries.firstOrNull { it.name == key && it.inTopBar }?.let { NavEntry.Builtin(it) }
             }

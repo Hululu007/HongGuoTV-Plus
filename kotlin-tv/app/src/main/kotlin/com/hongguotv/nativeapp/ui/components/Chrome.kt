@@ -234,7 +234,6 @@ fun TopBar(
                         requester = shortcutFocus[entry.id],
                         onLeftEdge = if (index == 0) ({ reachLogo() }) else null,
                         onEnter = { onEnterContent(current) },
-                        external = true,
                     )
                 }
             }
@@ -281,19 +280,13 @@ private fun NavItem(
     requester: FocusRequester? = null,
     onLeftEdge: (() -> Unit)? = null,
     onEnter: (() -> Unit)? = null,
-    external: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val scale by animateFloatAsState(if (focused) 1.06f else 1f, tween(150), label = "nav")
     val bg by animateColorAsState(if (focused) Color(0x1FFFFFFF) else Color.Transparent, tween(150), label = "nav-bg")
     val color by animateColorAsState(
-        when {
-            focused -> Paper.Pure
-            selected -> Paper.Pure
-            external -> Gold.Bright
-            else -> Paper.Secondary
-        },
+        if (focused || selected) Paper.Pure else Paper.Secondary,
         tween(150),
         label = "nav-color",
     )
@@ -335,10 +328,10 @@ private fun NavItem(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                (if (external) "↗ " else "") + label,
+                label,
                 style = MaterialTheme.typography.titleSmall,
                 color = color,
-                fontWeight = if (selected || external) FontWeight.SemiBold else FontWeight.Medium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             )
             Box(
                 Modifier
