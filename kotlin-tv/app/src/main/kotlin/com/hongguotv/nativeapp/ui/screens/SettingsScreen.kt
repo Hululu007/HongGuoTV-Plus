@@ -9,6 +9,7 @@ import android.net.Uri
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -175,6 +176,13 @@ fun SettingsScreen(
     // 右侧内容区焦点锚点：分类导轨按「右/下」时精确落到内容区首个可聚焦项；
     // 聚焦组内请求焦点会自动交给组内第一个可聚焦子项。
     val contentFocus = remember { FocusRequester() }
+    // 切换反馈只在绘制层做(alpha)，动画值仅在 graphicsLayer lambda 内读取，
+    // 不参与 measure/placement、不触发重组，避免重现 LazyList 二次 place 崩溃。
+    val sectionEnter = remember { Animatable(0f) }
+    LaunchedEffect(section) {
+        sectionEnter.snapTo(0f)
+        sectionEnter.animateTo(1f, tween(220))
+    }
     val sections = SettingsSection.entries
 
     Row(modifier.fillMaxSize()) {
@@ -219,7 +227,9 @@ fun SettingsScreen(
                 // 收回到组内仍存在的项，避免「换一栏后光标消失」。
                 .focusRequester(contentFocus)
                 .focusGroup()
-                .focusRestorer(),
+                .focusRestorer()
+                // 分类切换淡入：纯绘制层，不参与布局与焦点几何。
+                .graphicsLayer { alpha = sectionEnter.value },
         ) {
             Text(
                 section.label,
@@ -838,6 +848,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
     val ordered = navLayout.orderedKeys()
     ordered.forEachIndexed { index, key ->
         item {
+            // 次序调整的视觉反馈：绘制层淡入微滑，仅在 graphicsLayer lambda 读数，
+            // 不参与 measure/placement(替代会二次 place 崩溃的 animateItem)。
+            val rowEnter = remember { Animatable(0f) }
+            LaunchedEffect(key) {
+                rowEnter.snapTo(0f)
+                rowEnter.animateTo(1f, tween(200))
+            }
             val isShortcut = key.startsWith("shortcut:")
             val locked = key in com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEYS
             val hidden = if (isShortcut) shortcutById[key]?.enabled == false else !locked && key in navLayout.hidden
@@ -847,6 +864,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
             } + if (hidden) " · 隐藏" else ""
             Row(
                 Modifier
+                    .graphicsLayer {
+                        alpha = rowEnter.value
+                        translationY = (1f - rowEnter.value) * 12f
+                    }
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(d(13)))
                     .background(Color(0x08FFFFFF))
