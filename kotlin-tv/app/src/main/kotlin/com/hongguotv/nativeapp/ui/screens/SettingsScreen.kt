@@ -9,7 +9,6 @@ import android.net.Uri
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -838,7 +837,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
     }
     val ordered = navLayout.orderedKeys()
     ordered.forEachIndexed { index, key ->
-        item("order:$key") {
+        item {
             val isShortcut = key.startsWith("shortcut:")
             val locked = key in com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEYS
             val hidden = if (isShortcut) shortcutById[key]?.enabled == false else !locked && key in navLayout.hidden
@@ -846,23 +845,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
                 isShortcut -> shortcutById[key]?.label ?: key
                 else -> Tab.entries.firstOrNull { it.name == key }?.label ?: key
             } + if (hidden) " · 隐藏" else ""
-            val atTop = index == 0
-            val atBottom = index == ordered.lastIndex
             Row(
                 Modifier
                     .fillMaxWidth()
-                    // 首尾行吞掉越界方向键，焦点停在行内而不是跳到顶栏导航。
-                    .onPreviewKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown) false
-                        else (atTop && event.key == Key.DirectionUp) ||
-                            (atBottom && event.key == Key.DirectionDown)
-                    }
-                    .animateItem(
-                        placementSpec = spring(
-                            stiffness = Spring.StiffnessMediumLow,
-                            dampingRatio = Spring.DampingRatioLowBouncy,
-                        ),
-                    )
                     .clip(RoundedCornerShape(d(13)))
                     .background(Color(0x08FFFFFF))
                     .padding(horizontal = d(16), vertical = d(10)),
@@ -900,14 +885,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
         Spacer(Modifier.height(d(16)))
         Text("导航显隐", style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(d(4)))
-        Text("设置固定显示；其余内置页（含首页）与直达项可隐藏。", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
+        Text("首页与设置固定显示；其余内置页与直达项可隐藏。", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
         Spacer(Modifier.height(d(12)))
     }
     com.hongguotv.nativeapp.ui.nav.NavLayout.BUILTIN_KEYS.forEach { key ->
         if (key in com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEYS) return@forEach
         val tab = Tab.entries.firstOrNull { it.name == key } ?: return@forEach
         val hidden = key in navLayout.hidden
-        item("hide:$key") {
+        item {
             SettingRow(
                 title = tab.label,
                 description = if (hidden) "已隐藏 · 顶栏不显示" else "显示在顶栏",
@@ -918,7 +903,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
         }
     }
     navLayout.shortcuts.forEach { s ->
-        item("hide:${s.id}") {
+        item {
             SettingRow(
                 title = "↗ ${s.label}",
                 description = if (s.enabled) "显示在顶栏" else "已隐藏 · 顶栏不显示",
@@ -941,7 +926,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
         Spacer(Modifier.height(d(12)))
     }
     navLayout.shortcuts.forEach { s ->
-        item(s.id) {
+        item {
             SettingRow(
                 title = "↗ ${s.label}",
                 description = s.packageName,

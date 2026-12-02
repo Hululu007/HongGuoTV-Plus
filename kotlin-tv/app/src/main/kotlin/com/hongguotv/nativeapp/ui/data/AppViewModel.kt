@@ -3102,10 +3102,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         commitNavLayout(layout.copy(order = keys))
     }
 
-    /** 切换内置项显隐。设置是防呆项，永不隐藏；首页隐藏后的焦点由守卫兜底。 */
+    /** 切换内置项显隐。首页与设置是防呆项，永不隐藏。 */
     fun setNavHidden(key: String, hidden: Boolean) {
         if (key in com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEYS) {
-            toast("设置不能隐藏")
+            toast("首页与设置不能隐藏")
             return
         }
         val layout = _navLayout.value

@@ -34,12 +34,12 @@ data class NavLayout(
     companion object {
         val BUILTIN_KEYS: List<String> = listOf("HOME", "THEATER", "RANK", "LIBRARY", "SETTINGS")
         val DEFAULT_ORDER: List<String> = BUILTIN_KEYS
-        /** 设置是返回入口，恒定可见；首页可隐藏，隐藏时焦点由 upFocus 守卫兜底降级。 */
-        val LOCKED_KEYS: Set<String> = setOf("SETTINGS")
+        /** 首页是启动落地页、设置是返回入口；两者恒定可见，隐藏会让启动页顶栏锚点悬空。 */
+        val LOCKED_KEYS: Set<String> = setOf("HOME", "SETTINGS")
         const val MAX_SHORTCUTS: Int = 5
     }
 
-    /** 顶栏实际渲染的项：按 order 排列，剔除隐藏项与停用的直达项。设置永不隐藏。 */
+    /** 顶栏实际渲染的项：按 order 排列，剔除隐藏项与停用的直达项。首页与设置永不隐藏。 */
     fun visibleEntries(): List<NavEntry> {
         val byKey = shortcuts.associateBy { it.key }
         return order.mapNotNull { key ->
