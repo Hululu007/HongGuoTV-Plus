@@ -230,12 +230,14 @@ fun SettingsScreen(
                 // 焦点锁在内容区：上下方向走到顶/底时不再外逃到顶栏导航。
                 // 只在"离开本组"时拦截 Up/Down，组内(次序↔显隐)的正常上下移动、
                 // 以及左右切分类都不受影响，也不吞任何按键事件。
-                .focusProperties { exit = { dir ->
-                    when (dir) {
-                        FocusDirection.Up, FocusDirection.Down -> FocusRequester.Cancel
-                        else -> FocusRequester.Default
+                .focusProperties {
+                    onExit = {
+                        when (requestedFocusDirection) {
+                            FocusDirection.Up, FocusDirection.Down -> cancelFocusChange()
+                            else -> Unit
+                        }
                     }
-                } }
+                }
                 .focusGroup()
                 .focusRestorer()
                 // 分类切换淡入：纯绘制层，不参与布局与焦点几何。
