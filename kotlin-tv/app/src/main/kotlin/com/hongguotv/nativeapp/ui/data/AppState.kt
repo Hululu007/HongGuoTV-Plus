@@ -237,6 +237,7 @@ data class SettingsSnapshot(
     val remoteDown: String = "next",
     val remoteConfirm: String = "play_pause",
     val remoteMenu: String = "menu",
+    val homeIndicatorAction: String = "network",
     // ---- 网络 ----
     val dnsProvider: String = "tencent",
     val dnsCustom: String = "",

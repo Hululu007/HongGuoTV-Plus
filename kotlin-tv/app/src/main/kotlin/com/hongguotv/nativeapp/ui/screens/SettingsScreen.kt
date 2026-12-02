@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -39,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
@@ -104,6 +106,7 @@ import com.hongguotv.nativeapp.ui.data.RemoteKey
 import com.hongguotv.nativeapp.ui.data.ScriptUpdateState
 import com.hongguotv.nativeapp.ui.data.SettingsSnapshot
 import com.hongguotv.nativeapp.ui.data.videoInfoLabel
+import com.hongguotv.nativeapp.ui.nav.Tab
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
@@ -118,6 +121,7 @@ private enum class SettingsSection(val label: String, val icon: ImageVector) {
     DANMAKU("弹幕", Icons.Rounded.Subtitles),
     APPEARANCE("显示", Icons.Rounded.Palette),
     CONTROL("按键", Icons.Rounded.Gamepad),
+    LAYOUT("布局", Icons.Rounded.Dashboard),
     NETWORK("网络", Icons.Rounded.Wifi),
     DATA("数据", Icons.Rounded.Storage),
     ABOUT("关于", Icons.Rounded.Info),
@@ -151,6 +155,7 @@ fun SettingsScreen(
     var diagnosticsText by remember { mutableStateOf("") }
     val apiStatus by vm.apiStatus.collectAsStateWithLifecycle()
     val scriptUpdate by vm.scriptUpdate.collectAsStateWithLifecycle()
+    val navLayout by vm.navLayout.collectAsStateWithLifecycle()
     // 冷启动那次检测被系统打断时，进入网络栏补一次。
     LaunchedEffect(section) {
         if (section == SettingsSection.NETWORK && !apiStatus.running && apiStatus.okCount == 0 && apiStatus.failedCount == 0) {
@@ -164,6 +169,8 @@ fun SettingsScreen(
     var showComponents by remember { mutableStateOf(false) }
     var showSoftwareInfo by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
+    var shortcutPicker by remember { mutableStateOf(false) }
+    var shortcutRename by remember { mutableStateOf<com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut?>(null) }
 
     // 右侧内容区焦点锚点：分类导轨按「右/下」时精确落到内容区首个可聚焦项；
     // 聚焦组内请求焦点会自动交给组内第一个可聚焦子项。
@@ -227,6 +234,12 @@ fun SettingsScreen(
                     SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { blockEditor = true }, { confirm = it })
                     SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm) { choice = it }
                     SettingsSection.CONTROL -> controlPanel(snapshot, vm) { choice = it }
+                    SettingsSection.LAYOUT -> layoutPanel(
+                        navLayout = navLayout,
+                        vm = vm,
+                        onPickShortcut = { shortcutPicker = true },
+                        onRename = { shortcutRename = it },
+                    )
                     SettingsSection.NETWORK -> networkPanel(
                         apiStatus = apiStatus,
                         script = scriptUpdate,
@@ -280,6 +293,20 @@ fun SettingsScreen(
             current = snapshot.dnsCustom,
             onSave = { vm.setDnsCustom(it) },
             onDismiss = { customDns = false },
+        )
+    }
+    if (shortcutPicker) {
+        ShortcutPickerDialog(
+            apps = remember { vm.launchableApps() },
+            onPick = { label, pkg -> vm.addShortcut(label, pkg) },
+            onDismiss = { shortcutPicker = false },
+        )
+    }
+    shortcutRename?.let { target ->
+        ShortcutRenameDialog(
+            current = target.label,
+            onSave = { vm.renameShortcut(target.id, it) },
+            onDismiss = { shortcutRename = null },
         )
     }
     if (showPlaybackDiagnostics) {
@@ -671,7 +698,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
     item {
         SettingRow(
             title = "实时网速",
-            description = "播放页右下角显示当前下载速度",
+            description = "播放页显示当前下载速度",
             toggle = snapshot.showNetworkSpeed,
             onToggle = { vm.setShowNetworkSpeed(it) },
         )
@@ -697,6 +724,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
 // ------------------------------------------------------------------ 按键
 
 private val remoteActionChoices = PlaybackExtras.REMOTE_ACTION_LABELS.map { (key, label) -> Choice(key, label) }
+private val homeIndicatorChoices = PlaybackExtras.HOME_INDICATOR_LABELS.map { (key, label) ->
+    Choice(
+        key,
+        label,
+        if (key == PlaybackExtras.INDICATOR_RECOMMEND) "即刻放映" else "链路诊断",
+    )
+}
 
 private fun remoteActionLabel(action: String): String = PlaybackExtras.actionLabel(action)
 
@@ -705,14 +739,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.controlPanel(
     vm: AppViewModel,
     onChoice: (ChoiceRequest) -> Unit,
 ) {
-    item {
-        SettingRow(
-            title = "屏幕返回按钮",
-            description = "各页面顶部显示可点击的返回箭头；遥控器返回键始终可用",
-            toggle = snapshot.showScreenBack,
-            onToggle = { vm.setShowScreenBack(it) },
-        )
-    }
     item {
         SettingRow(
             title = "上键",
@@ -768,6 +794,293 @@ private fun androidx.compose.foundation.lazy.LazyListScope.controlPanel(
                 )
             },
         )
+    }
+    item {
+        SettingRow(
+            title = "首页信标",
+            description = "轻触顶栏四叶信标的响应",
+            value = PlaybackExtras.homeIndicatorLabel(snapshot.homeIndicatorAction),
+            onClick = {
+                onChoice(
+                    ChoiceRequest("首页信标", homeIndicatorChoices, snapshot.homeIndicatorAction) {
+                        vm.setHomeIndicatorAction(it)
+                    },
+                )
+            },
+        )
+    }
+    item {
+        SettingRow(
+            title = "屏幕返回按钮",
+            description = "各页面顶部显示可点击的返回箭头；遥控器返回键始终可用",
+            toggle = snapshot.showScreenBack,
+            onToggle = { vm.setShowScreenBack(it) },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ 布局
+
+private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
+    navLayout: com.hongguotv.nativeapp.ui.nav.NavLayout,
+    vm: AppViewModel,
+    onPickShortcut: () -> Unit,
+    onRename: (com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut) -> Unit,
+) {
+    val shortcutById = navLayout.shortcuts.associateBy { "shortcut:${it.id}" }
+
+    item {
+        Text("导航次序", style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(d(4)))
+        Text("左右键选择，确定键调节位置；顶栏按此顺序排列。", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
+        Spacer(Modifier.height(d(12)))
+    }
+    val ordered = navLayout.orderedKeys()
+    ordered.forEachIndexed { index, key ->
+        item("order:$key") {
+            val isShortcut = key.startsWith("shortcut:")
+            val hidden = if (isShortcut) shortcutById[key]?.enabled == false else key in navLayout.hidden
+            val label = when {
+                key == com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEY -> "设置 · 固定"
+                isShortcut -> shortcutById[key]?.label ?: key
+                else -> Tab.entries.firstOrNull { it.name == key }?.label ?: key
+            } + if (hidden) " · 隐藏" else ""
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(d(13)))
+                    .background(Color(0x08FFFFFF))
+                    .padding(horizontal = d(16), vertical = d(10)),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(d(30))
+                        .clip(CircleShape)
+                        .background(if (isShortcut) Color(0x26E7BE7C) else Color(0x18FFFFFF)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "${index + 1}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isShortcut) Gold.Bright else Paper.Primary,
+                    )
+                }
+                Spacer(Modifier.width(d(14)))
+                Text(
+                    (if (isShortcut) "↗ " else "") + label,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (hidden) Paper.Disabled else Paper.Primary,
+                    modifier = Modifier.weight(1f),
+                )
+                NavStepButton("↑", enabled = index > 0) { vm.moveNavKey(key, -1) }
+                Spacer(Modifier.width(d(8)))
+                NavStepButton("↓", enabled = index < ordered.lastIndex) { vm.moveNavKey(key, 1) }
+            }
+            Spacer(Modifier.height(d(6)))
+        }
+    }
+
+    item {
+        Spacer(Modifier.height(d(16)))
+        Text("导航显隐", style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(d(4)))
+        Text("内置页与直达项都可隐藏；设置不可隐藏，避免无法返回本页。", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
+        Spacer(Modifier.height(d(12)))
+    }
+    com.hongguotv.nativeapp.ui.nav.NavLayout.BUILTIN_KEYS.forEach { key ->
+        if (key == com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEY) return@forEach
+        val tab = Tab.entries.firstOrNull { it.name == key } ?: return@forEach
+        val hidden = key in navLayout.hidden
+        item("hide:$key") {
+            SettingRow(
+                title = tab.label,
+                description = if (hidden) "已隐藏 · 顶栏不显示" else "显示在顶栏",
+                toggle = !hidden,
+                onToggle = { vm.setNavHidden(key, !it) },
+            )
+            Spacer(Modifier.height(d(6)))
+        }
+    }
+    navLayout.shortcuts.forEach { s ->
+        item("hide:${s.id}") {
+            SettingRow(
+                title = "↗ ${s.label}",
+                description = if (s.enabled) "显示在顶栏" else "已隐藏 · 顶栏不显示",
+                toggle = s.enabled,
+                onToggle = { vm.setShortcutEnabled(s.id, it) },
+            )
+            Spacer(Modifier.height(d(6)))
+        }
+    }
+
+    item {
+        Spacer(Modifier.height(d(16)))
+        Text("导航直达", style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(d(4)))
+        Text(
+            "点顶栏直达项唤起对应应用，退出后回到红果 TV。最多 ${com.hongguotv.nativeapp.ui.nav.NavLayout.MAX_SHORTCUTS} 个。",
+            style = MaterialTheme.typography.bodySmall,
+            color = Paper.Tertiary,
+        )
+        Spacer(Modifier.height(d(12)))
+    }
+    navLayout.shortcuts.forEach { s ->
+        item(s.id) {
+            SettingRow(
+                title = "↗ ${s.label}",
+                description = s.packageName,
+            )
+            Spacer(Modifier.height(d(8)))
+            Row(horizontalArrangement = Arrangement.spacedBy(d(10))) {
+                TvButton("改名", onClick = { onRename(s) }, tone = ButtonTone.Ghost)
+                TvButton("删除", onClick = { vm.removeShortcut(s.id) }, tone = ButtonTone.Ghost)
+            }
+            Spacer(Modifier.height(d(10)))
+        }
+    }
+    item {
+        val full = navLayout.shortcuts.size >= com.hongguotv.nativeapp.ui.nav.NavLayout.MAX_SHORTCUTS
+        TvButton("＋ 添加直达应用", onClick = onPickShortcut, tone = ButtonTone.Primary, enabled = !full)
+        Spacer(Modifier.height(d(6)))
+    }
+}
+
+@Composable
+private fun NavStepButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Box(
+        Modifier
+            .size(d(34))
+            .clip(RoundedCornerShape(d(9)))
+            .background(if (focused && enabled) Rouge.Veil else Color(0x12FFFFFF))
+            .border(
+                d(1f),
+                when {
+                    !enabled -> Color.Transparent
+                    focused -> Rouge.Bright
+                    else -> Color(0x1FFFFFFF)
+                },
+                RoundedCornerShape(d(9)),
+            )
+            .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.titleSmall,
+            color = if (enabled) (if (focused) Paper.Pure else Paper.Secondary) else Paper.Disabled,
+        )
+    }
+}
+
+/** 从设备已安装应用里挑一个作为直达；搜索框支持按名字/包名过滤与手动包名。 */
+@Composable
+private fun ShortcutPickerDialog(
+    apps: List<Pair<String, String>>,
+    onPick: (String, String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(query, apps) {
+        val q = query.trim()
+        if (q.isEmpty()) apps else apps.filter { (label, pkg) ->
+            label.contains(q, ignoreCase = true) || pkg.contains(q, ignoreCase = true)
+        }
+    }
+    AppDialog(
+        title = "添加直达应用",
+        message = "选择设备上的应用，或输入包名。点顶栏该应用名即可唤起。",
+        confirmText = "返回",
+        dismissText = null,
+        onConfirm = onDismiss,
+        onDismiss = onDismiss,
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(d(12)))
+                    .background(Color(0x0FFFFFFF))
+                    .padding(horizontal = d(16), vertical = d(12)),
+            ) {
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Paper.Pure, fontSize = MaterialTheme.typography.titleSmall.fontSize),
+                    cursorBrush = SolidColor(Rouge.Bright),
+                    decorationBox = { inner ->
+                        if (query.isEmpty()) Text("搜索应用名或包名", style = MaterialTheme.typography.titleSmall, color = Paper.Disabled)
+                        inner()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Spacer(Modifier.height(d(12)))
+            val showManual = query.trim().contains('.')
+            if (showManual) {
+                TvButton("使用包名「${query.trim()}」", onClick = {
+                    onPick(query.trim().substringAfterLast('.'), query.trim())
+                    onDismiss()
+                }, tone = ButtonTone.Primary)
+                Spacer(Modifier.height(d(10)))
+            }
+            LazyColumn(Modifier.fillMaxWidth().height(d(300)), verticalArrangement = Arrangement.spacedBy(d(6))) {
+                items(filtered.size) { i ->
+                    val (label, pkg) = filtered[i]
+                    SettingRow(title = label, description = pkg, onClick = {
+                        onPick(label, pkg)
+                        onDismiss()
+                    })
+                }
+                if (filtered.isEmpty() && !showManual) {
+                    item {
+                        Text("没有匹配的应用，可输入完整包名。", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShortcutRenameDialog(
+    current: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var draft by remember { mutableStateOf(current) }
+    val ime = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    AppDialog(
+        title = "修改直达名称",
+        message = "这个名字显示在顶栏导航里。",
+        confirmText = "保存",
+        onConfirm = {
+            focusManager.clearFocus(); ime?.hide()
+            onSave(draft)
+            onDismiss()
+        },
+        onDismiss = { focusManager.clearFocus(); ime?.hide(); onDismiss() },
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(d(12)))
+                .background(Color(0x0FFFFFFF))
+                .padding(horizontal = d(16), vertical = d(12)),
+        ) {
+            BasicTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                singleLine = true,
+                textStyle = TextStyle(color = Paper.Pure, fontSize = MaterialTheme.typography.titleSmall.fontSize),
+                cursorBrush = SolidColor(Rouge.Bright),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 

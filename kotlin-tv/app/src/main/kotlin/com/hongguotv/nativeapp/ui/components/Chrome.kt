@@ -92,6 +92,10 @@ fun TopBar(
     onSelect: (Tab) -> Unit,
     onSearch: () -> Unit,
     onCast: () -> Unit = {},
+    /** 顶栏可见项（内置页 + 直达），按用户自定义次序排列；空时回退到内置项。 */
+    navEntries: List<com.hongguotv.nativeapp.ui.nav.NavEntry> = emptyList(),
+    onSelectEntry: (com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut) -> Unit = {},
+    shortcutFocus: Map<String, FocusRequester> = emptyMap(),
     modifier: Modifier = Modifier,
     elevated: Boolean = false,
     clock: String = "",
@@ -206,19 +210,33 @@ fun TopBar(
         }
         Spacer(Modifier.width(d(30)))
         Row(horizontalArrangement = Arrangement.spacedBy(d(6)), verticalAlignment = Alignment.CenterVertically) {
-            val visible = Tab.entries.filter { it.inTopBar }
-            visible.forEachIndexed { index, tab ->
-                NavItem(
-                    tab = tab,
-                    selected = tab == current,
-                    onClick = { onSelect(tab) },
-                    // 无论焦点停在哪个导航项，「下」都进入当前已选页面，
-                    // 不把焦点所在项误当成页面切换指令。
-                    downEntry = contentEntry,
-                    requester = tabFocus[tab],
-                    onLeftEdge = if (index == 0) ({ reachLogo() }) else null,
-                    onEnter = { onEnterContent(current) },
-                )
+            val entries = navEntries.ifEmpty {
+                Tab.entries.filter { it.inTopBar }.map { com.hongguotv.nativeapp.ui.nav.NavEntry.Builtin(it) }
+            }
+            entries.forEachIndexed { index, entry ->
+                when (entry) {
+                    is com.hongguotv.nativeapp.ui.nav.NavEntry.Builtin -> NavItem(
+                        label = entry.tab.label,
+                        selected = entry.tab == current,
+                        onClick = { onSelect(entry.tab) },
+                        // 无论焦点停在哪个导航项，「下」都进入当前已选页面，
+                        // 不把焦点所在项误当成页面切换指令。
+                        downEntry = contentEntry,
+                        requester = tabFocus[entry.tab],
+                        onLeftEdge = if (index == 0) ({ reachLogo() }) else null,
+                        onEnter = { onEnterContent(current) },
+                    )
+                    is com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut -> NavItem(
+                        label = entry.label,
+                        selected = false,
+                        onClick = { onSelectEntry(entry) },
+                        downEntry = contentEntry,
+                        requester = shortcutFocus[entry.id],
+                        onLeftEdge = if (index == 0) ({ reachLogo() }) else null,
+                        onEnter = { onEnterContent(current) },
+                        external = true,
+                    )
+                }
             }
         }
         Spacer(Modifier.weight(1f))
@@ -256,13 +274,14 @@ fun TopBar(
 
 @Composable
 private fun NavItem(
-    tab: Tab,
+    label: String,
     selected: Boolean,
     onClick: () -> Unit,
     downEntry: FocusRequester? = null,
     requester: FocusRequester? = null,
     onLeftEdge: (() -> Unit)? = null,
     onEnter: (() -> Unit)? = null,
+    external: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -272,6 +291,7 @@ private fun NavItem(
         when {
             focused -> Paper.Pure
             selected -> Paper.Pure
+            external -> Gold.Bright
             else -> Paper.Secondary
         },
         tween(150),
@@ -315,10 +335,10 @@ private fun NavItem(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                tab.label,
+                (if (external) "↗ " else "") + label,
                 style = MaterialTheme.typography.titleSmall,
                 color = color,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                fontWeight = if (selected || external) FontWeight.SemiBold else FontWeight.Medium,
             )
             Box(
                 Modifier

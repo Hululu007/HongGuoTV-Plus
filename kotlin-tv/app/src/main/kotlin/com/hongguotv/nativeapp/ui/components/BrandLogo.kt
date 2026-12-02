@@ -42,7 +42,7 @@ import com.hongguotv.nativeapp.ui.theme.d
  * 四片光叶朝向同一圆心，顺时针分别对应首页、搜索、播放、剧场。
  * 正常时是青玉绿，异常胭脂红，检测中鎏金，未检测暖金——未检测不用灰色，
  * 否则冷启动第一眼会像「坏了」。中心保留一颗鎏金核，让它同时是品牌 logo。
- * 检测进行中叶片缓慢旋转；聚焦时外环点亮。
+ * 检测中或聚焦（选中）时叶片缓慢旋转，其余时间固定在 45°；辉光与中心核持续明暗呼吸，聚焦时外环点亮。
  */
 @Composable
 fun ApiStatusBrandMark(
@@ -61,10 +61,11 @@ fun ApiStatusBrandMark(
         animationSpec = infiniteRepeatable(tween(5200, easing = LinearEasing), RepeatMode.Restart),
         label = "api-brand-spin",
     )
+    // 呼吸幅度放大到 0.5~1，让平时（叶片不转时）的灯也有明显的明暗起伏。
     val breath by animation.animateFloat(
-        initialValue = 0.80f,
+        initialValue = 0.50f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        animationSpec = infiniteRepeatable(tween(1600, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "api-brand-breath",
     )
     val accent = state.overall.tint()
@@ -81,17 +82,18 @@ fun ApiStatusBrandMark(
             val center = Offset(this.size.width / 2f, this.size.height / 2f)
             val radius = this.size.minDimension / 2f
 
-            // 极淡的状态色光晕：让灯在深色顶栏里有「亮着」的感觉，而不是贴上去的图标。
+            // 状态色辉光：平时随呼吸明显明暗起伏（发光感），聚焦时整体更亮。
+            val glowAlpha = if (focused) 0.30f + 0.22f * breath else 0.10f + 0.26f * breath
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        accent.copy(alpha = (if (focused) 0.30f else 0.15f) * (0.72f + 0.28f * breath)),
+                        accent.copy(alpha = glowAlpha),
                         Color.Transparent,
                     ),
                     center = center,
-                    radius = radius,
+                    radius = radius * (0.92f + 0.16f * breath),
                 ),
-                radius = radius,
+                radius = radius * (0.92f + 0.16f * breath),
                 center = center,
             )
             drawCircle(
@@ -107,7 +109,7 @@ fun ApiStatusBrandMark(
                 style = Stroke(width = 0.7.dp.toPx()),
             )
 
-            val rotation = if (state.running) spin else 45f
+            val rotation = if (state.running || focused) spin else 45f
             val leafBase = radius * 0.18f
             val leafTip = radius * 0.74f
             val halfWidth = radius * 0.235f
@@ -141,11 +143,11 @@ fun ApiStatusBrandMark(
                 }
             }
 
-            // 中心鎏金核：品牌识别点，也是「四叶朝向同一圆心」的视觉锚。
-            drawCircle(Gold.Deep.copy(alpha = 0.32f), radius = radius * 0.20f, center = center)
+            // 中心鎏金核：品牌识别点，也是「四叶朝向同一圆心」的视觉锚，随呼吸一起明灭。
+            drawCircle(Gold.Deep.copy(alpha = 0.22f + 0.20f * breath), radius = radius * 0.20f, center = center)
             drawCircle(Color(0x2EFFFFFF), radius = radius * 0.13f, center = center)
-            drawCircle(Gold.Core.copy(alpha = 0.92f), radius = radius * 0.105f, center = center)
-            drawCircle(Color.White.copy(alpha = 0.80f), radius = radius * 0.035f, center = center)
+            drawCircle(Gold.Core.copy(alpha = 0.62f + 0.36f * breath), radius = radius * 0.105f, center = center)
+            drawCircle(Color.White.copy(alpha = 0.55f + 0.40f * breath), radius = radius * 0.035f, center = center)
         }
     }
 }

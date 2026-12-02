@@ -50,6 +50,12 @@ class PlaybackExtras(context: Context) {
         get() = prefs.getInt(KEY_SEEK_STEP, 10).takeIf { it in SEEK_STEPS } ?: 10
         set(value) { prefs.edit().putInt(KEY_SEEK_STEP, value).apply() }
 
+    /** 首页指示灯点按后的响应：默认看网络状态，也可直接进入推荐流。 */
+    var homeIndicatorAction: String
+        get() = prefs.getString(KEY_HOME_INDICATOR, INDICATOR_NETWORK)
+            ?.takeIf { it in HOME_INDICATOR_ACTIONS } ?: INDICATOR_NETWORK
+        set(value) { prefs.edit().putString(KEY_HOME_INDICATOR, value.takeIf { it in HOME_INDICATOR_ACTIONS } ?: INDICATOR_NETWORK).apply() }
+
     private fun remoteAction(key: String, fallback: String) =
         prefs.getString(key, fallback)?.takeIf { it in REMOTE_ACTIONS } ?: fallback
 
@@ -82,6 +88,10 @@ class PlaybackExtras(context: Context) {
         private const val KEY_POSTER_COLUMNS = "posterColumns"
         private const val KEY_HERO_SOURCE = "heroSource"
         private const val KEY_DANMAKU_COLOR = "danmakuColorMode"
+        private const val KEY_HOME_INDICATOR = "homeIndicatorAction"
+        const val INDICATOR_NETWORK = "network"
+        const val INDICATOR_RECOMMEND = "recommend"
+        private val HOME_INDICATOR_ACTIONS = listOf(INDICATOR_NETWORK, INDICATOR_RECOMMEND)
         const val REMOTE_PREVIOUS = "previous"
         const val REMOTE_NEXT = "next"
         const val REMOTE_MENU = "menu"
@@ -111,6 +121,15 @@ class PlaybackExtras(context: Context) {
 
         fun actionLabel(action: String): String =
             REMOTE_ACTION_LABELS.firstOrNull { it.first == action }?.second ?: "无操作"
+
+        /** 首页指示灯点按行为的高级文案，设置项与摘要共用。 */
+        val HOME_INDICATOR_LABELS: List<Pair<String, String>> = listOf(
+            INDICATOR_RECOMMEND to "开启推荐放映",
+            INDICATOR_NETWORK to "查看链路状态",
+        )
+
+        fun homeIndicatorLabel(action: String): String =
+            HOME_INDICATOR_LABELS.firstOrNull { it.first == action }?.second ?: "查看链路状态"
 
         /**
          * 播放器右下角的按键提示。完全由用户设置推导，设置一改这里就跟着变，

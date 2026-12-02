@@ -31,6 +31,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hongguotv.nativeapp.AppUpdateInstaller
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.BuildConfig
+import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.ui.components.AmbientBackground
 import com.hongguotv.nativeapp.ui.components.ApiStatusDialog
 import com.hongguotv.nativeapp.ui.components.LoadingState
@@ -70,6 +71,13 @@ import java.util.Locale
 @Composable
 fun HongguoApp(vm: AppViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val navLayout by vm.navLayout.collectAsStateWithLifecycle()
+    val navEntries = remember(navLayout) { navLayout.visibleEntries() }
+    /** 直达项的焦点锚点：随可见项派生，保证每个直达项都有稳定 requester。 */
+    val shortcutAnchors = remember(navEntries) {
+        navEntries.filterIsInstance<com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut>()
+            .associate { it.id to FocusRequester() }
+    }
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var route by remember { mutableStateOf<Route>(Route.Main) }
     // 启动门控：开关开启时，feed 就绪前显示启动态而不是首页——满足「打开就播 feed、不闪首页」。
@@ -105,6 +113,30 @@ fun HongguoApp(vm: AppViewModel) {
     // 启动选剧池的后台补齐在 PlayerRoute 内单独订阅（filledStartupCandidates）；
     // 切剧索引与换剧逻辑已下沉到 PlayerScreen / PlayerSession，顶层不再需要这份快照。
     val snapshot = remember(state.library.version, state.settingsRevision) { runCatching { vm.settingsSnapshot() }.getOrNull() }
+
+    // 首页信标点按：按用户配置分流——默认看链路状态，或即刻进入推荐放映。
+    // 推荐放映走 recommendForIndicator（复用候选池、池空才按需拉一页），可反复进入，不等开机门控。
+    val onHomeIndicatorClick: () -> Unit = {
+        if (snapshot?.homeIndicatorAction == PlaybackExtras.INDICATOR_RECOMMEND) {
+            appScope.launch {
+                val candidates = vm.recommendForIndicator()
+                if (candidates.isEmpty()) {
+                    vm.toast("推荐暂未就绪，请稍后再试")
+                } else {
+                    val first = candidates.first()
+                    route = Route.Player(
+                        series = first,
+                        episodes = first.episodes,
+                        episodeIndex = 0,
+                        startupCandidates = candidates,
+                        startupIndex = 0,
+                    )
+                }
+            }
+        } else {
+            showApiStatus = true
+        }
+    }
 
     // 全新安装没有内置脚本：先下载再进主界面，避免空门面渲染出一堆错误态。
     if (state.scriptSetup.active) {
@@ -476,6 +508,9 @@ fun HongguoApp(vm: AppViewModel) {
                     TopBar(
                         current = tab,
                         onSelect = { selected -> tab = selected },
+                        navEntries = navEntries,
+                        onSelectEntry = { entry -> vm.launchShortcut(entry.packageName, entry.label) },
+                        shortcutFocus = shortcutAnchors,
                         onSearch = { vm.openSearch(); route = Route.Search },
                         onCast = { route = Route.Cast },
                         elevated = false,
@@ -491,7 +526,7 @@ fun HongguoApp(vm: AppViewModel) {
                             }
                         },
                         apiStatus = apiStatus,
-                        onApiStatus = { showApiStatus = true },
+                        onApiStatus = onHomeIndicatorClick,
                         contentEntry = entryOf(tab)?.takeIf { contentReady },
                         tabFocus = tabAnchors,
                         onNavFocusChanged = { navFocused = it },

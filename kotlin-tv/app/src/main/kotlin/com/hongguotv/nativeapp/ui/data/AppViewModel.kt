@@ -163,6 +163,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _startupCandidates = MutableStateFlow<List<Series>>(emptyList())
     val startupCandidates: StateFlow<List<Series>> = _startupCandidates.asStateFlow()
     private var startupFillJob: Job? = null
+
+    /** 顶栏布局（次序/显隐/直达）：独立持久化，改动即时反映到顶栏。 */
+    private val navLayoutStore = com.hongguotv.nativeapp.ui.nav.NavLayoutStore(app)
+    private val _navLayout = MutableStateFlow(navLayoutStore.load())
+    val navLayout: StateFlow<com.hongguotv.nativeapp.ui.nav.NavLayout> = _navLayout.asStateFlow()
     /**
      * 三个剧种（真人/漫剧/AI）首部的独立预热 Job。必须从 startupFillJob 拆出来：
      * feed 刷新会 cancel 后者，若预热挂在它里面，用户一切标签就白预热了。
@@ -3079,6 +3084,112 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 设置
 
+    // ---- 顶栏布局：次序 / 显隐 / 直达 ----
+
+    private fun commitNavLayout(next: com.hongguotv.nativeapp.ui.nav.NavLayout) {
+        _navLayout.value = next
+        navLayoutStore.save(next)
+    }
+
+    /** 把某个 key 在次序里上移（-1）或下移（+1）。 */
+    fun moveNavKey(key: String, delta: Int) {
+        val layout = _navLayout.value
+        val keys = layout.orderedKeys().toMutableList()
+        val from = keys.indexOf(key)
+        val to = from + delta
+        if (from < 0 || to < 0 || to >= keys.size) return
+        java.util.Collections.swap(keys, from, to)
+        commitNavLayout(layout.copy(order = keys))
+    }
+
+    /** 切换内置项显隐。设置是防呆项，永不隐藏。 */
+    fun setNavHidden(key: String, hidden: Boolean) {
+        if (key == com.hongguotv.nativeapp.ui.nav.NavLayout.LOCKED_KEY) {
+            toast("设置不能隐藏")
+            return
+        }
+        val layout = _navLayout.value
+        val next = layout.hidden.toMutableSet().apply { if (hidden) add(key) else remove(key) }
+        commitNavLayout(layout.copy(hidden = next))
+    }
+
+    /** 新增直达项，返回是否成功（达到上限或包名重复时失败）。 */
+    fun addShortcut(label: String, packageName: String): Boolean {
+        val layout = _navLayout.value
+        val pkg = packageName.trim()
+        if (pkg.isBlank()) return false
+        if (layout.shortcuts.size >= com.hongguotv.nativeapp.ui.nav.NavLayout.MAX_SHORTCUTS) {
+            toast("直达最多 ${com.hongguotv.nativeapp.ui.nav.NavLayout.MAX_SHORTCUTS} 个")
+            return false
+        }
+        if (layout.shortcuts.any { it.packageName.equals(pkg, ignoreCase = true) }) {
+            toast("这个应用已经在直达里了")
+            return false
+        }
+        val item = com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut(
+            id = "s" + System.currentTimeMillis().toString(36),
+            label = label.trim().ifBlank { pkg.substringAfterLast('.') },
+            packageName = pkg,
+        )
+        commitNavLayout(layout.copy(
+            shortcuts = layout.shortcuts + item,
+            order = layout.order + item.key,
+        ))
+        toast("已添加直达 · ${item.label}")
+        return true
+    }
+
+    fun removeShortcut(id: String) {
+        val layout = _navLayout.value
+        val key = "shortcut:$id"
+        commitNavLayout(layout.copy(
+            shortcuts = layout.shortcuts.filterNot { it.id == id },
+            order = layout.order.filterNot { it == key },
+            hidden = layout.hidden - key,
+        ))
+        toast("已移除直达")
+    }
+
+    fun setShortcutEnabled(id: String, enabled: Boolean) {
+        val layout = _navLayout.value
+        commitNavLayout(layout.copy(
+            shortcuts = layout.shortcuts.map { if (it.id == id) it.copy(enabled = enabled) else it },
+        ))
+    }
+
+    fun renameShortcut(id: String, label: String) {
+        val layout = _navLayout.value
+        commitNavLayout(layout.copy(
+            shortcuts = layout.shortcuts.map { if (it.id == id) it.copy(label = label.trim().ifBlank { it.label }) else it },
+        ))
+    }
+
+    /** 设备上可启动的应用（label → 包名），供「导航直达」选择面板展示。 */
+    fun launchableApps(): List<Pair<String, String>> {
+        val pm = getApplication<Application>().packageManager
+        val intent = android.content.Intent(android.content.Intent.ACTION_MAIN)
+            .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(intent, 0)
+        return apps.mapNotNull { info ->
+            val pkg = info.activityInfo.packageName
+            val label = info.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrBlank() } ?: return@mapNotNull null
+            if (pkg == getApplication<Application>().packageName) return@mapNotNull null
+            label to pkg
+        }.distinctBy { it.second }.sortedBy { it.first }
+    }
+
+    /** 启动直达应用；未安装时给出提示，当前页面保持不变。 */
+    fun launchShortcut(packageName: String, label: String) {
+        val ctx = getApplication<Application>()
+        val launch = ctx.packageManager.getLaunchIntentForPackage(packageName)
+        if (launch == null) {
+            toast("未安装 $label")
+            return
+        }
+        launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { ctx.startActivity(launch) }.onFailure { toast("无法打开 $label") }
+    }
+
     fun settingsSnapshot(): SettingsSnapshot = SettingsSnapshot(
         quality = library.maxQuality,
         speed = library.playbackSpeed,
@@ -3109,6 +3220,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         remoteDown = extras.remoteDownAction,
         remoteConfirm = extras.remoteConfirmAction,
         remoteMenu = extras.remoteMenuAction,
+        homeIndicatorAction = extras.homeIndicatorAction,
         dnsProvider = DnsSettings.provider().key,
         dnsCustom = DnsSettings.customText(),
         jsConcurrency = JsConcurrencySettings.get().key,
@@ -3385,6 +3497,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * 首页信标「开启推荐放映」用：取当前 feed 候选池，可反复调用，不受开机一次性消费约束。
+     * 池里已有（开机预热过）直接复用；没有则按需拉一页 feed 并落盘，保证关掉开机播放时
+     * 点信标仍能进入推荐流。
+     */
+    suspend fun recommendForIndicator(): List<Series> = withContext(Dispatchers.IO) {
+        val ready = _startupCandidates.value.filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+        if (ready.isNotEmpty()) return@withContext ready
+        val cached = library.cachedStartupFeed().filter { it.episodes.isNotEmpty() }
+        if (cached.isNotEmpty()) {
+            _startupCandidates.value = cached
+            return@withContext cached
+        }
+        val fresh = runCatching { repository.feed(1, "indicator").items }
+            .getOrDefault(emptyList())
+            .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+            .distinctBy { it.id }
+            .take(STARTUP_TARGET_CANDIDATES)
+        if (fresh.isNotEmpty()) {
+            _startupCandidates.value = fresh
+            library.cacheStartupFeed(fresh)
+            prefetchStartupFirstEpisode(fresh.take(STARTUP_FIRST_PAGE_TAKE))
+        }
+        fresh
+    }
+
+    /**
      * 首集进播放器前同步调用：预热首集取流地址（脚本 runtime + 签名网络 + 播放域名 TLS）。
      * 走 [HongguoJsStreamSource] 的 companion 静态缓存，播放器内 stream() 直接命中，
      * 省掉「正在解析播放地址」那一段等待。失败静默，真正播放时会再取一次。
@@ -3648,6 +3786,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             RemoteKey.MENU -> extras.remoteMenuAction = value
         }
         toast("按键已更新")
+    }
+
+    fun setHomeIndicatorAction(value: String) {
+        extras.homeIndicatorAction = value
+        touchSettings()
+        toast("首页指示灯 · ${PlaybackExtras.homeIndicatorLabel(value)}")
     }
 
     // ---- 接口指示器 ----
