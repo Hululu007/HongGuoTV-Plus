@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "d564876ac611e45b9aa0648cdcbe9c4ca181841e",
-  "versionCode": 139,
-  "versionName": "0.0.139",
+  "sourceCommit": "c3134b9edfbc130b5d5c840e2f191891fecc90be",
+  "versionCode": 140,
+  "versionName": "0.0.140",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.139",
+  "tag": "hongguotv-bate-v0.0.140",
   "apk": {
-    "name": "HongguoTV-0.0.139.apk",
+    "name": "HongguoTV-0.0.140.apk",
     "size": 5859248,
-    "sha256": "c335a4ee3aab928ab0af114884021ccc7b9a24740eb5ae6a4dda312ab74acdae",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.139/HongguoTV-0.0.139.apk"
+    "sha256": "f305ad4837fce26ee07e6dff4496e81807f2a30d39211f3a92644d92b58f8833",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.140/HongguoTV-0.0.140.apk"
   },
-  "notes": "【界面与交互】\n- feat: 布局页次序改抓起-放下交互,应用直达操作后回焦"
+  "notes": "【播放与播放器】\n- 优化启动切剧：首帧后并发预热剧种首部、错峰补池、连按不吞键\n【其他功能与问题修复】\n- 修复测试版编译错误：预热协程 async 改 launch\n- 首屏门控只预取第一部，第二部首集地址转后台并发补齐\n- fix: 修复 release 编译错误 - shortcutFocus 回焦类型不匹配\n- style: 次序行配色重排 - 聚焦待命红框默认底,金色仅作点缀\n- feat: 次序三态视觉+抓起分层返回+直达回焦到新项"
 }
