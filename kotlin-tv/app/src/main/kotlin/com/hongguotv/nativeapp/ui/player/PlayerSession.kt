@@ -237,6 +237,8 @@ class PlayerSession(
         allowGreenDowngrade: Boolean = true,
         /** 是否为主播放流程：仅主流程登记本集降档状态（供兜底提示 / debug 用）；预载与备用各自局部降档，不写全局。 */
         primaryPlayback: Boolean = false,
+        /** 播放中途失效的地址；非空时脚本强制刷新签名缓存、换线重取。仅重取流程传入。 */
+        avoidUrl: String? = null,
     ): PreparedStream {
         val startedAt = SystemClock.elapsedRealtime()
         val requestedQuality = qualityHint ?: effectiveQuality
@@ -246,7 +248,7 @@ class PlayerSession(
         ))
         val info = try {
             context.playbackStreamSource(client, notifyOnFallback = notifyOnFallback)
-                .stream(episodeKey(episodeId), requestedQuality)
+                .stream(episodeKey(episodeId), requestedQuality, avoidUrl)
         } catch (failure: Throwable) {
             PlaybackDiagnostics.event("STREAM_RESOLVE_FAILED", failure.toString(), mapOf(
                 "episodeId" to episodeId, "elapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
@@ -290,7 +292,7 @@ class PlayerSession(
                     return createPreparedStream(
                         client, episodeId, notifyOnFallback,
                         qualityHint = next, allowGreenDowngrade = false,
-                        primaryPlayback = primaryPlayback,
+                        primaryPlayback = primaryPlayback, avoidUrl = avoidUrl,
                     )
                 }
             }
@@ -381,6 +383,12 @@ class PlayerSession(
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
     private var remote: RemoteVideo? = null
+    /**
+     * 待避让的失效地址：invalidateStreamAddress() 记录当前这一集的死地址，
+     * 下一次 prepare 取流时消费一次并传给脚本，强制刷新签名、换线重取。
+     * 用 Pair(集ID, url) 防止切集后把上一集的死地址误传给新集。
+     */
+    private var pendingAvoidUrl: Pair<String, String>? = null
     private var loadJob: Job? = null
     /** 令阻塞 IO 返回的旧解析结果失效，避免切集/改画质后旧结果覆盖新播放器。 */
     private var loadGeneration = 0
@@ -1224,6 +1232,10 @@ class PlayerSession(
         if (standbyIndex != -1) clearStandby("改用普通播放流程")
         switchingTo = -1
         val episodeId = episodes[targetIndex]
+        // 消费待避让地址：仅当它属于本集时才用，防止切集后把上一集的死地址传给新集。
+        // 走到这里说明不会走上面的 standby/queue 接管捷径，确实要重新取流。
+        val avoidForThis = pendingAvoidUrl?.takeIf { it.first == episodeKey(episodeId) }?.second
+        if (avoidForThis != null) pendingAvoidUrl = null
         if (index != targetIndex) {
             // 换集重新给一次降档机会：上一集被降档不代表这一集也不行。
             autoDowngraded = false
@@ -1264,7 +1276,7 @@ class PlayerSession(
             val pending = AtomicReference<PreparedStream?>(null)
             try {
                 val result = withContext(Dispatchers.IO) {
-                    runCatching { createPreparedStream(repository.http, episodeId, primaryPlayback = true).also(pending::set) }
+                    runCatching { createPreparedStream(repository.http, episodeId, primaryPlayback = true, avoidUrl = avoidForThis).also(pending::set) }
                 }
                 if (released || loadGeneration != requestGeneration) return@launch
                 result.onSuccess { preparedStream ->
@@ -2497,11 +2509,14 @@ class PlayerSession(
         prepare(index, position)
     }
 
-    /** 让当前这一集的取流地址缓存立即失效，下一次 stream() 会重新签名。 */
+    /** 让当前这一集的取流地址缓存立即失效，下一次 stream() 会重新签名并避开这条死地址。 */
     private fun invalidateStreamAddress() {
         runCatching {
             val videoId = episodes.getOrNull(index) ?: return@runCatching
-            HongguoJsStreamSource.invalidate(episodeKey(videoId), effectiveQuality)
+            val key = episodeKey(videoId)
+            // 记住当前正在用的地址，供下一次 prepare 传给脚本触发 refreshModel + 换线。
+            remote?.info?.url?.takeIf { it.isNotBlank() }?.let { pendingAvoidUrl = key to it }
+            HongguoJsStreamSource.invalidate(key, effectiveQuality)
         }
     }
 

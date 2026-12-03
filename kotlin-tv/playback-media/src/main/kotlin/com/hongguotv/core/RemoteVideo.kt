@@ -7,6 +7,9 @@ import okhttp3.Request
 import java.io.Closeable
 import java.io.IOException
 
+/** 脚本未返回 referer 时的兜底值，保持改动前行为。 */
+private const val DEFAULT_REFERER = "https://novel.snssdk.com/"
+
 /** One playback stream. No listening socket or local HTTP service.
  *  Reads are served from an in-memory chunk cache keyed by absolute offset. A daemon
  *  read-ahead thread keeps [aheadBytes] of upcoming chunks downloading in the background,
@@ -60,7 +63,17 @@ class RemoteVideo(
     private fun range(start: Long,end: Long,maxAttempts: Int = 3): Range {
         if(closed) throw IOException("播放请求已取消")
         require(start>=0 && end>=start && end-start<8*1024*1024)
-        val request=Request.Builder().url(info.url).header("User-Agent",VendorConstants.VIDEO_UA).header("Referer","https://novel.snssdk.com/").header("Range","bytes=$start-$end").header("Accept-Encoding","identity").build()
+        val builder=Request.Builder().url(info.url)
+            .header("User-Agent", info.headers["User-Agent"] ?: info.headers["user-agent"] ?: VendorConstants.VIDEO_UA)
+            .header("Referer", info.referer?.takeIf { it.isNotBlank() } ?: DEFAULT_REFERER)
+            .header("Range","bytes=$start-$end").header("Accept-Encoding","identity")
+        // 脚本返回的额外请求头（签名/防抖相关）逐条透传，同名不覆盖上面四个关键头。
+        for ((k, v) in info.headers) {
+            if (k.equals("User-Agent", true) || k.equals("Referer", true) ||
+                k.equals("Range", true) || k.equals("Accept-Encoding", true)) continue
+            builder.header(k, v)
+        }
+        val request=builder.build()
         return NetworkRetry.execute(request, maxAttempts) {
             val call=http.newCall(request)
             synchronized(calls) { if(closed) throw IOException("播放请求已取消"); calls+=call }
