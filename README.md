@@ -160,7 +160,7 @@ cd kotlin-tv
 ## 来源与许可
 
 本项目派生自 [N3urda/hongguoTV](https://github.com/N3urda/hongguoTV)，部分媒体处理与签名算法
-移植自 [drpys](https://github.com/woshishiq1/drpys)。界面、网络与业务脚本已由本项目重新实现，
+移植自 [woshishiq1/drpys](https://github.com/woshishiq1/drpys)。界面、网络与业务脚本已由本项目重新实现，
 相关著作权归原作者所有。
 
 本项目以 **GPL-3.0** 开源，全文见 [LICENSE](LICENSE)。
