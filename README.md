@@ -129,19 +129,14 @@
 | `playback-media` | MP4 解析、加密样本处理、远程 seek、断点重试                        |
 | `playback-api`   | `StreamInfo` / `StreamSource` 抽象，播放器只认这一层         |
 
-## 构建
-
-需要 JDK 17、Android SDK 36，Gradle 8.14.3 由 wrapper 带下来。
-
-```bash
-cd kotlin-tv
-./gradlew :app:assembleDebug     # 测试包 com.x.hongguotv.bate
-./gradlew :app:assembleRelease   # 正式包 com.x.hongguotv
-```
-
-- `minSdk 26`（Android 8.0）；32 位与 64 位原生库打进同一个 APK，不分处理器架构，装一个包即可
-- 签名读 `kotlin-tv/keystore.properties`，这个文件不入库
-- 版本号在 `version.properties` 与 `test-version.properties`，发布工作流自动递增
+## 目前播放能力
+为播放准备了一整套容灾体系：
+- 9 个播放接口：主接口之外还有多条备用接口、批量预取接口、单集接口，任一接口失效立即切换。
+- 4 条取流线路：解析视频地址时 4 条线路并行轮换，一条不通换下一条。
+- 6 类备用地址：main_url 外加 5 类备份地址，坏一个换一个。
+- 失败自动轮换：接口失败换接口、线路失败换线路、地址失败换地址，全程自动，无需手动操作。
+- 过期自动重取：地址看到一半过期，自动重新签名、重新取流、接着播。
+- 探活筛选：播放前先检查地址是否可用、是否过期，坏地址排到末尾。
 
 ## 导航由你，边界由我
 
