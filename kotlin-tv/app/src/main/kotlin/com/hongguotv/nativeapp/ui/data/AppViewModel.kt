@@ -3490,7 +3490,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 先同步预取首集取流地址：把「解析播放地址」的 runtime/签名网络开销
             // 提到跳播放器之前，播放器起播时直接命中缓存。必须在后台补齐之前做，
             // 否则补齐的 5 页 feed 会先占住串行 runtime，首集解析反而排队。
-            prefetchStartupFirstEpisode(firstPage)
+            prefetchStartupFirstEpisode(firstPage, onlyFirst = true)
             // 后台拉最新覆盖缓存与切剧池，推迟到首集起播后再启动（见 notifyStartupPlaybackReady）。
             startupBackfillSeed = cached
             return@withContext firstPage
@@ -3511,7 +3511,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 首屏这几部先落盘兜底：即使后台拉失败，下次启动也有得播。
         library.cacheStartupFeed(firstCandidates)
         // 同样先同步预取首集，再让后台补齐排队；seed 推迟到首集起播后才启用。
-        prefetchStartupFirstEpisode(firstCandidates)
+        prefetchStartupFirstEpisode(firstCandidates, onlyFirst = true)
         startupBackfillSeed = usable
         firstCandidates
     }
@@ -3547,9 +3547,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 走 [HongguoJsStreamSource] 的 companion 静态缓存，播放器内 stream() 直接命中，
      * 省掉「正在解析播放地址」那一段等待。失败静默，真正播放时会再取一次。
      */
-    private fun prefetchStartupFirstEpisode(candidates: List<Series>) {
-        // 首屏有多部就都预取首集（当前是 2 部），上下键切到第 2 部也能命中缓存。
-        candidates.forEach { series -> prefetchPlayback(series.id, series.episodes.firstOrNull()) }
+    private fun prefetchStartupFirstEpisode(candidates: List<Series>, onlyFirst: Boolean = false) {
+        // 开机门控只同步预取第一部：不让第二部的 resolveMedia + 签名网络拖住进入播放器。
+        // 第二部首集地址由首帧后的后台整池（refreshStartupFeedInBackground）并发预取覆盖，
+        // 上下键切到第 2 部仍能命中缓存。信标进入不走那条后台链路，故传 onlyFirst=false
+        // 在进播放器前把首屏几部都预取掉，避免上下切剧撞冷路径。
+        val targets = if (onlyFirst) candidates.take(1) else candidates
+        targets.forEach { series -> prefetchPlayback(series.id, series.episodes.firstOrNull()) }
     }
 
     /**
