@@ -54,19 +54,31 @@ internal object AppUpdateInstaller {
      */
     fun install(activity: Activity, apk: File, update: AppUpdate): Boolean {
         if (!activity.packageManager.canRequestPackageInstalls()) {
-            activity.startActivity(
-                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")),
+            val permissionIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${activity.packageName}"),
             )
-            return false
+            // 很多 TV 系统裁剪了「允许安装未知应用」设置页，直接 startActivity 会抛
+            // ActivityNotFoundException。先探测：有页面才跳，没有就继续尝试拉起安装器。
+            if (permissionIntent.resolveActivity(activity.packageManager) != null &&
+                runCatching { activity.startActivity(permissionIntent) }.isSuccess
+            ) {
+                return false
+            }
         }
-        val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)
-        // Android 14–16 对安装器 Intent 的路由更严格：明确 ACTION_VIEW + 只读 URI + ClipData。
-        activity.startActivity(
+        val installIntent = runCatching {
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)
+            // Android 14–16 对安装器 Intent 的路由更严格：ACTION_VIEW + 只读 URI + ClipData。
             Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .apply { clipData = ClipData.newRawUri("红果TV ${update.versionName} 安装包", uri) },
-        )
+                .apply { clipData = ClipData.newRawUri("红果TV ${update.versionName} 安装包", uri) }
+        }.getOrNull() ?: throw IOException("安装包无法读取，请重新下载后再试")
+
+        // 探测 + 启动都兜住，任何失败都转成人话，不把系统英文异常抛给界面。
+        val ok = installIntent.resolveActivity(activity.packageManager) != null &&
+            runCatching { activity.startActivity(installIntent) }.isSuccess
+        if (!ok) throw IOException("这台设备没有可用的安装程序，请在系统设置中允许本应用安装未知应用后重试")
         return true
     }
 }

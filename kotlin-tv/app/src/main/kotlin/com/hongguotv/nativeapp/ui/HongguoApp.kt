@@ -679,7 +679,9 @@ fun HongguoApp(vm: AppViewModel) {
                     .onSuccess { launched ->
                         if (!launched) vm.notifyUpdate("已在系统中打开安装权限页，允许后返回再点「立即安装」")
                     }
-                    .onFailure { vm.notifyUpdate("安装器无法启动：${it.message ?: "未知错误"}") }
+                    .onFailure {
+                        vm.notifyUpdate(it.message ?: "无法启动安装，请稍后重试")
+                    }
             }
         },
         onRetry = {
