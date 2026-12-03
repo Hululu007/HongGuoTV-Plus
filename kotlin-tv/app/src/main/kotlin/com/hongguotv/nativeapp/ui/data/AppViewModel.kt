@@ -3702,9 +3702,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             coroutineScope {
                 valid.forEach { first ->
                     val firstVid = first.episodes.firstOrNull()?.takeIf { it.isNotBlank() }
-                    if (firstVid != null) async(Dispatchers.IO) { prefetchPlayback(first.id, firstVid) }
+                    if (firstVid != null) launch(Dispatchers.IO) { prefetchPlayback(first.id, firstVid) }
                 }
-            }.awaitAll()
+            }
             // ② 首集 vid 批量预解析，供连播/切集命中。
             if (isActive && categoryFirstVids.isNotEmpty()) batchPreloadVideos(categoryFirstVids)
         }
