@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "c3134b9edfbc130b5d5c840e2f191891fecc90be",
-  "versionCode": 140,
-  "versionName": "0.0.140",
+  "sourceCommit": "965703b0f4fffecec3813b0e5628917913674136",
+  "versionCode": 141,
+  "versionName": "0.0.141",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.140",
+  "tag": "hongguotv-bate-v0.0.141",
   "apk": {
-    "name": "HongguoTV-0.0.140.apk",
+    "name": "HongguoTV-0.0.141.apk",
     "size": 5859248,
-    "sha256": "f305ad4837fce26ee07e6dff4496e81807f2a30d39211f3a92644d92b58f8833",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.140/HongguoTV-0.0.140.apk"
+    "sha256": "0626bad6c787b50b72953d70751edf310ccad917fb7174a37267215bdb12f3c7",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.141/HongguoTV-0.0.141.apk"
   },
-  "notes": "【播放与播放器】\n- 优化启动切剧：首帧后并发预热剧种首部、错峰补池、连按不吞键\n【其他功能与问题修复】\n- 修复测试版编译错误：预热协程 async 改 launch\n- 首屏门控只预取第一部，第二部首集地址转后台并发补齐\n- fix: 修复 release 编译错误 - shortcutFocus 回焦类型不匹配\n- style: 次序行配色重排 - 聚焦待命红框默认底,金色仅作点缀\n- feat: 次序三态视觉+抓起分层返回+直达回焦到新项"
+  "notes": "【播放与播放器】\n- 修复播放中途签名过期：重取时回传 avoidUrl 强制刷新签名换线\n【界面与交互】\n- 修复安装器在无未知来源设置页的 TV 上无法启动"
 }
