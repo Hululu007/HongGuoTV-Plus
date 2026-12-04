@@ -23,6 +23,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.ExoPlayer
@@ -343,6 +344,18 @@ class PlayerSession(
      * DECODING_FAILED，降清晰度若拿到的还是同一路编码就完全无效，只有软解能过。
      */
     private var softwareDecoderForced = false
+
+    /**
+     * 真正在跑的解码器：由 Media3 的解码器初始化回调写入，不是从设置里推断。
+     * 硬解崩了切软解时，面板上要能看到「换成了哪一颗」，否则「解码模式：软解」只是一句口号。
+     */
+    private var videoDecoderName = ""
+    private var audioDecoderName = ""
+    private var videoDecoderInitMs = -1L
+    // Media3 没有 ExoPlayer.totalDroppedFrames；丢帧由 AnalyticsListener.onDroppedVideoFrames
+    // 以增量回调，这里累加成会话总数，换播放器实例时清零。
+    private var droppedVideoFrames = 0L
+    private var decoderWatch: Pair<ExoPlayer, AnalyticsListener>? = null
 
     /**
      * 本会话内不再创建第二解码器。
@@ -834,6 +847,7 @@ class PlayerSession(
             applyPlaylistPolicy(exo)
             val listener = mainListenerFor(exo)
             exo.addListener(listener)
+            attachDecoderWatch(exo)
             player = exo
             activeMainListener = listener
             true
@@ -847,6 +861,53 @@ class PlayerSession(
             PlayerLog.error("buildPlayer 失败：${problem::class.java.simpleName}: ${problem.message}")
             false
         }
+    }
+
+    /**
+     * 把解码器初始化回调挂到当前主播放器，记录实际生效的解码器名字与初始化耗时。
+     * 主播放器会在重建 / 双解码接管时换实例，所以每次换实例都要重新挂。
+     */
+    @OptIn(UnstableApi::class)
+    private fun attachDecoderWatch(exo: ExoPlayer) {
+        detachDecoderWatch()
+        val listener = object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                videoDecoderName = decoderName
+                videoDecoderInitMs = initializationDurationMs
+            }
+
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                audioDecoderName = decoderName
+            }
+
+            // 丢帧是增量回调，累加成会话总数供调试面板显示。
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long,
+            ) {
+                droppedVideoFrames += droppedFrames
+            }
+        }
+        runCatching { exo.addAnalyticsListener(listener) }
+        decoderWatch = exo to listener
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun detachDecoderWatch() {
+        decoderWatch?.let { (exo, listener) -> runCatching { exo.removeAnalyticsListener(listener) } }
+        decoderWatch = null
+        droppedVideoFrames = 0L
     }
 
     /** 软解兜底时把系统软解 codec 排到最前；平时保持系统默认优先级。 */
@@ -973,6 +1034,7 @@ class PlayerSession(
         activeMainListener = null
         // 重建前先让 PlayerView 脱离旧实例；若新实例构建失败，View 也不会继续持有已 release 的播放器。
         runCatching { playerView?.player = null }
+        detachDecoderWatch()
         runCatching { player?.release() }
         player = null
         error = null
@@ -1898,6 +1960,7 @@ class PlayerSession(
         standbyHttp?.let { remoteClients[promotedRemote] = it }
         standbyHttp = null
         standby.addListener(promotedListener)
+        attachDecoderWatch(standby)
         // 预渲染阶段音量为 0（避免和第二实例抢声音），接管时必须恢复，
         // 否则下一集只有画面没有声音。
         standby.volume = 1f
@@ -2241,6 +2304,7 @@ class PlayerSession(
     }
 
     /** 汇总播放器内部状态成一屏诊断快照；只在「调试模式」下由心跳调用。 */
+    @OptIn(UnstableApi::class)
     private fun refreshDebugInfo() {
         val exo = player
         fun fmt(ms: Long): String {
@@ -2257,52 +2321,189 @@ class PlayerSession(
             Player.STATE_ENDED -> "已结束"
             else -> if (ready) "就绪" else "初始化"
         }
+        // 播放器/取流细节：只在调试模式读取，正常观看不参与。
+        val vf = exo?.videoFormat
+        val af = exo?.audioFormat
+        val videoCodec = vf?.codecs?.ifBlank { vf?.sampleMimeType } ?: "—"
+        val audioCodec = af?.codecs?.ifBlank { af?.sampleMimeType } ?: "—"
+        val dropped = if (exo != null) droppedVideoFrames else -1L
+        // 解码器诊断：名字来自 Media3 初始化回调（真正在跑的那颗），不是从设置推断。
+        val videoDecoder = videoDecoderName.ifBlank { "—" }
+        val audioDecoder = audioDecoderName.ifBlank { "—" }
+        val decoderInit = if (videoDecoderInitMs >= 0) "${videoDecoderInitMs} ms" else "—"
+        val decoderSlots = DecoderCapacity.maxInstances(vf?.sampleMimeType, videoWidth, videoHeight)
+        // 色彩 / 加密：对齐 Media3 公开常量，供解码兼容性排查。
+        val colorInfo = vf?.colorInfo
+        val colorSpace = when (colorInfo?.colorSpace) {
+            C.COLOR_SPACE_BT709 -> "BT.709"
+            C.COLOR_SPACE_BT601 -> "BT.601"
+            C.COLOR_SPACE_BT2020 -> "BT.2020"
+            else -> "—"
+        }
+        val hdr = when (colorInfo?.colorTransfer) {
+            C.COLOR_TRANSFER_ST2084 -> "HDR10"
+            C.COLOR_TRANSFER_HLG -> "HLG"
+            else -> "SDR"
+        }
+        val crypto = if (vf?.cryptoType == C.CRYPTO_TYPE_NONE) "明文" else "加密"
+        val audioSpec = af?.let {
+            val rate = if (it.sampleRate > 0) "${it.sampleRate / 1000}kHz" else "—"
+            "$rate · ${it.channelCount}ch"
+        } ?: "—"
+        val rv = remote
+        val stats = runCatching { rv?.stats() }.getOrNull()
+        val fetchedMb = stats?.fetchedBytes?.let { "%.1f MB".format(it / 1_048_576f) } ?: "—"
+        val variantCount = rv?.info?.variants?.size ?: -1
+        // 可用档位：脚本透传的全部候选地址档位（去重降序），反映这一集取流实际可选清晰度。
+        val availableQualities = rv?.info?.variants.orEmpty()
+            .map { it.quality }
+            .filter { it > 0 }
+            .distinct()
+            .sortedDescending()
+            .let { list -> if (list.isEmpty()) "—" else list.joinToString(" · ") { "${it}P" } }
+        val sampleCount = runCatching { rv?.preparedSampleCount ?: -1 }.getOrDefault(-1)
+        val referer = rv?.info?.referer?.takeIf { it.isNotBlank() }?.removePrefix("https://")?.removePrefix("http://")?.take(22) ?: "内置"
+        // 实际取流档位 vs 用户设定：降档后两者会不同，是排查画质的关键。
+        val effectiveLabel = if (effectiveQuality > 0) "${effectiveQuality}P" else "自动"
+        val settingLabel = if (quality > 0) "${quality}P" else "自动"
+        val qualityMatch = if (effectiveQuality == quality) "一致" else "$settingLabel→$effectiveLabel"
+
+        // 进度是固定短格式，必须完整可见：抽成面板顶部独立横条，不参与多列值区挤压。
+        val progressText = "${fmt(position)} / ${fmt(duration)}"
+        val progressRatio = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else -1f
+
+        // 地址脱敏：丢掉 query，只留协议 + 主机 + 路径尾段，避免签名/令牌出现在画面上。
+        fun maskUrl(url: String?): String = runCatching {
+            val noQuery = url.orEmpty().substringBefore('?')
+            if (noQuery.isBlank()) "—"
+            else if (noQuery.length <= 46) noQuery else "…" + noQuery.takeLast(45)
+        }.getOrDefault("—")
+        val safeUrl = maskUrl(rv?.info?.url)
+
+        // 分组按「两列各 25 行」均衡：右列=播放主流程，左列=画面传输与诊断。
         val playSection = DebugSection("播放", listOf(
-            DebugRow("状态", stateName + if (!error.isNullOrBlank()) " · 错误" else ""),
+            DebugRow("状态", stateName + if (!error.isNullOrBlank()) " · 错误" else "",
+                if (!error.isNullOrBlank()) 3 else if (stateName == "缓冲中") 2 else 1),
             DebugRow("剧集", "第 ${index + 1}/${episodes.size} 集 · ${currentEpisodeId.take(14)}"),
-            DebugRow("进度", "${fmt(position)} / ${fmt(duration)}"),
-            DebugRow("缓冲", if (exo != null) "${exo.bufferedPercentage}%" else "—"),
-            DebugRow("错误", error?.take(24)?.replace('\n', ' ') ?: "无"),
-        ))
+            DebugRow("缓冲", if (exo != null) "${exo.bufferedPercentage}%" else "—",
+                if (exo != null && exo.bufferedPercentage < 15) 2 else 0),
+            DebugRow("错误", error?.take(24)?.replace('\n', ' ') ?: "无",
+                if (error.isNullOrBlank()) 1 else 3),
+            DebugRow("地址", safeUrl),
+        ), column = 1)
 
         val videoSection = DebugSection("视频", listOf(
             DebugRow("分辨率", if (videoWidth > 0) "${videoWidth}×${videoHeight}" else "—"),
             DebugRow("画质", qualityLabel.ifBlank { "—" }),
+            DebugRow("可用档位", availableQualities),
+            DebugRow("取流档位", qualityMatch),
+            DebugRow("编码", videoCodec),
+            DebugRow("加密", crypto),
+            DebugRow("音频", audioCodec),
+            DebugRow("音频规格", audioSpec),
+            DebugRow("色彩", "$colorSpace · $hdr"),
             DebugRow("码率", if (videoBitrate > 0) "%.2f Mbps".format(videoBitrate / 1_000_000f) else "—"),
             DebugRow("帧率", if (videoFrameRate > 0f) "%.0f fps".format(videoFrameRate) else "—"),
             DebugRow("帧模式", frameMode.toString()),
-        ))
+        ), column = 0)
 
-        // 地址脱敏：丢掉 query，只留协议 + 主机 + 路径尾段，避免签名/令牌出现在画面上。
-        val rawUrl = remote?.info?.url.orEmpty()
-        val safeUrl = runCatching {
-            val noQuery = rawUrl.substringBefore('?')
-            if (noQuery.length <= 46) noQuery else "…" + noQuery.takeLast(45)
-        }.getOrDefault("—")
+        // 预载取流详情：备用播放器自己的地址/画质/首帧/缓冲/网络统计，和主链路相互独立。
+        val standbyVideo = standbyRemote
+        val standbyUrl = maskUrl(standbyVideo?.info?.url)
+        val standbyQualityLabel = standbyQuality.ifBlank { "—" }
+        val standbyBuffered = if (standbyReady) "${standbyPlayer?.bufferedPercentage ?: 0}%" else "—"
+        val standbyFirstFrame = if (standbyFirstFrameAt > 0L)
+            "${SystemClock.elapsedRealtime() - standbyFirstFrameAt} ms" else "—"
+        val standbyStats = runCatching { standbyVideo?.stats() }.getOrNull()
+        val standbyFetched = standbyStats?.fetchedBytes?.let { "%.1f MB".format(it / 1_048_576f) } ?: "—"
+        val standbyStatus = when {
+            standbyJob?.isActive == true -> "取流中"
+            standbyPlayer != null && !standbyReady -> "预热中"
+            standbyReady -> "就绪"
+            else -> "—"
+        }
+        val cacheLine = buildString {
+            if (stats != null) {
+                val all = stats.cacheHits + stats.cacheMisses
+                if (all > 0) append("${stats.cacheHits * 100 / all}% 命中")
+                if (stats.aheadShare > 0) append(" · 预读${stats.aheadShare}%")
+            }
+            if (isEmpty()) append("—")
+        }
         val networkSection = DebugSection("网络", listOf(
-            DebugRow("实时网速", "%.1f Mbps".format(networkMbps)),
+            DebugRow("实时网速", "%.1f Mbps".format(networkMbps),
+                if (networkMbps < 2f) 2 else 1),
             DebugRow("带宽估计", if (exo != null) "%.1f Mbps".format(bandwidthMeter.bitrateEstimate / 1_000_000f) else "—"),
-            DebugRow("地址", safeUrl.ifBlank { "—" }),
-        ))
+            DebugRow("候选地址", if (variantCount >= 0) "$variantCount 条" else "—",
+                if (variantCount > 1) 1 else 0),
+            DebugRow("缓存", cacheLine),
+            DebugRow("已取字节", fetchedMb),
+            DebugRow("Referer", referer),
+        ), column = 0)
 
-        val seamlessSection = DebugSection("无缝连播", listOf(
-            DebugRow("双播放器", yes(useDualDecoder)),
+        val seamlessSection = DebugSection("连播", listOf(
+            DebugRow("双播放器", yes(useDualDecoder), if (useDualDecoder) 1 else 0),
             DebugRow("当前层", if (dualVideoLayers) "第 ${activeSlot + 1} 层" else "单实例"),
             DebugRow("预载集", if (standbyIndex >= 0) "第 ${standbyIndex + 1} 集" else "—"),
-            DebugRow("预载就绪", if (standbyIndex >= 0) yes(standbyReady) else "—"),
+            DebugRow("预载状态", standbyStatus, if (standbyReady) 1 else if (standbyStatus == "—") 0 else 2),
+            DebugRow("预载画质", standbyQualityLabel),
+            DebugRow("预载缓冲", standbyBuffered),
+            DebugRow("首帧耗时", standbyFirstFrame),
+            DebugRow("预载字节", standbyFetched),
+            DebugRow("预载地址", standbyUrl),
             DebugRow("队列", if (queuedIndex >= 0) "第 ${queuedIndex + 1} 集" else "—"),
-        ))
+        ), column = 1)
 
-        val decodeSection = DebugSection("解码与弹幕", listOf(
-            DebugRow("解码模式", if (softwareDecoderForced) "软解" else "默认"),
+        val decodeSection = DebugSection("解码", listOf(
+            DebugRow("解码模式", if (softwareDecoderForced) "软解" else "默认",
+                if (softwareDecoderForced) 2 else 1),
+            DebugRow("视频解码器", videoDecoder),
+            DebugRow("音频解码器", audioDecoder),
+            DebugRow("解码耗时", decoderInit),
+            DebugRow("解码上限", "$decoderSlots 路", if (decoderSlots >= 2) 1 else 2),
+            DebugRow("丢帧", if (dropped >= 0) "$dropped" else "—",
+                if (dropped > 30) 2 else if (dropped >= 0) 1 else 0),
+            DebugRow("加密样本", if (sampleCount >= 0) "$sampleCount" else "—"),
             DebugRow("倍速", "%.2f×".format(speed)),
-            DebugRow("兼容模式", yes(autoDowngraded || qualityOverride != null)),
+            DebugRow("兼容模式", yes(autoDowngraded || qualityOverride != null),
+                if (autoDowngraded || qualityOverride != null) 2 else 1),
             DebugRow("弹幕", "${danmakuLoaded} 条 · ${danmakuFrameRateMode}档 · ${yes(danmakuMergeRepeat)}"),
-        ))
+        ), column = 1)
+
+        // 容灾诊断：把取流失败/重试/换线的内部状态显式化，正是排查「一直转圈」的抓手。
+        val errKindLabel = when (errorKind) {
+            ERROR_KIND_SOURCE -> "取流"
+            ERROR_KIND_DECODE -> "解码"
+            ERROR_KIND_OTHER -> "其他"
+            else -> "无"
+        }
+        val avoidLabel = pendingAvoidUrl?.second?.let { url ->
+            "待换线 · …" + url.substringBefore('?').takeLast(16)
+        } ?: "无"
+        val compatLabel = when {
+            failedQualityLabel.isNotBlank() -> failedQualityLabel
+            autoDowngraded -> "自动降档"
+            else -> "无"
+        }
+        val resilienceSection = DebugSection("容灾", listOf(
+            DebugRow("错误类型", errKindLabel, if (errorKind.isBlank()) 1 else 3),
+            DebugRow("源重试", "$sourceRetries/$MAX_SOURCE_RETRIES",
+                if (sourceRetries >= MAX_SOURCE_RETRIES) 3 else if (sourceRetries > 0) 2 else 1),
+            DebugRow("解码重试", "$decodeRetries", if (decodeRetries > 0) 2 else 1),
+            DebugRow("绿屏降档", yes(nonAlignedDowngraded), if (nonAlignedDowngraded) 2 else 1),
+            DebugRow("软解强制", yes(softwareDecoderForced), if (softwareDecoderForced) 2 else 1),
+            DebugRow("待换线", avoidLabel, if (pendingAvoidUrl != null) 4 else 1),
+            DebugRow("兼容降档", compatLabel, if (compatLabel == "无") 1 else 2),
+        ), column = 0)
 
         debugInfo = PlaybackDebugInfo(
-            sections = listOf(playSection, videoSection, networkSection, seamlessSection, decodeSection),
+            sections = listOf(
+                playSection, videoSection, networkSection,
+                seamlessSection, decodeSection, resilienceSection,
+            ),
             updatedAt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date()),
+            progressText = progressText,
+            progressRatio = progressRatio,
         )
     }
 
@@ -2608,6 +2809,7 @@ class PlayerSession(
         // release 随即结束。此时已经 released = true，不会再回调上层。
         activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
         activeMainListener = null
+        detachDecoderWatch()
         runCatching { player?.volume = 0f }
         runCatching { remote?.close() }
         runCatching { player?.stop() }

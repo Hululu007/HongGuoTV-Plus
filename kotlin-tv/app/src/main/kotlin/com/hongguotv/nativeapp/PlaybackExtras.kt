@@ -156,5 +156,33 @@ class PlaybackExtras(context: Context) {
                 second.takeIf { it.isNotEmpty() }?.joinToString(" · "),
             )
         }
+
+        /** 播放器按钮行里的单行简化提示：并入按钮行时只占一行，动作名压到最短。 */
+        fun remoteHintSingle(
+            up: String,
+            down: String,
+            confirm: String,
+            menu: String,
+            seekSeconds: Int,
+        ): String {
+            fun short(action: String): String = when (action) {
+                REMOTE_PLAY_PAUSE -> "播放"
+                REMOTE_EPISODES -> "选集"
+                REMOTE_COMMENTS -> "弹幕"
+                REMOTE_MENU -> "设置"
+                REMOTE_SLEEP_TIMER -> "定时"
+                REMOTE_PREVIOUS -> "上集"
+                REMOTE_NEXT -> "下集"
+                else -> actionLabel(action)
+            }
+            val parts = buildList {
+                add("左右±${seekSeconds}s")
+                if (up != REMOTE_NONE) add("上${short(up)}")
+                if (down != REMOTE_NONE) add("下${short(down)}")
+                if (confirm != REMOTE_NONE) add("确定${short(confirm)}")
+                if (menu != REMOTE_NONE) add("菜单${short(menu)}")
+            }
+            return parts.joinToString(" · ")
+        }
     }
 }
