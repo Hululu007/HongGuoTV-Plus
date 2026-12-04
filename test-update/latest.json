@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "965703b0f4fffecec3813b0e5628917913674136",
-  "versionCode": 141,
-  "versionName": "0.0.141",
+  "sourceCommit": "2c6730e81cce0cae74beb9e4b6104b0e9307d9a9",
+  "versionCode": 142,
+  "versionName": "0.0.142",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.141",
+  "tag": "hongguotv-bate-v0.0.142",
   "apk": {
-    "name": "HongguoTV-0.0.141.apk",
+    "name": "HongguoTV-0.0.142.apk",
     "size": 5859248,
-    "sha256": "0626bad6c787b50b72953d70751edf310ccad917fb7174a37267215bdb12f3c7",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.141/HongguoTV-0.0.141.apk"
+    "sha256": "33c881da04a4e6624dbc69dd2d520f22732d76704db5a55042f25ef01deed397",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.142/HongguoTV-0.0.142.apk"
   },
-  "notes": "【播放与播放器】\n- 修复播放中途签名过期：重取时回传 avoidUrl 强制刷新签名换线\n【界面与交互】\n- 修复安装器在无未知来源设置页的 TV 上无法启动"
+  "notes": "【播放与播放器】\n- 播放页控制栏重构与调试面板增强"
 }
