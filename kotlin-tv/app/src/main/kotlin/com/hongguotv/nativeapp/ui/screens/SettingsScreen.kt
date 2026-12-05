@@ -604,6 +604,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
             onToggle = { vm.setDanmakuMergeRepeat(it) },
         )
     }
+    item {
+        SettingRow(
+            title = "弹幕跟随画面旋转",
+            description = "开启后弹幕与画面同步旋转，文字方向随画面侧躺；关闭则始终横排",
+            toggle = snapshot.danmakuFollowRotation,
+            onToggle = { vm.setDanmakuFollowRotation(it) },
+        )
+    }
 
     item {
         SettingRow(

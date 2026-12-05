@@ -757,7 +757,8 @@ fun PlayerScreen(
         )
 
         // 弹幕：对齐 N3urda 的普通 View 方案——全屏挂在与视频同一个容器，按屏幕坐标系
-        // 绘制，完全不参与视频旋转（视频转 90/270° 时弹幕仍按屏幕方向横排）。
+        // 绘制。默认不参与视频旋转（弹幕始终屏幕横排）；开启「弹幕跟随画面旋转」偏好后，
+        // 弹幕层复用视频层的「对调尺寸 + 视图旋转」，画布与画面方向一致、文字随画面侧躺。
         // DanmakuView 内部用 clipRect 只清/只画实际用到的轨道行，绘制范围可控。
         // 弹幕帧率已固定为标准档（隔帧），不再提供修改选项——避免内联改帧率时 View 重建失效。
         // 决定性修复（v1.3.1 日志实证）：弹幕 AndroidView 必须随 needsTexture 一起确定性重建。
@@ -767,12 +768,27 @@ fun PlayerScreen(
         // onDraw，弹幕彻底消失。纳入同一 key 后每次旋转新建 View 实例并重新 attach，
         // attached 恢复 true，同时触发 attachDanmaku 重新绑定数据。
         // 双播放器 needsTexture 恒 true、旋转不重建 → 不受影响（原本就正常）。
+        //
+        // 「弹幕跟随画面旋转」：开启时弹幕层套用与视频层相同的尺寸对调（90/270° 时宽高互换）
+        // 和视图旋转，使弹幕画布与画面完全重合、文字方向随画面侧躺；关闭时维持全屏横排。
+        // 角度用 view.rotation 走视图变换（与视频层 applyRotationToView 一致），0° 不设旋转。
+        val danmakuFollowsRotation = settings.danmakuFollowRotation
+        val danmakuModifier = if (danmakuFollowsRotation && swapped) {
+            Modifier
+                .align(Alignment.Center)
+                .requiredSize(config.screenHeightDp.dp, config.screenWidthDp.dp)
+        } else {
+            Modifier.fillMaxSize()
+        }
         key(needsTexture) {
             val danmakuView: android.view.View = remember { DanmakuView(context) }
             val danmakuRenderer = danmakuView as DanmakuRenderer
             AndroidView(
                 factory = { danmakuView },
-                modifier = Modifier.fillMaxSize(),
+                modifier = danmakuModifier,
+                update = { view ->
+                    view.rotation = if (danmakuFollowsRotation) rotation.degree.toFloat() else 0f
+                },
             )
             DisposableEffect(danmakuRenderer) {
                 session.attachDanmaku(danmakuRenderer)

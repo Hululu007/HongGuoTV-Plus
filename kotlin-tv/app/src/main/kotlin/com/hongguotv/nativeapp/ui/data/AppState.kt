@@ -214,6 +214,8 @@ data class SettingsSnapshot(
     val danmakuRows: Int = 2,
     /** 合并重复弹幕：同一文本 10 秒内只显示一条。 */
     val danmakuMergeRepeat: Boolean = false,
+    /** 弹幕跟随画面旋转：开启时弹幕画布与画面同步旋转，文字方向随画面侧躺；默认开启。 */
+    val danmakuFollowRotation: Boolean = true,
     val danmakuColor: Int = 0,
     val blockedWords: List<String> = emptyList(),
     // ---- 播放增强 ----

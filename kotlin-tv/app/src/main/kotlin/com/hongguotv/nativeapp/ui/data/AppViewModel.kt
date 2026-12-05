@@ -3225,6 +3225,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         danmakuSpeed = library.danmakuSpeed,
         danmakuRows = library.danmakuRows,
         danmakuMergeRepeat = library.danmakuMergeRepeat,
+        danmakuFollowRotation = library.danmakuFollowRotation,
         danmakuColor = extras.danmakuColorMode,
         blockedWords = extras.blockedWords.sorted(),
         startupAutoplay = extras.startupAutoplay,
@@ -3275,6 +3276,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.danmakuMergeRepeat = value
         touchSettings()
         toast(if (value) "合并重复弹幕已开启" else "合并重复弹幕已关闭")
+    }
+
+    fun setDanmakuFollowRotation(value: Boolean) {
+        library.danmakuFollowRotation = value
+        touchSettings()
+        toast(if (value) "弹幕跟随画面旋转已开启" else "弹幕跟随画面旋转已关闭")
     }
 
     fun setShowClock(value: Boolean) {
@@ -3430,6 +3437,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.danmakuSpeed = DanmakuPrefs.SPEED_DEFAULT
         library.danmakuRows = DanmakuPrefs.ROWS_DEFAULT
         library.danmakuMergeRepeat = false
+        library.danmakuFollowRotation = true
         extras.danmakuColorMode = 0
         toast("弹幕效果已恢复默认")
     }

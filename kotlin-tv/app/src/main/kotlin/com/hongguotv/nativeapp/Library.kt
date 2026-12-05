@@ -314,6 +314,10 @@ class Library(context: Context) {
     var danmakuMergeRepeat: Boolean
         get() = prefs.getBoolean("danmakuMergeRepeat", false)
         set(value) { prefs.edit().putBoolean("danmakuMergeRepeat", value).apply() }
+    /** 弹幕跟随画面旋转：设备本地显示偏好，默认开启。 */
+    var danmakuFollowRotation: Boolean
+        get() = prefs.getBoolean("danmakuFollowRotation", true)
+        set(value) { prefs.edit().putBoolean("danmakuFollowRotation", value).apply() }
     /**
      * 自动降低分辨率：检测到长边非 8 倍数对齐的 1080p 档（部分设备会顶部绿屏并卡死）时，
      * 自动降到低分辨率播放。设备本地偏好，默认关闭。
@@ -363,6 +367,7 @@ class Library(context: Context) {
         danmakuSpeed = defaults.danmakuSpeed
         danmakuRows = defaults.danmakuRows
         danmakuMergeRepeat = false
+        danmakuFollowRotation = true
         autoDowngradeNonAligned = false
     }
 
@@ -372,7 +377,7 @@ class Library(context: Context) {
         state().settings = defaults
         prefs.edit().remove("videoInfoMode").remove("showNetworkSpeed")
             .remove("persistentProgress").remove("showScreenBack")
-            .remove("danmakuMergeRepeat")
+            .remove("danmakuMergeRepeat").remove("danmakuFollowRotation")
             .remove("autoDowngradeNonAligned").apply()
         writes.submit(mapOf(
             "quality" to { defaults.quality }, "playbackSpeed" to { defaults.speed },
