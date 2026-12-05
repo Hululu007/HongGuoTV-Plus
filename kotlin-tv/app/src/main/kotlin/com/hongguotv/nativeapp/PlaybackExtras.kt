@@ -138,7 +138,6 @@ class PlaybackExtras(context: Context) {
         fun remoteHintLines(
             up: String,
             down: String,
-            confirm: String,
             menu: String,
             seekSeconds: Int,
         ): List<String> {
@@ -148,7 +147,6 @@ class PlaybackExtras(context: Context) {
                 if (down != REMOTE_NONE) add("下 ${actionLabel(down)}")
             }
             val second = buildList {
-                if (confirm != REMOTE_NONE) add("确定 ${actionLabel(confirm)}")
                 if (menu != REMOTE_NONE) add("菜单 ${actionLabel(menu)}")
             }
             return listOfNotNull(
@@ -161,7 +159,6 @@ class PlaybackExtras(context: Context) {
         fun remoteHintSingle(
             up: String,
             down: String,
-            confirm: String,
             menu: String,
             seekSeconds: Int,
         ): String {
@@ -177,8 +174,8 @@ class PlaybackExtras(context: Context) {
             }
             fun isCut(action: String) = action == REMOTE_PREVIOUS || action == REMOTE_NEXT
             val parts = buildList {
-                // 左右键固定快进快退；步长仍由设置控制，但提示里不再显示秒数，整行更短。
-                add("左/右 快进快退")
+                // 左右键固定快退/快进（左=快退、右=快进）；步长仍由设置控制，但提示里不再显示秒数，整行更短。
+                add("左/右 快退快进")
                 // 上下键都配成切集时合并成「上/下 切集」，否则各自按配置显示，避免文案与实际按键不符。
                 if (up != REMOTE_NONE && down != REMOTE_NONE && isCut(up) && isCut(down)) {
                     add("上/下 切集")
@@ -186,7 +183,7 @@ class PlaybackExtras(context: Context) {
                     if (up != REMOTE_NONE) add("上 ${short(up)}")
                     if (down != REMOTE_NONE) add("下 ${short(down)}")
                 }
-                if (confirm != REMOTE_NONE) add("确定 ${short(confirm)}")
+                // 确定键提示已移除：播放器有显式的播放/暂停主键，无需在文字提示里再占一段。
                 if (menu != REMOTE_NONE) add("菜单 ${short(menu)}")
             }
             return parts.joinToString(" · ")

@@ -902,20 +902,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.controlPanel(
     }
     item {
         SettingRow(
-            title = "确认键",
-            description = "播放中按遥控器确认键",
-            value = remoteActionLabel(snapshot.remoteConfirm),
-            onClick = {
-                onChoice(
-                    ChoiceRequest("确认键行为", remoteActionChoices, snapshot.remoteConfirm) {
-                        vm.setRemoteAction(RemoteKey.CONFIRM, it)
-                    },
-                )
-            },
-        )
-    }
-    item {
-        SettingRow(
             title = "菜单键",
             description = "播放中按遥控器菜单键",
             value = remoteActionLabel(snapshot.remoteMenu),

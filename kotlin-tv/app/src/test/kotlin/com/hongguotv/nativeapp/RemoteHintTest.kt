@@ -14,14 +14,13 @@ class RemoteHintTest {
         val lines = PlaybackExtras.remoteHintLines(
             up = PlaybackExtras.REMOTE_PREVIOUS,
             down = PlaybackExtras.REMOTE_EPISODES,
-            confirm = PlaybackExtras.REMOTE_PLAY_PAUSE,
             menu = PlaybackExtras.REMOTE_MENU,
             seekSeconds = 15,
         )
         assertEquals(
             listOf(
                 "左右 ±15s · 上 上一集 · 下 打开选集",
-                "确定 播放 / 暂停 · 菜单 打开播放设置",
+                "菜单 打开播放设置",
             ),
             lines,
         )
@@ -32,7 +31,6 @@ class RemoteHintTest {
         val lines = PlaybackExtras.remoteHintLines(
             up = PlaybackExtras.REMOTE_NONE,
             down = PlaybackExtras.REMOTE_NEXT,
-            confirm = PlaybackExtras.REMOTE_NONE,
             menu = PlaybackExtras.REMOTE_NONE,
             seekSeconds = 10,
         )

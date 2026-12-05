@@ -237,7 +237,6 @@ data class SettingsSnapshot(
     // ---- 按键 ----
     val remoteUp: String = "previous",
     val remoteDown: String = "next",
-    val remoteConfirm: String = "play_pause",
     val remoteMenu: String = "menu",
     val homeIndicatorAction: String = "network",
     // ---- 网络 ----

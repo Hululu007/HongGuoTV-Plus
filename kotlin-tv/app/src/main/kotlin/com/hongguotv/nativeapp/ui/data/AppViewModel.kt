@@ -3240,7 +3240,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         showScreenBack = library.showScreenBack,
         remoteUp = extras.remoteUpAction,
         remoteDown = extras.remoteDownAction,
-        remoteConfirm = extras.remoteConfirmAction,
         remoteMenu = extras.remoteMenuAction,
         homeIndicatorAction = extras.homeIndicatorAction,
         dnsProvider = DnsSettings.provider().key,

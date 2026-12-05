@@ -4,6 +4,7 @@ package com.hongguotv.nativeapp.ui.screens
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -63,17 +64,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.Canvas
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -89,6 +94,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -113,6 +119,7 @@ import com.hongguotv.nativeapp.ui.player.PlaybackDebugInfo
 import com.hongguotv.nativeapp.ui.player.DebugSection
 import com.hongguotv.nativeapp.ui.player.DebugRow
 import com.hongguotv.nativeapp.ui.player.PlayerSession
+import com.hongguotv.nativeapp.ui.player.formatRate
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -128,10 +135,13 @@ import com.hongguotv.nativeapp.ui.theme.ui
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.asImageBitmap
 
 /**
  * 切剧种后「整池补全」相对首部起播的错峰延时。给视频的 resolveMedia（另一次 js.call）
@@ -186,6 +196,8 @@ fun PlayerScreen(
     // 连按时标签根本不跟手。现在每次按键都立即切标签，旧协程结果作废而非吞键。
     var categoryFillToken by remember { mutableIntStateOf(0) }
     val categoryScope = rememberCoroutineScope()
+    // 快进缩略图抽帧用的独立作用域：退出播放页随组合销毁，未完成的抽帧协程一并取消。
+    val previewScope = rememberCoroutineScope()
     // 进播放页直接出画面：控制层（进度条 + 底部选项）初始隐藏，不给「先闪一层 UI 再收起」的过程。
     // 遥控器按确定随时叫出来；此前是 true，开播瞬间会盖住画面底部一大块。
     var controlsVisible by remember { mutableStateOf(false) }
@@ -198,6 +210,25 @@ fun PlayerScreen(
     var seekHint by remember { mutableStateOf<String?>(null) }
     var hintToken by remember { mutableIntStateOf(0) }
     var hintDuration by remember { mutableLongStateOf(900L) }
+    // 快进缩略图预览：目标时间点 + 抽到的帧。与控制层显隐无关，跟随 seekHint 浮层显示。
+    // token 与 hintToken 同步递增，用于作废迟到的抽帧结果（连续快进时只认最后一次）。
+    var seekPreviewBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var seekPreviewMs by remember { mutableLongStateOf(0L) }
+    // 是否处于「快进预览」态：只有 seek() 置 true，其它写 seekHint 的地方（暂停/跨季提示）不动它，
+    // 保证缩略图不会串到非快进的提示上。seekHint 收起时一并清掉。
+    var seekPreviewActive by remember { mutableStateOf(false) }
+    // 时间码显示模式：true 显示「-剩余时长」，false 显示「已播时长」。
+    var showRemaining by remember { mutableStateOf(false) }
+    // 环境光：session 抽帧取色后写回，这里读出来做平滑过渡（控制层背后的极淡辉光）。
+    // 直接读值：session.ambientColor 是对外只读的委托属性（非 State），
+    // 但读取发生在组合内，snapshot state 订阅照常生效，updateAmbientColor 写回后会自动重组。
+    val ambientArgb = session.ambientColor
+    val ambientRaw = if (ambientArgb != 0L) Color(ambientArgb.toInt()) else Color.Transparent
+    val ambientGlow by animateColorAsState(
+        targetValue = ambientRaw,
+        animationSpec = tween(600, easing = FastOutSlowInEasing),
+        label = "ambientGlow",
+    )
     var interaction by remember { mutableIntStateOf(0) }
     var qualityDialog by remember { mutableStateOf(false) }
     var speedDialog by remember { mutableStateOf(false) }
@@ -225,9 +256,26 @@ fun PlayerScreen(
     }
 
     fun seek(delta: Long, label: String) {
+        val target = (session.position + delta).coerceIn(0L, session.duration)
         session.seekBy(delta)
         seekHint = label
         hintToken++
+        // 缩略图：先清掉上一帧，记录本次目标时间；IO 抽帧后按 token 认领，避免连续快进时旧帧串台。
+        seekPreviewBitmap = null
+        seekPreviewMs = target
+        seekPreviewActive = true
+        // 给抽帧留余量：首次读 moov + 解码一帧可能到 300ms+，提示多留一会儿缩略图才看得见。
+        hintDuration = 1400L
+        val token = hintToken
+        previewScope.launch {
+            val frame = withContext(Dispatchers.IO) { session.grabFrame(target) }
+            if (token == hintToken) {
+                seekPreviewBitmap = frame
+            } else {
+                // 迟到的旧帧：已被更新的快进取代，回收避免连续快进累积 Bitmap。
+                frame?.recycle()
+            }
+        }
         // 只重置自动收起计时，不把控制层叫出来：它一出现就会抢走焦点，
         // 第二次按左右变成移动光标，连续快进就此中断。
         interaction++
@@ -277,6 +325,7 @@ fun PlayerScreen(
         startupCategory = target
         currentStartupIndex = 0
         seekHint = target.label
+        seekPreviewActive = false
         hintToken++
         // 新一次切标签：作废之前所有在途的首部加载与补池结果。
         val fillToken = ++categoryFillToken
@@ -303,6 +352,7 @@ fun PlayerScreen(
             }
             if (first == null) {
                 seekHint = "${target.label}暂无内容"
+                seekPreviewActive = false
                 hintToken++
             }
 
@@ -331,6 +381,7 @@ fun PlayerScreen(
             PlaybackExtras.REMOTE_COMMENTS -> {
                 session.toggleDanmaku()
                 seekHint = if (session.danmakuEnabled) "弹幕已开启" else "弹幕已关闭"
+                seekPreviewActive = false
                 hintToken++
             }
             PlaybackExtras.REMOTE_MENU -> {
@@ -379,6 +430,8 @@ fun PlayerScreen(
         if (hintToken == 0) return@LaunchedEffect
         delay(hintDuration)
         seekHint = null
+        seekPreviewActive = false
+        seekPreviewBitmap = null
         hintDuration = 900L
     }
     // 跨季连播：把会话层的切季提示接到统一的 hint 通道显示，随后清掉会话状态。
@@ -386,6 +439,7 @@ fun PlayerScreen(
     LaunchedEffect(seasonNotice) {
         if (seasonNotice != null) {
             seekHint = seasonNotice
+            seekPreviewActive = false
             hintToken++
             session.clearSeasonNotice()
         }
@@ -405,6 +459,7 @@ fun PlayerScreen(
         if (downgradeNotice != null) {
             if (downgradeNoticeIndex == session.index) {
                 seekHint = downgradeNotice
+                seekPreviewActive = false
                 hintDuration = 3000L
                 hintToken++
             }
@@ -419,6 +474,13 @@ fun PlayerScreen(
             lastEpisodeIndex = session.index
             onEpisodeAdvanced()
         }
+    }
+    // 环境光取色：每集首帧就绪后取一次，IO 抽帧 + 边缘采样，成功后写回会话色，
+    // UI 的 animateColorAsState 会平滑过渡过去。取色失败保持上一集颜色，不闪黑色。
+    LaunchedEffect(session.index, session.firstFrameGeneration) {
+        if (!session.firstFrameReady) return@LaunchedEffect
+        val argb = withContext(Dispatchers.IO) { session.sampleAmbientColor() }
+        if (argb != 0L) session.updateAmbientColor(argb)
     }
     // 焦点跟着画面状态走：控制层可见时落在主播放键上（一进来就能按方向键操作），
     // 隐藏时收回根节点（方向键直接变成快进/快退），选集抽屉打开则进抽屉。
@@ -559,16 +621,40 @@ fun PlayerScreen(
                 }
             },
     ) {
-        // 视频画面：两层 PlayerView（均为 SurfaceView）叠放，切集时只交换两层的屏幕位置、
+        // 视频画面：两层 PlayerView（均为 TextureView）叠放，切集时只交换两层的屏幕位置、
         // 不重新绑定播放器，避免「换 player → surface 重建 → 闪屏/黑帧」。
-        // inactive 层由 session 用 translationX 物理移出屏幕（surface 仍存活、照常预渲染首帧），
-        // 不用 alpha / z-order——那两类「改属性」方式在 SurfaceView 上有传播时序窗口，
+        // inactive 层由 session 用 translationX 物理移出屏幕（view 仍存活、照常预渲染首帧），
+        // 不用 alpha / z-order——那两类「改属性」方式在独立 surface 上有传播时序窗口，
         // 会让备用首帧偶发闪到前台。位置切换是 View 属性、同步生效，无此问题。
-        // 正式渲染器使用独立 SurfaceView；本实验分支可切换为普通 View + 硬件加速 Canvas，
-        // 用于对比窗口合成路径的清晰度与资源开销。两种实现共用同一弹幕时钟和排程。
-        // 播放器与 view 的绑定、位置切换由 session 管理，这里的 update 只同步缩放模式。
+        // 旋转走视图层：TextureView 支持 View.rotation，配合 90/270° 交换宽高让画面正好铺满屏幕——
+        // 这是 N3urda 验证过的方案；旧的 Media3 setVideoEffects(MatrixTransformation) 只转帧、
+        // 不动 AspectRatioFrameLayout 的宽高比与容器，导致竖屏源旋转后被裁切/压扁（见鬼）。
+        // 播放器与 view 的绑定、位置切换由 session 管理，这里的 update 同步缩放模式与旋转。
+        val rotation = session.screenRotation
+        val config = LocalConfiguration.current
+        val swapped = rotation.degree % 180 != 0
+        // surface 类型分流：单实例 + 0° 用 SurfaceView（合成更轻、避免 TextureView 的额外一层
+        // 合成开销），双播放器 或 任意非 0° 旋转 用 TextureView（SurfaceView 的 View.rotation
+        // 在部分系统上不可靠，视图旋转必须 TextureView——N3urda 同款判断 usesTexture）。
+        // 该布尔值是 AndroidView 的 key：跨边界（0°↔非0°，或开关双播放器）时重建 view，
+        // 让 surface 类型真正切换；非 0° 之间（90↔180↔270）key 不变，只更新角度不重建。
+        val needsTexture = session.dualVideoLayers || rotation.degree != 0
+        // 横屏 TV：90/270° 时把 view 布局宽高对调（宽=屏高、高=屏宽），旋转后视觉尺寸正好铺满屏幕。
+        // 尺寸交给 Compose modifier 控制（fillMaxSize 或交换后的 size）——AndroidView 的 measure
+        // 会覆盖原生 layoutParams，直接在 update 里 setLayoutParams 不可靠。
+        val videoModifier = if (swapped) {
+            Modifier
+                .align(Alignment.Center)
+                .size(config.screenHeightDp.dp, config.screenWidthDp.dp)
+        } else {
+            Modifier.fillMaxSize()
+        }
+        fun applyRotationToView(view: PlayerView) {
+            view.rotation = rotation.degree.toFloat()
+        }
         fun buildVideoLayer(ctx: android.content.Context, slot: Int): PlayerView {
-            val view = android.view.View.inflate(ctx, R.layout.player_view_surface, null) as PlayerView
+            val layout = if (needsTexture) R.layout.player_view_texture else R.layout.player_view_surface
+            val view = android.view.View.inflate(ctx, layout, null) as PlayerView
             return view.apply {
                 useController = false
                 // PlayerView 是原生 View，一旦参与 Android 层的焦点分配，
@@ -586,22 +672,36 @@ fun PlayerScreen(
                 // 横屏内容极少见；若遇到，首帧会先按 9:16 布局、拿到尺寸后自动更正一次。
                 findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
                     ?.setAspectRatio(9f / 16f)
+                applyRotationToView(this)
                 session.attachPlayerView(this, slot)
             }
         }
-        AndroidView(
-            factory = { ctx -> buildVideoLayer(ctx, 0) },
-            update = { view -> view.resizeMode = session.frameResizeMode },
-            onRelease = { view -> session.detachPlayerView(view, 0) },
-            modifier = Modifier.fillMaxSize(),
-        )
-        if (session.dualVideoLayers) {
+        // key(needsTexture)：surface 类型变化时销毁旧 AndroidView（onRelease → detachPlayerView）
+        // 并新建（factory → buildVideoLayer → attachPlayerView），让 surface 真正切换。
+        // detachPlayerView 有 identity 检查（只清 === 当前 view 的槽位），重建时序安全。
+        key(needsTexture) {
             AndroidView(
-                factory = { ctx -> buildVideoLayer(ctx, 1) },
-                update = { view -> view.resizeMode = session.frameResizeMode },
-                onRelease = { view -> session.detachPlayerView(view, 1) },
-                modifier = Modifier.fillMaxSize(),
+                factory = { ctx -> buildVideoLayer(ctx, 0) },
+                update = { view ->
+                    view.resizeMode = session.frameResizeMode
+                    applyRotationToView(view)
+                    session.reapplyVideoLayerOrder()
+                },
+                onRelease = { view -> session.detachPlayerView(view, 0) },
+                modifier = videoModifier,
             )
+            if (session.dualVideoLayers) {
+                AndroidView(
+                    factory = { ctx -> buildVideoLayer(ctx, 1) },
+                    update = { view ->
+                        view.resizeMode = session.frameResizeMode
+                        applyRotationToView(view)
+                        session.reapplyVideoLayerOrder()
+                    },
+                    onRelease = { view -> session.detachPlayerView(view, 1) },
+                    modifier = videoModifier,
+                )
+            }
         }
         // 手势覆盖层：放在两层视频之上，切集换层时点击/双击行为保持稳定。
         Box(
@@ -618,6 +718,7 @@ fun PlayerScreen(
                                 session.play()
                                 seekHint = "播放"
                             }
+                            seekPreviewActive = false
                             hintToken++
                         },
                     )
@@ -892,7 +993,9 @@ fun PlayerScreen(
                     Modifier
                         .fillMaxWidth()
                         .height(d(150))
-                        .background(Brush.verticalGradient(listOf(Color(0xE6000000), Color.Transparent))),
+                        // 顶部黑幕保证可读性；叠一层极淡环境色（alpha 0.16）呼应当前画面色调。
+                        .background(Brush.verticalGradient(listOf(Color(0xE6000000), Color.Transparent)))
+                        .background(Brush.verticalGradient(listOf(ambientGlow.copy(alpha = 0.16f), Color.Transparent))),
                 )
                 Row(
                     Modifier
@@ -912,12 +1015,14 @@ fun PlayerScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .background(Brush.verticalGradient(0f to Color.Transparent, 0.45f to Color(0x99000000), 1f to Color(0xE6000000)))
+                        // 环境光：叠一层低到不抢字幕的辉光，切集时随 animateColorAsState 缓慢过渡。
+                        .background(Brush.verticalGradient(0.4f to Color.Transparent, 1f to ambientGlow.copy(alpha = 0.20f)))
                         .padding(horizontal = ui.gutter, vertical = d(24)),
                 ) {
                     // 剧名下移到进度栏上方：柱状动画 + 剧名 + 元信息，与进度行收紧成一组。
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            PlayingBars()
+                            PlayingBars(playing = session.playing, speed = session.speed)
                             Spacer(Modifier.width(d(12)))
                             Text(
                                 session.series.title,
@@ -950,31 +1055,22 @@ fun PlayerScreen(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
-                            Modifier
-                                .size(d(52))
-                                .clip(CircleShape)
-                                .background(Brush.linearGradient(listOf(Rouge.Bright, Rouge.Deep)))
-                                .border(d(1.6f), Color.White.copy(0.5f), CircleShape)
-                                .focusRequester(playFocus)
-                                .clickable {
-                                    session.togglePlay()
-                                    poke()
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                if (session.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                if (session.playing) "暂停" else "播放",
-                                tint = Color.White,
-                                modifier = Modifier.size(d(24)),
-                            )
-                        }
+                        PlayPauseButton(
+                            playing = session.playing,
+                            focusRequester = playFocus,
+                            onClick = {
+                                session.togglePlay()
+                                poke()
+                            },
+                        )
                         Spacer(Modifier.width(d(16)))
                         Box(Modifier.weight(1f)) {
                             SeekBar(
                                 position = session.position,
                                 duration = session.duration,
+                                playing = session.playing,
+                                showRemaining = showRemaining,
+                                onToggleRemaining = { showRemaining = !showRemaining },
                                 onSeek = { session.seekTo(it) },
                                 onSeekBy = { seek(it, if (it > 0) "快进 10 秒" else "快退 10 秒") },
                                 onInteract = { poke() },
@@ -1003,6 +1099,7 @@ fun PlayerScreen(
                             ) {
                                 session.toggleDanmaku()
                                 seekHint = if (session.danmakuEnabled) "弹幕已开启" else "弹幕已关闭"
+                                seekPreviewActive = false
                                 hintToken++
                                 poke()
                             }
@@ -1037,14 +1134,12 @@ fun PlayerScreen(
                             val remoteHintOne = remember(
                                 settings.remoteUp,
                                 settings.remoteDown,
-                                settings.remoteConfirm,
                                 settings.remoteMenu,
                                 settings.seekStepSeconds,
                             ) {
                                 PlaybackExtras.remoteHintSingle(
                                     up = settings.remoteUp,
                                     down = settings.remoteDown,
-                                    confirm = settings.remoteConfirm,
                                     menu = settings.remoteMenu,
                                     seekSeconds = settings.seekStepSeconds,
                                 )
@@ -1118,7 +1213,7 @@ fun PlayerScreen(
                         )
                         Spacer(Modifier.width(d(4)))
                         Text(
-                            "${"%.1f".format(session.networkMbps)} Mbps",
+                            formatRate(session.networkMbps * 1_000_000f),
                             style = MaterialTheme.typography.labelMedium.copy(
                                 shadow = Shadow(color = Color(0x99000000), blurRadius = with(LocalDensity.current) { d(5).toPx() }),
                             ),
@@ -1188,21 +1283,48 @@ fun PlayerScreen(
             PersistentProgress(
                 position = session.position,
                 duration = session.duration,
+                playing = session.playing,
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
 
         seekHint?.let { hint ->
-            Row(
+            // 快进/快退浮层：独立于控制层，控制层收起时照样居中显示。
+            // 有缩略图时露出目标帧 + 目标时间码；抽帧失败/未完成则退回纯文字，不阻塞交互。
+            // seekPreviewActive 确保缩略图只出现在快进/快退提示上，不串到暂停/跨季提示。
+            val preview = if (seekPreviewActive) seekPreviewBitmap else null
+            Column(
                 Modifier
                     .align(Alignment.Center)
-                    .clip(RoundedCornerShape(d(999)))
-                    .background(Color(0xCC0A0C12))
-                    .border(d(1f), Color(0x22FFFFFF), RoundedCornerShape(d(999)))
-                    .padding(horizontal = d(22), vertical = d(12)),
-                verticalAlignment = Alignment.CenterVertically,
+                    .clip(RoundedCornerShape(d(18)))
+                    .background(Color(0xE60A0C12))
+                    .border(d(1f), Color(0x2AFFFFFF), RoundedCornerShape(d(18))),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(hint, style = MaterialTheme.typography.titleSmall, color = Paper.Pure)
+                if (preview != null) {
+                    androidx.compose.foundation.Image(
+                        bitmap = preview.asImageBitmap(),
+                        contentDescription = "快进预览画面",
+                        modifier = Modifier
+                            .padding(d(8))
+                            .width(d(200))
+                            .height(d(112))
+                            .clip(RoundedCornerShape(d(10))),
+                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                    )
+                    Text(
+                        formatSeconds(seekPreviewMs),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Gold.Bright,
+                        modifier = Modifier.padding(bottom = d(6)),
+                    )
+                }
+                Text(
+                    hint,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Paper.Pure,
+                    modifier = Modifier.padding(horizontal = d(22), vertical = d(if (preview != null) 8 else 12)),
+                )
             }
         }
 
@@ -1238,6 +1360,11 @@ fun PlayerScreen(
                         EpisodeButton(
                             index = index,
                             active = index == session.index,
+                            progress = if (index == session.index && session.duration > 0L) {
+                                (session.position.toFloat() / session.duration).coerceIn(0f, 1f)
+                            } else {
+                                session.episodeProgress[index] ?: 0f
+                            },
                             focusRequester = when (index) {
                                 session.index -> episodeFocus
                                 0 -> episodeFirstFocus
@@ -1432,31 +1559,40 @@ fun PlayerScreen(
     }
 }
 
-/** 剧名前的播放柱状动画：5 根金条错相起伏，仅在控制层展开时随剧名出现。 */
+/** 剧名前的播放柱状动画：5 根金条错相起伏，仅在控制层展开时随剧名出现；暂停时定格当前高度。 */
 @Composable
-private fun PlayingBars() {
+private fun PlayingBars(playing: Boolean, speed: Float = 1f) {
     val transition = rememberInfiniteTransition(label = "playingBars")
-    val barHeights = List(5) { i ->
+    // 柱动画节奏跟随倍速：倍速越高周期越短，视听节奏对得上；限幅避免极速下闪烁。
+    val rate = speed.coerceIn(0.25f, 4f)
+    val live = List(5) { i ->
         transition.animateFloat(
             initialValue = 0.35f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 620 + i * 90, easing = FastOutSlowInEasing),
+                animation = tween(durationMillis = ((620 + i * 90) / rate).toInt().coerceAtLeast(90), easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse,
             ),
             label = "bar$i",
         )
     }
+    // 暂停瞬间记住 5 根柱子的当前高度，之后定格；恢复播放时释放快照、继续跟随实时动画。
+    // 在 LaunchedEffect 副作用里写 state，避免在 composition 期间写 state 触发重组错误。
+    val frozen = remember { mutableStateOf<List<Float>?>(null) }
+    LaunchedEffect(playing) {
+        frozen.value = if (!playing) live.map { it.value } else null
+    }
+    val heights = frozen.value ?: live.map { it.value }
     Row(
         Modifier.height(d(22)),
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(d(3)),
     ) {
-        barHeights.forEach { h ->
+        heights.forEach { h ->
             Box(
                 Modifier
                     .width(d(3))
-                    .fillMaxHeight(h.value)
+                    .fillMaxHeight(h)
                     .clip(RoundedCornerShape(d(2)))
                     .background(Gold.Bright)
             )
@@ -1613,8 +1749,12 @@ private fun EnterInfoCapsule(session: PlayerSession) {
     val colorText = session.hdrLabel // SDR / HDR10 / HLG
     val videoCodecText = session.videoCodec.ifBlank { "视频" }
     val audioCodecText = session.audioCodec.ifBlank { "音频" }
-    // 右栏小字：真实帧率；无帧率时用码率兜底，都没有则留声道占位。
+    // 左栏第二排：编码 + 位深（如 H.264 8bit），对齐参考图的紧凑规格展示。
+    val videoSpecText = if (session.videoBitDepth > 0) "$videoCodecText ${session.videoBitDepth}bit" else videoCodecText
+    // 右栏第二排：声道数（2 → 2.0）；取不到时退回帧率，再兜底码率。
     val audioSpecText = when {
+        session.audioChannels >= 2 -> "%.1f".format(session.audioChannels.toFloat())
+        session.audioChannels == 1 -> "1.0"
         session.videoFrameRate > 0f -> "%.0f fps".format(session.videoFrameRate)
         session.videoBitrate > 0 -> "%.1f Mbps".format(session.videoBitrate / 1_000_000f)
         else -> "实时"
@@ -1627,27 +1767,20 @@ private fun EnterInfoCapsule(session: PlayerSession) {
             .border(d(1f), Color(0x1FFFFFFF), RoundedCornerShape(d(20)))
             .padding(horizontal = d(14), vertical = d(10)),
     ) {
-        // 应用图标：前景 vector 叠在白色圆角方块上，对齐参考图的圆角 logo。
-        Box(
-            Modifier
-                .size(d(44))
-                .clip(RoundedCornerShape(d(13)))
-                .background(Color(0xFFF5F5F7)),
-            contentAlignment = Alignment.Center,
-        ) {
-            // 用真正的位图 ic_launcher_fg_i（webp）。不要用 ic_launcher_fg_i_safe——它是 <inset>
-            // 包装的 XML，painterResource 只支持 VectorDrawable / PNG / JPG / WEBP，加载会在首帧后抛
-            // IllegalArgumentException 闪退。留白由 padding 表达，视觉与安全区等价。
-            Image(
-                painter = painterResource(R.drawable.ic_launcher_fg_i),
-                contentDescription = null,
-                modifier = Modifier.size(d(32)).padding(d(4)),
-            )
-        }
+        // 应用图标：直接用合成好的完整启动器图标 webp（深色圆底 + 白色播放键 + 红点）。
+        // 不能直接用 R.mipmap.ic_launcher_i（adaptive-icon XML）或 ic_launcher_fg_i_safe
+        //（<inset> 包装 XML）——Compose 的 painterResource 只支持 VectorDrawable/PNG/JPG/WEBP，
+        // 加载这类包装 Drawable 会在首帧后抛 IllegalArgumentException 闪退。
+        // 启动时系统能把 adaptive-icon 两层合成显示，但像素图拿不到；这里预合成一张 webp 即可。
+        Image(
+            painter = painterResource(R.drawable.ic_launcher_capsule),
+            contentDescription = null,
+            modifier = Modifier.size(d(44)).clip(CircleShape),
+        )
         Spacer(Modifier.width(d(14)))
         CapsuleDivider()
         Spacer(Modifier.width(d(14)))
-        // 左栏：大字「画质 · 色彩」，小字「视频编码」。
+        // 左栏：大字「画质 · 色彩」，小字「编码 · 位深」。
         Column(verticalArrangement = Arrangement.spacedBy(d(2))) {
             Text(
                 "$qualityText $colorText",
@@ -1658,7 +1791,7 @@ private fun EnterInfoCapsule(session: PlayerSession) {
                 softWrap = false,
             )
             Text(
-                videoCodecText,
+                videoSpecText,
                 style = MaterialTheme.typography.labelSmall,
                 color = Color(0xFFA8ABB2),
                 maxLines = 1,
@@ -1668,7 +1801,7 @@ private fun EnterInfoCapsule(session: PlayerSession) {
         Spacer(Modifier.width(d(16)))
         CapsuleDivider()
         Spacer(Modifier.width(d(16)))
-        // 右栏：大字「音频编码」，小字「帧率/码率」。
+        // 右栏：大字「音频编码」，小字「声道数」（取不到时退回帧率/码率）。
         Column(verticalArrangement = Arrangement.spacedBy(d(2))) {
             Text(
                 audioCodecText,
@@ -1697,6 +1830,70 @@ private fun CapsuleDivider() {
             .height(d(40))
             .background(Color(0x33FFFFFF)),
     )
+}
+
+/**
+ * 播放/暂停主键。控制层展开时焦点默认落这里，是遥控器第一落点，聚焦反馈必须足够显眼。
+ * 聚焦态：描边由半透明白变为鎏金色，并整圈做明暗呼吸（alpha 往返渐变，像呼吸一样
+ * 一明一暗）；按钮尺寸不变、不向外扩散。未聚焦仍是半透明白边，聚焦与否一眼可辨。
+ */
+@Composable
+private fun PlayPauseButton(
+    playing: Boolean,
+    focusRequester: FocusRequester,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val size = d(52)
+    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(Brush.linearGradient(listOf(Rouge.Bright, Rouge.Deep)))
+                .border(
+                    if (focused) d(2.4f) else d(1.6f),
+                    if (focused) Gold.Core else Color.White.copy(0.5f),
+                    CircleShape,
+                )
+                .focusRequester(focusRequester)
+                .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                if (playing) "暂停" else "播放",
+                tint = Color.White,
+                modifier = Modifier.size(d(24)),
+            )
+        }
+        // 呼吸光环画在按钮上层（Z 序靠后），否则会被不透明的渐变按钮盖住。
+        // 整圈金色描边做 alpha 明暗呼吸（RepeatMode.Reverse 往返），不做旋转、不扩散。
+        // 无点击处理，不挡按键。
+        if (focused) {
+            val infinite = rememberInfiniteTransition(label = "playFocusBreath")
+            val breath by infinite.animateFloat(
+                initialValue = 0.15f, targetValue = 0.85f,
+                animationSpec = infiniteRepeatable(
+                    tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse,
+                ),
+                label = "breath",
+            )
+            // d() 是 Composable，DrawScope lambda 内不能调用；在外层用 density 换算好像素。
+            val density = LocalDensity.current
+            val strokePx = with(density) { d(3f).toPx() }
+            val diameterPx = with(density) { size.toPx() }
+            Canvas(Modifier.size(size)) {
+                val r = (diameterPx - strokePx) / 2f
+                drawCircle(
+                    color = Gold.Bright.copy(alpha = breath),
+                    radius = r,
+                    style = Stroke(width = strokePx),
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -2302,13 +2499,39 @@ private fun danmakuColorName(mode: Int): String = when (mode) {
 private fun danmakuFrameRateLabel(mode: Int): String =
     listOf("标准", "高帧率", "超帧率").getOrElse(mode.coerceIn(0, 2)) { "标准" }
 
+/**
+ * 平滑进度：父级 position 每 400ms 才刷新一次，直接用会一跳一跳（每秒 2.5 帧）。
+ * 这里以每次 position 刷新为锚点，在两次刷新之间用真实经过时间逐帧外推（60fps），
+ * 锚点变化时校正回真实值。只重组调用方进度条自身，不触发整页重组。
+ */
+@Composable
+private fun rememberSmoothProgress(position: Long, duration: Long, playing: Boolean): Float {
+    if (duration <= 0L) return 0f
+    return produceState(
+        initialValue = (position.toFloat() / duration).coerceIn(0f, 1f),
+        position, duration, playing,
+    ) {
+        var anchorMs = position
+        var anchorAtNanos = System.nanoTime()
+        while (true) {
+            val now = System.nanoTime()
+            // 播放中：从锚点按真实经过时间外推；暂停时定格在锚点。
+            val elapsedMs = if (playing) (now - anchorAtNanos) / 1_000_000L else 0L
+            val shown = (anchorMs + elapsedMs).coerceAtMost(duration)
+            value = (shown.toFloat() / duration).coerceIn(0f, 1f)
+            withFrameNanos { }
+        }
+    }.value
+}
+
 @Composable
 private fun PersistentProgress(
     position: Long,
     duration: Long,
+    playing: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val progress = (position.toFloat() / duration).coerceIn(0f, 1f)
+    val progress = rememberSmoothProgress(position, duration, playing)
     Box(
         modifier
             .fillMaxWidth()
@@ -2328,13 +2551,16 @@ private fun PersistentProgress(
 private fun SeekBar(
     position: Long,
     duration: Long,
+    playing: Boolean,
+    showRemaining: Boolean,
+    onToggleRemaining: () -> Unit,
     onSeek: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
     onInteract: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val progress = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+    val progress = rememberSmoothProgress(position, duration, playing)
     val density = LocalDensity.current
     val barHeightFocused = with(density) { d(6).toPx() }
     val barHeightIdle = with(density) { d(4).toPx() }
@@ -2398,9 +2624,17 @@ private fun SeekBar(
             }
         }
         Spacer(Modifier.width(d(12)))
-        // 定稿：当前时间 / 总时长合并到进度条后方，同一行，不再是两端各一个。
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(formatSeconds(position), style = MaterialTheme.typography.labelSmall, color = Paper.Pure)
+        // 时间码：点击已播时长在「已播 / -剩余」间切换。剩余 = 总长 - 已播，向下取整不为负。
+        // 用 clickable 而非 focusable：不占遥控器焦点链，鼠标/触摸点一下即可切，避免干扰方向键快进。
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.clickable(interactionSource = null, indication = null, onClick = onToggleRemaining),
+        ) {
+            Text(
+                if (showRemaining) "-${formatSeconds((duration - position).coerceAtLeast(0L))}" else formatSeconds(position),
+                style = MaterialTheme.typography.labelSmall,
+                color = Paper.Pure,
+            )
             Spacer(Modifier.width(d(4)))
             // 分隔符与上方「第 X 集 / 共 Y 集」同为 Paper.Secondary，避免用 Disabled 灰到看不清。
             Text("/", style = MaterialTheme.typography.labelSmall, color = Paper.Secondary)
@@ -2481,6 +2715,7 @@ private fun EpisodeButton(
     index: Int,
     active: Boolean,
     onClick: () -> Unit,
+    progress: Float = 0f,
     focusRequester: FocusRequester? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -2500,13 +2735,25 @@ private fun EpisodeButton(
             )
             .border(d(1.2f), if (focused) Rouge.Bright else Color(0x14FFFFFF), RoundedCornerShape(d(9)))
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
-        contentAlignment = Alignment.Center,
     ) {
         Text(
             (index + 1).toString(),
             style = MaterialTheme.typography.labelLarge,
             color = if (active || focused) Color.White else Paper.Secondary,
+            modifier = Modifier.align(Alignment.Center),
         )
+        // 观看进度：底部一条细线标出已看比例。只看过一点（<3%）不画，避免一格小点干扰数字。
+        if (progress >= 0.03f) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = d(6), vertical = d(3))
+                    .fillMaxWidth(progress.coerceIn(0f, 1f))
+                    .height(d(2))
+                    .clip(RoundedCornerShape(d(99)))
+                    .background(if (active || focused) Gold.Bright else Rouge.Bright.copy(0.8f)),
+            )
+        }
     }
 }
 

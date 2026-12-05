@@ -5,6 +5,9 @@ import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.media.MediaDataSource
+import android.media.MediaMetadataRetriever
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -12,12 +15,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import android.graphics.Matrix
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -31,7 +33,6 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.effect.MatrixTransformation
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.hongguotv.core.ContentRepository
@@ -80,6 +81,21 @@ private const val TRIM_MEMORY_RUNNING_CRITICAL_LEVEL = 15
  *    当前集播完自动过渡，手动切集直接 seekToNextMediaItem。
  * 双播放器任一环节失败（内存不足 / 无视频轨道 / 解码失败）都退化为 playlist 通道。
  */
+/**
+ * 速度格式化公共函数：入参 bit/s，转成字节/秒（÷8）后按 KB/s、MB/s 自动选单位，比 Mbps 直观。
+ * 用 1024 进制；<1 KB/s 退到 B/s，避免小区流显示成 0 KB/s；≤0 显示「—」。
+ * 播放页右上角常驻网速与调试面板共用，保证口径一致、单点维护。
+ */
+internal fun formatRate(bitsPerSec: Float): String {
+    if (bitsPerSec <= 0f) return "—"
+    val bytes = bitsPerSec / 8f
+    return when {
+        bytes >= 1_048_576f -> "%.2f MB/s".format(bytes / 1_048_576f)
+        bytes >= 1024f -> "%.0f KB/s".format(bytes / 1024f)
+        else -> "%.0f B/s".format(bytes)
+    }
+}
+
 @androidx.annotation.OptIn(UnstableApi::class)
 class PlayerSession(
     private val context: Context,
@@ -137,6 +153,21 @@ class PlayerSession(
         private set
     var duration by mutableLongStateOf(0L)
         private set
+
+    /**
+     * 会话内每集观看进度（集号 → 0..1）。历史库按剧只存一条（当前集），没有每集独立记录，
+     * 所以选集抽屉的进度环只能显示「本次进入播放页后看过的集」。切集/离开时由 [save] 记录。
+     * 不写盘、不上云，纯会话内 UI 状态。
+     */
+    val episodeProgress = mutableStateMapOf<Int, Float>()
+
+    /**
+     * 环境光主色（ARGB）。由 [grabFrame] 抽当前帧后取边缘平均色写入，UI 层据此在控制层背后
+     * 投一层极淡辉光。默认透明；取色失败保持原值，不影响播放。
+     */
+    var ambientColor by mutableLongStateOf(0L)
+        private set
+
     var error by mutableStateOf<String?>(null)
         private set
     /** 跨季连播的短暂提示（如「《第二季》已上线，继续播放」），由 UI 层显示后自动消隐。 */
@@ -205,6 +236,12 @@ class PlayerSession(
         private set
     /** 左上角入场胶囊用：当前集色彩（SDR / HDR10 / HLG）。 */
     var hdrLabel by mutableStateOf("SDR")
+        private set
+    /** 左上角入场胶囊第二排：视频位深（8 / 10 / 12），取不到为 0。 */
+    var videoBitDepth by mutableIntStateOf(0)
+        private set
+    /** 左上角入场胶囊第二排：音频声道数（2 → 2.0），取不到为 0。 */
+    var audioChannels by mutableIntStateOf(0)
         private set
     var networkMbps by mutableFloatStateOf(0f)
         private set
@@ -577,7 +614,12 @@ class PlayerSession(
                             C.COLOR_TRANSFER_HLG -> "HLG"
                             else -> "SDR"
                         }
-                        exo.audioFormat?.let { af -> audioCodec = prettyCodec(af.sampleMimeType, af.codecs) }
+                        // 胶囊第二排：位深按色彩推断（HDR 通常 10bit，SDR 8bit），声道从音频格式取。
+                        videoBitDepth = if (hdrLabel == "SDR") 8 else 10
+                        exo.audioFormat?.let { af ->
+                            audioCodec = prettyCodec(af.sampleMimeType, af.codecs)
+                            audioChannels = af.channelCount
+                        }
                         // 自动降低分辨率：前移检测已在取流阶段处理降档；这里是 tkhd 读不到时的兜底。
                         // 低档若全是 BYTEVC2 被脚本过滤，取回流还是同档，靠 nonAlignedDowngraded 只降一次。
                         downgrading = maybeDowngradeNonAligned(format.width, format.height, exo.currentPosition)
@@ -898,7 +940,6 @@ class PlayerSession(
             created = exo
             exo.setHandleAudioBecomingNoisy(true)
             exo.playWhenReady = true
-            applyRotation(exo)
             applyPlaylistPolicy(exo)
             val listener = mainListenerFor(exo)
             exo.addListener(listener)
@@ -1196,10 +1237,11 @@ class PlayerSession(
      * 接管瞬间即有画面。2px 在屏幕最左边缘，正常观看不可察。
      */
     private fun offScreenX(view: PlayerView): Float {
-        val width = view.width.takeIf { it > 8 }
-            ?: view.rootView.width.takeIf { it > 8 }
+        // 移屏是父坐标系里的水平位移，基准必须是「屏幕宽度」——不能直接取 view.width：
+        // 旋转 90/270° 时 view 布局宽高对调，view.width 变成屏幕高度(较小)，
+        // 用它做基准会把 inactive 层留在屏幕内露馅。rootView/displayMetrics 恒为屏幕宽度。
+        val width = view.rootView.width.takeIf { it > 8 }
             ?: view.resources.displayMetrics.widthPixels
-        // 优先用已测量宽度；首次布局用屏幕真实像素宽度兜底，避免固定 1918px 或极大平移值。
         return if (width > 8) width.toFloat() - 2f else 1_920f
     }
 
@@ -1636,7 +1678,11 @@ class PlayerSession(
                         C.COLOR_TRANSFER_HLG -> "HLG"
                         else -> "SDR"
                     }
-                    exo.audioFormat?.let { af -> audioCodec = prettyCodec(af.sampleMimeType, af.codecs) }
+                    videoBitDepth = if (hdrLabel == "SDR") 8 else 10
+                    exo.audioFormat?.let { af ->
+                        audioCodec = prettyCodec(af.sampleMimeType, af.codecs)
+                        audioChannels = af.channelCount
+                    }
                     // playlist 过渡不回调 STATE_READY，按真实宽高补一次降档失败提示。
                     noticeGreenRiskIfNeeded(format.width, format.height)
                 }
@@ -1854,7 +1900,6 @@ class PlayerSession(
             return
         }
         standbyPlayer = secondary
-        applyRotation(secondary)
         // 从这里到 prepare() 全部在保护内：PlayerView.setPlayer() 内部会 addListener，
         // setMediaSource()/prepare() 在实例已不可用时抛 IllegalStateException——
         // 这些异常会直接冒到主线程变成闪退。原来 try 只包住了 build()，恰恰把最危险的几行留在了外面。
@@ -2062,7 +2107,11 @@ class PlayerSession(
                     C.COLOR_TRANSFER_HLG -> "HLG"
                     else -> "SDR"
                 }
-                standby.audioFormat?.let { af -> audioCodec = prettyCodec(af.sampleMimeType, af.codecs) }
+                videoBitDepth = if (hdrLabel == "SDR") 8 else 10
+                standby.audioFormat?.let { af ->
+                    audioCodec = prettyCodec(af.sampleMimeType, af.codecs)
+                    audioChannels = af.channelCount
+                }
                 // 接管不回调 STATE_READY，兜底检测不到；按真实宽高补一次降档失败提示。
                 noticeGreenRiskIfNeeded(format.width, format.height)
             }
@@ -2438,8 +2487,11 @@ class PlayerSession(
             else -> "SDR"
         }
         val crypto = if (vf?.cryptoType == C.CRYPTO_TYPE_NONE) "明文" else "加密"
-        // 旋转角度：Media3 Format 直接给出，竖屏源常靠 90°/270° 元数据实现，与宽高配合看。
-        val rotation = vf?.let { "${it.rotationDegrees}°" } ?: "—"
+        // 旋转：面板要跟的是「画面旋转」（screenRotation，点旋转图标实时变、会触发 view 重建），
+        // 不是片源元数据 rotationDegrees（竖屏源常恒 0°）——否则旋转后这一行纹丝不动，容易被当成没跟上。
+        // 片源元数据保留作旁证，标注「源」区分。
+        val sourceRotation = vf?.let { "${it.rotationDegrees}°" } ?: "—"
+        val rotation = "${screenRotation.degree}°（源 $sourceRotation）"
         val audioSpec = af?.let {
             val rate = if (it.sampleRate > 0) "${it.sampleRate / 1000}kHz" else "—"
             "$rate · ${it.channelCount}ch"
@@ -2457,10 +2509,10 @@ class PlayerSession(
             .let { list -> if (list.isEmpty()) "—" else list.joinToString(" · ") { "${it}P" } }
         val sampleCount = runCatching { rv?.preparedSampleCount ?: -1 }.getOrDefault(-1)
         val referer = rv?.info?.referer?.takeIf { it.isNotBlank() }?.removePrefix("https://")?.removePrefix("http://")?.take(22) ?: "内置"
-        // 实际取流档位 vs 用户设定：降档后两者会不同，是排查画质的关键。
-        val effectiveLabel = if (effectiveQuality > 0) "${effectiveQuality}P" else "自动"
-        val settingLabel = if (quality > 0) "${quality}P" else "自动"
-        val qualityMatch = if (effectiveQuality == quality) "一致" else "$settingLabel→$effectiveLabel"
+        // 渲染模式：与 PlayerScreen 的 needsTexture 同构——单实例 + 0° 走 SurfaceView，
+        // 双播放器 或 非 0° 旋转 走 TextureView。放在原「取流档位」位置，直观反映当前画面合成路径。
+        val surfaceMode = if (dualVideoLayers || screenRotation.degree != 0) "TextureView" else "SurfaceView"
+        val renderMode = "$surfaceMode · $frameMode"
 
         // 进度是固定短格式，必须完整可见：抽成面板顶部独立横条，不参与多列值区挤压。
         val progressText = "${fmt(position)} / ${fmt(duration)}"
@@ -2491,12 +2543,13 @@ class PlayerSession(
             DebugRow("旋转", rotation),
             DebugRow("画质", qualityLabel.ifBlank { "—" }),
             DebugRow("可用档位", availableQualities),
-            DebugRow("取流档位", qualityMatch),
+            DebugRow("渲染模式", renderMode),
             DebugRow("编码", videoCodec),
             DebugRow("加密", crypto),
             DebugRow("音频", audioCodec),
             DebugRow("音频规格", audioSpec),
             DebugRow("色彩", "$colorSpace · $hdr"),
+            // 码率是视频流本身的大小，行业惯例用 bit/s（Mbps），不套 formatRate 的字节口径。
             DebugRow("码率", if (videoBitrate > 0) "%.2f Mbps".format(videoBitrate / 1_000_000f) else "—"),
             DebugRow("帧率", if (videoFrameRate > 0f) "%.0f fps".format(videoFrameRate) else "—"),
             DebugRow("帧模式", frameMode.toString()),
@@ -2541,9 +2594,9 @@ class PlayerSession(
             if (isEmpty()) append("—")
         }
         val networkSection = DebugSection("网络", listOf(
-            DebugRow("实时网速", "%.1f Mbps".format(networkMbps),
+            DebugRow("实时网速", formatRate(networkMbps * 1_000_000f),
                 if (networkMbps < 2f) 2 else 1),
-            DebugRow("带宽估计", if (exo != null) "%.1f Mbps".format(bandwidthMeter.bitrateEstimate / 1_000_000f) else "—"),
+            DebugRow("带宽估计", if (exo != null) formatRate(bandwidthMeter.bitrateEstimate.toFloat()) else "—"),
             DebugRow("候选地址", if (variantCount >= 0) "$variantCount 条" else "—",
                 if (variantCount > 1) 1 else 0),
             DebugRow("缓存", cacheLine),
@@ -2580,7 +2633,8 @@ class PlayerSession(
             DebugRow("倍速", "%.2f×".format(speed)),
             DebugRow("兼容模式", yes(autoDowngraded || qualityOverride != null),
                 if (autoDowngraded || qualityOverride != null) 2 else 1),
-            DebugRow("弹幕", "${danmakuLoaded} 条 · ${danmakuFrameRateMode}档 · ${yes(danmakuMergeRepeat)}"),
+            // danmakuLoaded 只被清零、从没赋过实际值，恒显示 0；改用 Loader 现成的 buffered 计数。
+            DebugRow("弹幕", "${danmakuLoader?.buffered ?: 0} 条 · ${danmakuFrameRateMode}档 · ${yes(danmakuMergeRepeat)}"),
         ), column = 1)
 
         // 容灾诊断：把取流失败/重试/换线的内部状态显式化，正是排查「一直转圈」的抓手。
@@ -2685,6 +2739,106 @@ class PlayerSession(
         seekTo(position + deltaMs)
     }
 
+    // ------------------------------------------------------------ 画面抽帧（缩略图预览 / 环境光）
+    // 视频源是自定义 RemoteVideo（按字节随机读取 + 按需解密），MediaMetadataRetriever 无法直接
+    // 吃 hongguotv:// 伪 URI。这里把它包装成 android.media.MediaDataSource：readAt 直接转给
+    // RemoteVideo.readInto（返回的已是解密后的明文字节），getSize 返回 total。这样抽帧走的是
+    // 与播放完全相同的取流通道，不需要新的网络请求、也不碰 URL 签名。
+    // 抽帧是同步阻塞的（ retriever 内部要读 moov + seek + 解码一帧），调用方必须在 IO 线程。
+
+    /** 把当前流包装成 MediaDataSource；无流或尚未解析出大小时返回 null。 */
+    private fun mediaDataSourceFor(video: RemoteVideo): MediaDataSource? {
+        val size = video.total
+        if (size <= 0L) return null
+        return object : MediaDataSource() {
+            override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                if (size <= 0) return 0
+                // RemoteVideo.beginRead 要求 length ≤ chunkBytes(2MB)；retriever 偶发大请求
+                // （如读 moov）会被 require 拒绝。这里按 chunk 上限切片，返回部分长度是
+                // MediaDataSource 的合法契约，retriever 会自动续读剩余部分。
+                val bounded = minOf(size, 2 * 1024 * 1024)
+                return try {
+                    video.readInto(buffer, offset, position, bounded)
+                } catch (t: Throwable) {
+                    -1 // MediaDataSource 约定：-1 表示读取失败
+                }
+            }
+            override fun getSize(): Long = video.total
+            override fun close() { /* RemoteVideo 的生命周期由会话统一管理，这里不能关 */ }
+        }
+    }
+
+    /**
+     * 抽取指定时间点的画面帧（缩略图预览用）。返回 Bitmap 或 null（任何异常/不支持都降级为 null）。
+     * 必须在 IO 线程调用。切集期间 [remote] 可能正在替换，用局部快照避免竞态。
+     */
+    fun grabFrame(timeMs: Long): Bitmap? {
+        val video = remote ?: return null
+        val retriever = MediaMetadataRetriever()
+        return try {
+            val source = mediaDataSourceFor(video) ?: return null
+            retriever.setDataSource(source)
+            val us = (timeMs.coerceAtLeast(0L)) * 1000L
+            // OPTION_CLOSEST_SYNC：取最接近的关键帧，比精确帧快得多，缩略图足够用。
+            retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } catch (t: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    /**
+     * 提取环境光颜色：抽一帧缩略图，取四条边抽样像素的平均色，压暗并降低饱和度后作为 ARGB 返回。
+     * 必须在 IO 线程调用。返回 0 表示取色失败（保持原环境色）。
+     */
+    fun sampleAmbientColor(): Long {
+        val frame = grabFrame(position) ?: return 0L
+        return try {
+            val w = frame.width
+            val h = frame.height
+            if (w < 2 || h < 2) return 0L
+            // 只取上下左右四条边的稀疏采样点，避开画面中心主体，取到的多是背景色调。
+            val pts = ArrayList<Int>(64)
+            val stepX = (w / 8).coerceAtLeast(1)
+            val stepY = (h / 8).coerceAtLeast(1)
+            var x = 0
+            while (x < w) {
+                pts.add(frame.getPixel(x, 0))
+                pts.add(frame.getPixel(x, h - 1))
+                x += stepX
+            }
+            var y = stepY
+            while (y < h - 1) {
+                pts.add(frame.getPixel(0, y))
+                pts.add(frame.getPixel(w - 1, y))
+                y += stepY
+            }
+            if (pts.isEmpty()) return 0L
+            var r = 0; var g = 0; var b = 0
+            for (c in pts) {
+                r += android.graphics.Color.red(c)
+                g += android.graphics.Color.green(c)
+                b += android.graphics.Color.blue(c)
+            }
+            val n = pts.size
+            r /= n; g /= n; b /= n
+            // 压暗到 55% + 向灰度混合 30%，保证辉光极淡、不抢画面、不出现刺眼纯色。
+            val gray = (r * 0.299f + g * 0.587f + b * 0.114f).toInt()
+            r = (r * 0.55f + gray * 0.45f).toInt().coerceIn(0, 255)
+            g = (g * 0.55f + gray * 0.45f).toInt().coerceIn(0, 255)
+            b = (b * 0.55f + gray * 0.45f).toInt().coerceIn(0, 255)
+            (0xFFL shl 24) or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
+        } catch (t: Throwable) {
+            0L
+        } finally {
+            runCatching { frame.recycle() }
+        }
+    }
+
+    /** 由 UI 层在取到环境色后写回（IO → 主线程）。 */
+    fun updateAmbientColor(argb: Long) { ambientColor = argb }
+
     /**
      * 跨季连播：本季最后一集播完后，异步取下一季分集并在同一会话内接着播。
      * 全程不重建播放器（切季和切集走同一条 prepare 通道），避免闪屏/黑帧。
@@ -2780,7 +2934,14 @@ class PlayerSession(
     }
 
     fun selectEpisode(target: Int) {
-        if (target != index) { nonAlignedDowngraded = false; prepare(target, 0L) }
+        if (target != index) {
+            // 切走前先把当前集进度记入会话表，避免心跳还没到就切集导致进度环缺一格。
+            if (duration > 0L && position > 0L) {
+                episodeProgress[index] = (position.toFloat() / duration).coerceIn(0f, 1f)
+            }
+            nonAlignedDowngraded = false
+            prepare(target, 0L)
+        }
     }
 
     fun changeSpeed(value: Float) {
@@ -2853,33 +3014,18 @@ class PlayerSession(
     }
 
     /**
-     * 当前会话的画面旋转 effect：0° 返回空列表——不挂任何 effect，走原生零开销路径。
-     * 非 0° 才挂一个 MatrixTransformation，绕画面中心旋转；effect 应用在视频帧层，
-     * 与 resizeMode（画面模式 FIT/ZOOM/FILL）分层，互不干扰。
+     * 单击旋转图标：会话内 +90° 循环，不写全局设置——退出播放页重进后回到设置默认值。
+     * 旋转走视图层：screenRotation 是 Compose state，改变后 PlayerScreen 的 update 会对两层
+     * PlayerView 应用 View.rotation + 90/270° 宽高对调（N3urda 验证过的方案）。
+     * 这里只更新状态，不再用 Media3 setVideoEffects——那只转视频帧、不动容器宽高比，会裁切/压扁。
      */
-    @OptIn(UnstableApi::class)
-    private fun rotationEffects(): List<Effect> {
-        val degree = screenRotation.degree
-        if (degree == 0) return emptyList()
-        val matrix = Matrix().apply { postRotate(degree.toFloat()) }
-        return listOf(MatrixTransformation { matrix })
-    }
-
-    /** 把当前旋转角度应用到指定播放器；0° 时传空列表等于卸载 effect。 */
-    @OptIn(UnstableApi::class)
-    private fun applyRotation(exo: ExoPlayer?) {
-        if (exo == null) return
-        runCatching { exo.setVideoEffects(rotationEffects()) }
-            .onFailure { PlayerLog.error("应用画面旋转失败：${it::class.java.simpleName}: ${it.message}") }
-    }
-
-    /** 单击旋转图标：会话内 +90° 循环，不写全局设置——退出播放页重进后回到设置默认值。 */
-    @OptIn(UnstableApi::class)
     fun rotateScreen() {
         screenRotation = screenRotation.next()
-        // 主备两层同步应用：双播放器切换后角度依旧一致。
-        applyRotation(player)
-        applyRotation(standbyPlayer)
+    }
+
+    /** 旋转变化后由视图层回调，重算两层移屏偏移（90/270° 时 view 宽高对调，偏移基准要跟着变）。 */
+    fun reapplyVideoLayerOrder() {
+        applyVideoLayerOrder()
     }
 
     fun remoteAction(key: com.hongguotv.nativeapp.ui.data.RemoteKey): String = when (key) {
@@ -2923,6 +3069,10 @@ class PlayerSession(
     fun save(completed: Boolean, report: Boolean = false) {
         if (episodes.isEmpty()) return
         if (position <= 0 && !completed) return
+        // 会话内每集进度：供选集抽屉的进度环显示。completed 记满，历史库那条仍按原逻辑落盘。
+        if (duration > 0L) {
+            episodeProgress[index] = if (completed) 1f else (position.toFloat() / duration).coerceIn(0f, 1f)
+        }
         val progress = com.hongguotv.core.BackupProgress(
             series = series,
             episodeId = currentEpisodeId,
