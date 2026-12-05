@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "2c6730e81cce0cae74beb9e4b6104b0e9307d9a9",
-  "versionCode": 142,
-  "versionName": "0.0.142",
+  "sourceCommit": "27fe6bccbd157baac0175255e8c62ee4055bce17",
+  "versionCode": 143,
+  "versionName": "0.0.143",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.142",
+  "tag": "hongguotv-bate-v0.0.143",
   "apk": {
-    "name": "HongguoTV-0.0.142.apk",
-    "size": 5859248,
-    "sha256": "33c881da04a4e6624dbc69dd2d520f22732d76704db5a55042f25ef01deed397",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.142/HongguoTV-0.0.142.apk"
+    "name": "HongguoTV-0.0.143.apk",
+    "size": 6043397,
+    "sha256": "e731eb29863ed83efde24c7724519a683226ace84410fd605d0b1a039c529f74",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.143/HongguoTV-0.0.143.apk"
   },
-  "notes": "【播放与播放器】\n- 播放页控制栏重构与调试面板增强"
+  "notes": "【播放与播放器】\n- 播放页体验增强、画面旋转与登录区号自定义"
 }
