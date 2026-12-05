@@ -66,10 +66,10 @@
 ### 测试版
 
 <!-- TEST_RELEASE_INFO_START -->
-- **当前版本：0.0.145**（versionCode：145）
+- **当前版本：0.0.146**（versionCode：146）
 - 应用包名：`com.x.hongguotv.bate`
-- [下载测试版 APK：HongguoTV-0.0.145.apk](https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.145/HongguoTV-0.0.145.apk)
-- [查看测试版 0.0.145 发布说明](https://github.com/xycvip/HongGuoTV/releases/tag/hongguotv-bate-v0.0.145)
+- [下载测试版 APK：HongguoTV-0.0.146.apk](https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.146/HongguoTV-0.0.146.apk)
+- [查看测试版 0.0.146 发布说明](https://github.com/xycvip/HongGuoTV/releases/tag/hongguotv-bate-v0.0.146)
 <!-- TEST_RELEASE_INFO_END -->
 
 > 两个包名不同，可以同时装，版本号各自独立。测试版是调试用的，可能会有严重 BUG，不要下载。

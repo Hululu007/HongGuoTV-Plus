@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "3bace5c5ee1a3c00e77d8d5427f3778703f9e448",
-  "versionCode": 145,
-  "versionName": "0.0.145",
+  "sourceCommit": "f0d14c56e297b36860c461917105079e4ceeb97d",
+  "versionCode": 146,
+  "versionName": "0.0.146",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.145",
+  "tag": "hongguotv-bate-v0.0.146",
   "apk": {
-    "name": "HongguoTV-0.0.145.apk",
+    "name": "HongguoTV-0.0.146.apk",
     "size": 5934469,
-    "sha256": "684bb2705674132cb0023cf2d79fda8d16a334a873804c5d41b2ad5f4ff4a264",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.145/HongguoTV-0.0.145.apk"
+    "sha256": "e7879028f3cda4af089cf6c328163674855d369a747631ddbd6a6e53ccf94d3b",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.146/HongguoTV-0.0.146.apk"
   },
-  "notes": "【播放与播放器】\n- 播放页增强：快进缩略图、选集进度、剩余时间、环境光、倍速联动"
+  "notes": "【其他功能与问题修复】\n- 修复旋转卡死与弹幕黑块：对齐 N3urda 方案并移除弹幕帧率选项"
 }
