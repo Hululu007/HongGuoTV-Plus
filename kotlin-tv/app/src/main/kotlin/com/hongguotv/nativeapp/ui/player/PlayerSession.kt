@@ -2295,18 +2295,33 @@ class PlayerSession(
     // ---------------------------------------------------------------- 弹幕
 
     fun attachDanmaku(view: DanmakuRenderer) {
+        // 旋转 key 重建会产生全新的 DanmakuView 实例。旧 loader 曾 bind 在已销毁的旧 view 上，
+        // 而 startDanmaku 有同集去重（loader!=null && key 相同 → return）：若不处理，新 view
+        // 的 startDanmaku 会直接 return、永远 bind 不到 loader（日志 attached 恢复后仍
+        // loader=false 的根因）。故检测到新实例时清掉旧 loader 与去重键，强制重新 bind。
+        if (danmakuView !== view) {
+            danmakuLoader?.cancel()
+            danmakuLoader = null
+            danmakuKey = ""
+        }
         danmakuView = view
+        // 页面级激活驱动（对齐上游 foreground）：只在这里开 tick，旋转/切集都不碰。
+        view.activate(true)
         applyDanmakuPrefs()
         view.setBlockedFilter { extras.blocks(it) }
         startDanmaku()
     }
 
+    /** 离开弹幕宿主（退出播放页）时停驱动并彻底释放引用，含 View 持有的 Activity context。
+     *  旋转由 PlayerScreen 的 key(needsTexture) 处理：会新建 View 并重新 attachDanmaku，
+     *  不依赖旧引用，所以这里置 null 是安全的。 */
     fun detachDanmaku(view: DanmakuRenderer) {
         if (danmakuView === view) {
             danmakuLoader?.cancel()
             danmakuLoader = null
             danmakuKey = ""
             runCatching { view.unbind() }
+            view.activate(false)
             danmakuView = null
         }
     }
@@ -2401,14 +2416,14 @@ class PlayerSession(
         val loader = DanmakuLoader(danmakuSource, series.id, currentEpisodeId, span)
         danmakuLoader = loader
         danmakuKey = key
-        // 弹幕时钟必须读 ExoPlayer 的实时进度，而不是 UI 每 400ms 才刷新的 position 缓存。
-        // 直接用缓存会让弹幕每秒只跳 2.5 次，画面一顿一顿、怎么调画布都不丝滑。
-        // player 始终指向当前激活的播放器（切集 promoteStandby 时已同步更新）。
+        // 时钟与播放态都读 player 实时值（非 UI 的 400ms 快照）：旋转重建后 player 字段
+        // 自动指向新实例，播放态每帧实时读，不依赖任何快照或外部事件——对齐上游。
         view.bind(
             loader,
             { runCatching { player?.currentPosition }.getOrNull()?.coerceAtLeast(0L) ?: position },
             { p -> scope.launch(Dispatchers.IO) { runCatching { loader.loadUpTo(p) } } },
             playing,
+            { (runCatching { player?.isPlaying }.getOrNull() == true) || playing },
         )
         scope.launch(Dispatchers.IO) {
             runCatching { loader.loadUpTo(position) }
@@ -2456,6 +2471,9 @@ class PlayerSession(
                 "frameRate" to videoFrameRate, "queueIndex" to queuedIndex,
                 "queuePreparingIndex" to queuePreparingIndex, "standbyIndex" to standbyIndex,
                 "dual" to useDualDecoder,
+                "dmEnabled" to danmakuEnabled, "dmLoader" to (danmakuLoader != null),
+                "dmKey" to danmakuKey, "dmReady" to ready,
+                "dmView" to (danmakuView?.diagnostics() ?: "null"),
             ))
         }
         if (now - lastSavedAt > 5000 && position > 0 && duration > 0) {
@@ -3056,6 +3074,11 @@ class PlayerSession(
             val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
             val wasPlaying = playing
             pendingRotationRebuild = Triple(index, resumeAt.coerceAtLeast(0L), wasPlaying)
+            // 对齐 N3urda：旋转重建播放器时【不停弹幕】。它的弹幕每帧直接读 player()?.currentPosition，
+            // 播放器重建后自动跟上，没有 bind/unbind/playbackActive 状态机。我们的弹幕时钟闭包同样读
+            // player?.currentPosition ?: position，旋转期间 player=null 会回退到 position（已设为 resumeAt），
+            // 新 player READY 后自动读实时值；startDanmaku 因 loader/key 未变会去重 return，保持原绑定。
+            // 此前这里 stopDanmaku() 人为制造「停→重启」时序黑洞，是旋转后弹幕消失的架构根因——删除。
             // 先让两层 view 脱离旧 player，再停/清/释放，避免 release 后 surface 回调打到已废弃实例。
             // 旧实例由 owner 身份守卫（各回调都检查 owner === player），不会串到新实例。
             playerViews.forEach { view -> runCatching { view?.player = null } }
@@ -3171,6 +3194,7 @@ class PlayerSession(
         handoffInProgress = false
         mainHandler.removeCallbacksAndMessages(null)
         stopDanmaku()
+        danmakuView = null
         runCatching { context.unregisterComponentCallbacks(memoryCallback) }
         loadGeneration += 1
         queueGeneration += 1

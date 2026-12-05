@@ -6,11 +6,11 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.PorterDuff
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.TypedValue
-import android.view.Choreographer
 import android.view.View
 import com.hongguotv.core.Danmaku
 import com.hongguotv.core.DanmakuEmoji
@@ -22,21 +22,9 @@ import kotlin.math.roundToInt
 /**
  * 滚动弹幕覆盖层。对齐 N3urda：普通 View + onDraw，与视频同一个容器、不参与画面旋转。
  *
- * 渲染机制：普通 View + Choreographer 节拍 + 预排程 drawBitmap。
- *
- * 三个关键点：
- * 1) 【载体】用普通 View（N3urda 同款 BulletView）。弹幕与视频在同一个容器、按屏幕坐标系
- *    绘制，视频层旋转/换 surface 时弹幕完全不参与——从根上消除独立 surface 在旋转时的
- *    错位与黑块。不再有 SurfaceView 独立的 surface 层。
- * 2) 【节奏】Choreographer 对齐 vsync，只做数据 pump 与帧率判定，决定是否 invalidate()；
- *    真正的绘制在 [onDraw] 里用系统下发的 Canvas 完成。帧率分档靠控制 invalidate 频率
- *    实现，不靠「跳过绘制」——普通 View 一旦 onDraw 被调用，系统已清屏，跳画会闪。
- * 3) 【画布】用 onDraw 的 Canvas（HWUI 正常分发），绝不 lockHardwareCanvas——后者和主窗口
- *    RenderThread 抢 EGL buffer，切集时可能触发 EGL_BAD_ALLOC 让进程 abort。文字预烤成
- *    Bitmap，每帧只做 blit；普通 View 下 HWUI 对 1:1 drawBitmap 有快路径。
- *
- * 弹幕一次性预排程：数据每批到来时把已缓冲弹幕排到轨道、算好 startMs/endMs，
- * 每帧只做二分定位可见区间 + 位图 blit，不做逐帧轨道分配。
+ * 驱动：Handler 每 500ms 无条件续帧（对齐上游 TvSocial.tick），onDraw 每帧读播放器实时
+ * 进度并 postInvalidateOnAnimation 自持续——无快照、无状态机，旋转/切集/暂停的时序错位
+ * 都在下一帧自动纠正。文字预烤成 Bitmap，每帧只做 1:1 blit。
  */
 class DanmakuView(
     context: Context,
@@ -71,12 +59,15 @@ class DanmakuView(
     private var scheduled: List<Scheduled> = emptyList()
     private var loader: DanmakuLoader? = null
     private var positionProvider: () -> Long = { 0L }
+    // 每帧实时读播放器播放态；上游同款，不缓存快照、不依赖外部事件同步。
+    private var playingProvider: () -> Boolean = { false }
     private var needMore: (Long) -> Unit = {}
     private var lastPumpAt = 0L
     private var lastBuffered = -1
     private var scheduleAnchorMs = 0L
     private var running = false
-    private var playbackActive = false
+    // 诊断计数：换用 tick 计数，确认 tick 是否仍在跑（不涨=被掐断）。
+    private var diagnosticTickCount = 0L
 
     private val baseTextSize = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_SP, textSizeSp, resources.displayMetrics
@@ -94,12 +85,6 @@ class DanmakuView(
 
     private var lineHeightPx = 1f
     private var lanes = 0
-
-    // Choreographer 只作节拍器：决定这一帧要不要 invalidate。
-    private val choreographer = Choreographer.getInstance()
-    private var frameScheduled = false
-    /** onDraw 要绘制的媒体时间（由 Choreographer 回调定格）。 */
-    private var pendingNow = 0L
 
     // 烤字缓存：key 是文字 + 颜色；字号/描边宽度变了整体失效（updateMetrics 负责清）。
     private data class TextKey(val text: String, val color: Int)
@@ -120,15 +105,19 @@ class DanmakuView(
 
     /** 当前这一集实际用到几条轨道；清屏只清到这里，比整块 lanes 省很多。 */
     private var contentRows = 0
-    private var lastVsyncNanos = 0L
-    private var frameRateAccumulatorNanos = 0.0
-    private val frameCallback = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            frameScheduled = false
-            if (!isAttachedToWindow) return
+
+    // ---- 驱动：对齐 N3urda TvSocial.tick。Handler 无条件自维持，永不停摆。 ----
+    private val main = Handler(Looper.getMainLooper())
+    private var tickerRunning = false
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!tickerRunning) return
+            diagnosticTickCount++
+            // 每帧/每 tick 实时刷新播放态：读的是当前 player，旋转重建后自动跟上。
+            running = playingProvider()
+            // 数据分批异步加载：数量变了就重排一次（弹幕量很小）。
             val source = loader
-            if (running && playbackActive && source != null) {
-                // 数据分批异步加载：数量变了就重排一次（弹幕量很小）。
+            if (source != null) {
                 val buffered = source.buffered
                 if (buffered != lastBuffered) {
                     lastBuffered = buffered
@@ -140,77 +129,52 @@ class DanmakuView(
                     scheduleAnchorMs = now
                     reschedule()
                 }
-                val tick = SystemClock.elapsedRealtime()
-                if (now > 0L && tick - lastPumpAt > 1_000L) {
-                    lastPumpAt = tick
+                val wall = SystemClock.elapsedRealtime()
+                if (now > 0L && wall - lastPumpAt > 1_000L) {
+                    lastPumpAt = wall
                     needMore(now)
                 }
-                val deltaNanos = if (lastVsyncNanos == 0L) 0L else (frameTimeNanos - lastVsyncNanos).coerceAtLeast(0L)
-                lastVsyncNanos = frameTimeNanos
-                // 弹幕帧率固定为标准档（隔帧，约为屏幕刷新率的 50%）：性能与流畅度平衡，
-                // 不再提供高/超帧率选项——避免内联改档位时 View 重建不生效的问题。
-                val drawRatio = 0.5
-                val shouldDraw = if (deltaNanos == 0L) {
-                    true
-                } else {
-                    // 以屏幕实际刷新率计算目标周期，而不是用本次回调间隔。
-                    // 遇到丢帧/刷新率切换时仍按真实时间累积，标准档下 90Hz 稳定得到 45fps。
-                    frameRateAccumulatorNanos += deltaNanos.toDouble()
-                    val refreshRate = display?.refreshRate
-                        ?.takeIf { it > 0f }
-                        ?: 60f
-                    val targetPeriodNanos = 1_000_000_000.0 / (refreshRate.toDouble() * drawRatio)
-                    if (frameRateAccumulatorNanos >= targetPeriodNanos) {
-                        frameRateAccumulatorNanos %= targetPeriodNanos
-                        true
-                    } else {
-                        false
-                    }
-                }
-                if (shouldDraw) {
-                    pendingNow = now
-                    invalidate()
-                }
             }
-            scheduleFrame()
+            // 无条件刷一帧：即使暂停（running=false）也每 500ms 画一帧静止弹幕，对齐上游。
+            invalidate()
+            // 无条件续帧——这是与旧 Choreographer 状态机的本质区别：不看任何标志，
+            // 所以永远不会因某帧 detach / loader 空 / bind 未重入而永久停摆。
+            main.postDelayed(this, TICK_MS)
         }
     }
 
     init {
         isFocusable = false
-        // 普通 View：允许 onDraw 正常执行（View 默认即可，显式声明以防万一）。
         setWillNotDraw(false)
-        visibility = GONE
+        // 对齐上游 BulletView：覆盖层始终 VISIBLE，只靠 running 决定画不画，
+        // 绝不用 GONE——GONE 的 view 不执行 onDraw，一旦某条 unbind 路径没被 bind
+        // 跟上就永久不画（这正是「旋转后彻底没弹幕」的一个确定性来源）。
+        visibility = VISIBLE
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        // SurfaceView 有独立 surfaceCreated 回调；普通 View 必须在 attach 后补一次节拍，
-        // 否则 bind 早于 attach 时 isAttachedToWindow=false，节拍器起不来、弹幕永远不画。
-        resetFrameClock()
+    /**
+     * 页面级激活，对齐上游 TvSocial.foreground(value)。只在进出播放页时由
+     * attachDanmaku/detachDanmaku 调用；旋转/切集/暂停都不碰它，驱动永不被时序掐断。
+     */
+    override fun activate(active: Boolean) {
+        if (active) {
+            if (tickerRunning) return
+            tickerRunning = true
+            main.removeCallbacks(tick)
+            main.post(tick)
+        } else {
+            tickerRunning = false
+            running = false
+            main.removeCallbacks(tick)
+        }
         invalidate()
-        scheduleFrame()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w != oldw || h != oldh) resetFrameClock()
         updateMetrics()
         reschedule()
         invalidate()
-    }
-
-    /** surface/布局重建后丢弃旧 VSync 时间基准，避免把离屏时长算进帧率累积。 */
-    private fun resetFrameClock() {
-        lastVsyncNanos = 0L
-        frameRateAccumulatorNanos = 0.0
-    }
-
-    /** 向屏幕刷新节奏挂一帧回调；标志防止一帧内重复 post 造成回调叠加。 */
-    private fun scheduleFrame() {
-        if (!isAttachedToWindow || !running || !playbackActive || loader == null || frameScheduled) return
-        frameScheduled = true
-        choreographer.postFrameCallback(frameCallback)
     }
 
     private fun updateMetrics() {
@@ -258,8 +222,6 @@ class DanmakuView(
         prepared.sortBy { it.third }
 
         // 合并重复弹幕：同一文本在 10 秒窗口内只保留最早一条。
-        // 按视频时间轴（offsetMs）判定而非墙上时钟，reschedule 可重入且结果确定，
-        // 重排/缓冲更新不会让已显示的弹幕闪跳或重复冒出。
         val effective: List<Triple<String, Int, Long>> = if (mergeRepeat) {
             val lastShown = HashMap<String, Long>()
             prepared.filter { item ->
@@ -284,7 +246,6 @@ class DanmakuView(
         for ((text, color, at) in effective) {
             val widthPx = fill.measureText(text)
             if (widthPx <= 0f) continue
-            // 同轨两条的安全间隔：前条尾部离开入口后，后条才入轨，避免追尾。
             val clearance = ceil(travelMs * (widthPx + gapPx) / (width + widthPx)).toLong()
                 .coerceAtLeast(MIN_GAP_MS)
             var bestLane = 0
@@ -298,7 +259,6 @@ class DanmakuView(
                     bestLane = lane
                 }
             }
-            // 轨道全忙且要等太久：丢弃，弹幕宁缺毋滥，不强行叠字。
             if (bestStart > at + MAX_DELAY_MS) continue
             val item = Scheduled(text, color, bestStart, bestStart + travelMs, bestLane, widthPx)
             lastOnLane[bestLane] = item
@@ -308,8 +268,6 @@ class DanmakuView(
         }
         output.sortBy { it.startMs }
         scheduled = output
-        // 只增不减：reschedule 后行数可能变少，但上一帧画过的高行仍需覆盖，
-        // 所以取历史最大值，等换集时再归零。
         if (maxLane >= 0) contentRows = maxOf(contentRows, maxLane + 1)
     }
 
@@ -336,31 +294,27 @@ class DanmakuView(
 
     /**
      * 在普通 View 的 onDraw Canvas 上画一帧（HWUI 正常分发，不碰 EGL）。
-     * [now] 由 Choreographer 回调定格，保证一帧内所有弹幕位置用同一时间点。
+     * [now] 每帧从播放器实时读取，保证一帧内所有弹幕位置用同一时间点。
      */
     private fun drawFrame(canvas: Canvas, now: Long) {
         if (width <= 0 || height <= 0) return
 
-        // 可见区间：startMs 落在 (now - travelMs, now]。
         val from = now - travelMs
         val first = firstStartingAfter(from)
         val end = firstStartingAfter(now)
         if (first >= end) return
 
-        // 只清实际用到的那几行；弹幕少时往往只占两三行，比清整块 lanes 省很多 memset。
+        // 只裁不画底：普通 View 每帧由系统重建 display list，上一帧内容不会残留，
+        // 绝不能 drawColor(CLEAR)——会打穿下层视频合成露出黑底（此前的黑带 bug）。
         val rows = contentRows.coerceAtLeast(1)
         val clipBottom = (rows * lineHeightPx).coerceAtMost(height.toFloat())
         canvas.save()
         canvas.clipRect(0f, 0f, width.toFloat(), clipBottom)
-        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
 
-        // 整数坐标 + 无缩放：Skia 对 1:1 blit 有 memcpy 级快路径。
-        // 不透明度 100% 时 paint 传 null，省掉整趟 alpha 调制。
         bitmapPaint.alpha = opacityAlpha
         val paint = if (opacityAlpha == 255) null else bitmapPaint
         for (i in first until end) {
             val item = scheduled[i]
-            // 保留亚像素坐标，避免整数像素取整造成移动时的跳格。
             val x = item.xAt(now, width)
             val top = (item.lane * lineHeightPx).roundToInt().toFloat()
             canvas.drawBitmap(bitmapFor(item), x, top, paint)
@@ -371,13 +325,17 @@ class DanmakuView(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width <= 0 || height <= 0) return
-        drawFrame(canvas, pendingNow)
+        // 每帧实时读播放器进度（读的是当前 player 字段，旋转重建后自动指向新 player）。
+        val now = positionProvider().coerceAtLeast(0L)
+        // 对齐上游 onDraw：绘制只看有无数据源，不检查 running。暂停时 running=false，
+        // tick 每 500ms 仍 invalidate，这里用不变的 currentPosition 画静止帧，弹幕停在
+        // 暂停那一刻；旧实现把 running 当绘制开关，暂停即清屏，与上游不一致。
+        if (loader != null) drawFrame(canvas, now)
+        // 自持续：播放中且 attached 时按 vsync 连续绘制；暂停时靠 tick 的 500ms 兜底画静止帧。
+        if (running && isAttachedToWindow) postInvalidateOnAnimation()
     }
 
-    /**
-     * 取（或烤）一句弹幕的位图。描边是黑色、填充是本条颜色，两者一起烤进去；
-     * 透明度不烤，留给绘制时 [bitmapPaint].alpha，改偏好不用重烤。
-     */
+    /** 取（或烤）一句弹幕的位图。描边黑色、填充本条颜色，一起烤进去。 */
     private fun bitmapFor(item: Scheduled): Bitmap {
         val key = TextKey(item.text, item.color)
         textCache[key]?.let { return it }
@@ -445,43 +403,39 @@ class DanmakuView(
         invalidate()
     }
 
+    /**
+     * 只负责装载数据源与时钟，不触碰 tick——tick 由 view 生命周期独立驱动，永不停摆。
+     * 这是与旧实现的关键区别：旧实现把节拍器的启停绑在 bind/unbind 上，旋转重组时
+     * bind 被去重跳过、unbind 又可能掐断节拍器，导致弹幕永久不画。
+     */
     override fun bind(
         loader: DanmakuLoader,
         position: () -> Long,
         needMore: (Long) -> Unit,
         playing: Boolean,
+        playingProvider: () -> Boolean,
     ) {
-        unbind()
         this.loader = loader
         positionProvider = position
+        this.playingProvider = playingProvider
         this.needMore = needMore
         lastPumpAt = 0L
         lastBuffered = -1
         scheduleAnchorMs = position().coerceAtLeast(0L)
-        running = true
-        playbackActive = playing
+        running = playingProvider()
         visibility = VISIBLE
+        contentRows = 0
         updateMetrics()
         reschedule()
         needMore(position().coerceAtLeast(0L))
         invalidate()
-        // 启动 vsync 节拍器；attach 可能晚于 bind，这里补一次调度。
-        scheduleFrame()
+        // 不碰 tick：驱动由页面级 activate 控制，与 bind/unbind 完全解耦。
     }
 
-    /** 暂停/恢复：节拍器持续运行，只切换绘制开关即可，无需重启线程。 */
+    /** 兼容保留：真正播放态每 tick 实时读 playingProvider；这里只做即时刷新，不控制节拍器。 */
     override fun setPlaybackActive(active: Boolean) {
-        if (!running || playbackActive == active) return
-        playbackActive = active
-        // 暂停期间没有 VSync 回调；恢复时重新建立时间基准，避免把暂停时长计入帧率累积。
-        lastVsyncNanos = 0L
-        frameRateAccumulatorNanos = 0.0
-        if (active && loader != null && isAttachedToWindow) {
-            scheduleFrame()
-        } else {
-            choreographer.removeFrameCallback(frameCallback)
-            frameScheduled = false
-        }
+        running = active
+        invalidate()
     }
 
     /** 位置按绝对媒体时间计算，seek 后自然落到正确位置，无需清空。 */
@@ -490,9 +444,12 @@ class DanmakuView(
         invalidate()
     }
 
+    /**
+     * 只清数据源，不停止 tick——tick 由页面级 activate 控制，旋转/切集都不碰。
+     * 这样即便旋转/切集窗口里 unbind 与 bind 时序错位，驱动也不会被掐断。
+     */
     override fun unbind() {
         running = false
-        playbackActive = false
         loader = null
         needMore = {}
         scheduled = emptyList()
@@ -500,13 +457,16 @@ class DanmakuView(
         scheduleAnchorMs = 0L
         positionProvider = { 0L }
         contentRows = 0
-        resetFrameClock()
         clearTextCache()
-        choreographer.removeFrameCallback(frameCallback)
-        frameScheduled = false
-        visibility = GONE
+        // 不设 GONE（对齐上游）：仅数据清空、running=false，tick 照常跑，
+        // 一旦重新 bind 下一帧即恢复绘制，不会因漏 bind 永久不画。
         invalidate()
     }
+
+    override fun diagnostics(): String =
+        "running=$running attached=$isAttachedToWindow " +
+            "loader=${loader != null} buffered=${loader?.buffered ?: -1} " +
+            "scheduled=${scheduled.size} ticks=$diagnosticTickCount vis=$visibility ticker=$tickerRunning"
 
     companion object {
         const val COLOR_MODE_DEFAULT = 0
@@ -530,6 +490,8 @@ class DanmakuView(
         /** 轨道挤满时最多顺延多久，太久就丢弃，避免弹幕远离剧情。 */
         private const val MAX_DELAY_MS = 3_000L
         private const val MAX_TEXT_CHARS = 80
+        /** tick 周期：与上游 TvSocial 的 500ms 一致。 */
+        private const val TICK_MS = 500L
         /** Bound track scheduling to a rolling two-minute window plus currently visible tails. */
         private const val SCHEDULE_AHEAD_MS = 120_000L
         /**

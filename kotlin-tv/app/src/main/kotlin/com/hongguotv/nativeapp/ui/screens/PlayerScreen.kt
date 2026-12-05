@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -640,12 +641,18 @@ fun PlayerScreen(
         // 让 surface 类型真正切换；非 0° 之间（90↔180↔270）key 不变，只更新角度不重建。
         val needsTexture = session.dualVideoLayers || rotation.degree != 0
         // 横屏 TV：90/270° 时把 view 布局宽高对调（宽=屏高、高=屏宽），旋转后视觉尺寸正好铺满屏幕。
-        // 尺寸交给 Compose modifier 控制（fillMaxSize 或交换后的 size）——AndroidView 的 measure
+        // 尺寸交给 Compose modifier 控制（fillMaxSize 或交换后的尺寸）——AndroidView 的 measure
         // 会覆盖原生 layoutParams，直接在 update 里 setLayoutParams 不可靠。
+        //
+        // 关键：必须用 requiredSize 而非 size。父 Box 是 fillMaxSize，其高度约束 = 屏高；
+        // 对调后请求的高度是「屏宽」（>屏高），普通 size 会被父约束 clamp 回屏高，view 退化成
+        // 近似正方形，再 rotation=90° 就缩在屏幕中间（表现为「必须手动点等比拉伸才铺满」）。
+        // requiredSize 无视父约束、按对调尺寸测量 view，与 N3urda 原生 layoutParams 直接设
+        // (屏高,屏宽) 且允许超出父容器完全等价，旋转后正好铺满。
         val videoModifier = if (swapped) {
             Modifier
                 .align(Alignment.Center)
-                .size(config.screenHeightDp.dp, config.screenWidthDp.dp)
+                .requiredSize(config.screenHeightDp.dp, config.screenWidthDp.dp)
         } else {
             Modifier.fillMaxSize()
         }
@@ -687,6 +694,11 @@ fun PlayerScreen(
                     if (isAttachedToWindow) {
                         applyRotationToView(this)
                         resizeMode = session.frameResizeMode
+                        // 对齐 N3urda applyVideoRotation：旋转/重建后 AspectRatioFrameLayout
+                        // 内部 content frame 仍按旧容器尺寸缓存，竖屏源转 90° 后画面缩在中间
+                        // （必须手动切一次画面模式才重排）。主动 requestLayout 让 content frame
+                        // 按对调后的容器宽高重算，画面铺满——这是旧代码缺失的关键一步。
+                        requestLayout()
                     }
                 }
             }
@@ -700,6 +712,8 @@ fun PlayerScreen(
                 update = { view ->
                     view.resizeMode = session.frameResizeMode
                     applyRotationToView(view)
+                    // 90↔180↔270 旋转 key 不变、走 update：同样要触发 content frame 重排。
+                    view.requestLayout()
                     session.reapplyVideoLayerOrder()
                 },
                 onRelease = { view -> session.detachPlayerView(view, 0) },
@@ -711,6 +725,8 @@ fun PlayerScreen(
                     update = { view ->
                         view.resizeMode = session.frameResizeMode
                         applyRotationToView(view)
+                        // 90↔180↔270 旋转 key 不变、走 update：同样要触发 content frame 重排。
+                        view.requestLayout()
                         session.reapplyVideoLayerOrder()
                     },
                     onRelease = { view -> session.detachPlayerView(view, 1) },
@@ -744,15 +760,24 @@ fun PlayerScreen(
         // 绘制，完全不参与视频旋转（视频转 90/270° 时弹幕仍按屏幕方向横排）。
         // DanmakuView 内部用 clipRect 只清/只画实际用到的轨道行，绘制范围可控。
         // 弹幕帧率已固定为标准档（隔帧），不再提供修改选项——避免内联改帧率时 View 重建失效。
-        val danmakuView: android.view.View = remember { DanmakuView(context) }
-        val danmakuRenderer = danmakuView as DanmakuRenderer
-        AndroidView(
-            factory = { danmakuView },
-            modifier = Modifier.fillMaxSize(),
-        )
-        DisposableEffect(danmakuRenderer) {
-            session.attachDanmaku(danmakuRenderer)
-            onDispose { session.detachDanmaku(danmakuRenderer) }
+        // 决定性修复（v1.3.1 日志实证）：弹幕 AndroidView 必须随 needsTexture 一起确定性重建。
+        // 此前它在 key(needsTexture) 块外：旋转时视频层走 key 重建，弹幕层却因 compose slot
+        // 重排被连带 dispose 而不 recreate，isAttachedToWindow 永久变 false（日志 attached=false、
+        // 而 buffered=29/ticks=6/ticker=true 等内部状态全好）——View 脱离窗口后系统永不调
+        // onDraw，弹幕彻底消失。纳入同一 key 后每次旋转新建 View 实例并重新 attach，
+        // attached 恢复 true，同时触发 attachDanmaku 重新绑定数据。
+        // 双播放器 needsTexture 恒 true、旋转不重建 → 不受影响（原本就正常）。
+        key(needsTexture) {
+            val danmakuView: android.view.View = remember { DanmakuView(context) }
+            val danmakuRenderer = danmakuView as DanmakuRenderer
+            AndroidView(
+                factory = { danmakuView },
+                modifier = Modifier.fillMaxSize(),
+            )
+            DisposableEffect(danmakuRenderer) {
+                session.attachDanmaku(danmakuRenderer)
+                onDispose { session.detachDanmaku(danmakuRenderer) }
+            }
         }
 
 
