@@ -212,8 +212,6 @@ data class SettingsSnapshot(
     val danmakuFont: Int = 2,
     val danmakuSpeed: Int = 2,
     val danmakuRows: Int = 2,
-    /** 0=隔帧绘制，1=逐帧绘制。 */
-    val danmakuFrameRateMode: Int = 0,
     /** 合并重复弹幕：同一文本 10 秒内只显示一条。 */
     val danmakuMergeRepeat: Boolean = false,
     val danmakuColor: Int = 0,

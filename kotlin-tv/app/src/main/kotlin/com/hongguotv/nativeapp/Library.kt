@@ -310,10 +310,6 @@ class Library(context: Context) {
     var danmakuRows: Int
         get() = state().settings.danmakuRows
         set(value) { val next = DanmakuPrefs.rows(value); if (next != danmakuRows) { state().settings = state().settings.copy(danmakuRows = next); put("danmakuRows", next) } }
-    /** 0=隔帧绘制，1=逐帧绘制。使用新键，避免旧版「普通 View」设置误开启高帧率。 */
-    var danmakuFrameRateMode: Int
-        get() = prefs.getInt("danmakuFrameRateMode", 0).coerceIn(0, 2)
-        set(value) { prefs.edit().putInt("danmakuFrameRateMode", value.coerceIn(0, 2)).apply() }
     /** 合并重复弹幕：同一文本 10 秒内只显示一条。设备本地显示偏好，默认关闭。 */
     var danmakuMergeRepeat: Boolean
         get() = prefs.getBoolean("danmakuMergeRepeat", false)
@@ -366,7 +362,6 @@ class Library(context: Context) {
         danmakuFont = defaults.danmakuFont
         danmakuSpeed = defaults.danmakuSpeed
         danmakuRows = defaults.danmakuRows
-        danmakuFrameRateMode = 0
         danmakuMergeRepeat = false
         autoDowngradeNonAligned = false
     }
@@ -377,7 +372,7 @@ class Library(context: Context) {
         state().settings = defaults
         prefs.edit().remove("videoInfoMode").remove("showNetworkSpeed")
             .remove("persistentProgress").remove("showScreenBack")
-            .remove("danmakuFrameRateMode").remove("danmakuMergeRepeat")
+            .remove("danmakuMergeRepeat")
             .remove("autoDowngradeNonAligned").apply()
         writes.submit(mapOf(
             "quality" to { defaults.quality }, "playbackSpeed" to { defaults.speed },

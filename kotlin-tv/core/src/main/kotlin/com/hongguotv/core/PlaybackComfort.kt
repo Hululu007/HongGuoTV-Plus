@@ -14,6 +14,22 @@ enum class VideoRotation(val label: String, val degree: Int) {
         fun fromDegree(degree: Int)=entries.firstOrNull { it.degree==degree } ?: R0
         /** 单击循环：0→90→180→270→0。 */
         fun VideoRotation.next()=entries[(ordinal + 1) % entries.size]
+
+        /** 对齐 N3urda：非 0° 旋转必须走 TextureView（SurfaceView 的 View.rotation 在部分系统上不可靠）。 */
+        fun usesTexture(rotation: VideoRotation)=rotation.degree != 0
+
+        /**
+         * 只有跨 0° 边界（0°↔非0°）才需要重建 surface：0° 用 SurfaceView、非 0° 用 TextureView，
+         * 两者不能热切。90↔180↔270 之间都用 TextureView，只改角度即可，不重建。
+         */
+        fun requiresSurfaceRebuild(previous: VideoRotation, next: VideoRotation)=
+            usesTexture(previous) != usesTexture(next)
+
+        data class Canvas(val width: Int, val height: Int)
+        /** 90/270° 时宽高对调，旋转后视觉尺寸正好铺满屏幕。 */
+        fun canvas(width: Int, height: Int, rotation: VideoRotation): Canvas =
+            if (rotation.degree % 180 != 0) Canvas(height.coerceAtLeast(0), width.coerceAtLeast(0))
+            else Canvas(width.coerceAtLeast(0), height.coerceAtLeast(0))
     }
 }
 

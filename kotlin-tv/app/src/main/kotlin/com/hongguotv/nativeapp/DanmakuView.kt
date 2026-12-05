@@ -6,14 +6,12 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Choreographer
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.View
 import com.hongguotv.core.Danmaku
 import com.hongguotv.core.DanmakuEmoji
 import com.hongguotv.core.DanmakuLoader
@@ -22,21 +20,20 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
- * 滚动弹幕覆盖层。
+ * 滚动弹幕覆盖层。对齐 N3urda：普通 View + onDraw，与视频同一个容器、不参与画面旋转。
  *
- * 渲染机制：独立 SurfaceView + [Choreographer] 对齐 vsync 驱动 + 预排程 drawText。
+ * 渲染机制：普通 View + Choreographer 节拍 + 预排程 drawBitmap。
  *
- * 两个关键点缺一不可：
- * 1) 【节奏】用 Choreographer 而非 sleep 计时。sleep(33ms) 既不能整除 60/90/120Hz，
- *    精度又在 35~45ms 飘，几条弹幕也一顿一顿跳；vsync 回调帧间隔恒定，滚动才丝滑。
- * 2) 【载体】用 SurfaceView 而非普通 View。普通 View 每帧 invalidate 会强制整个 window
- *    重合成；本项目是双播放器叠放，两层全屏视频 SurfaceView 会被一起拖垮（视频卡死/错位）。
- *    SurfaceView 是独立一层，弹幕重绘不触发 window 合成，视频完全不受影响。
- * 3) 【画布】必须用软件画布 [SurfaceHolder.lockCanvas]，不能用 lockHardwareCanvas。
- *    硬件画布走 HWUI 的 EGL 上下文，和主窗口 RenderThread 共用资源；切集时视频层重建
- *    Surface、主窗口 swapBuffers，两边同时抢 buffer 就会 EGL_BAD_ALLOC，RenderThread
- *    直接 abort 进程（无 Java 栈）。软件画布只走 CPU，不碰 EGL。
- *    代价是字形要自己光栅化，所以把文字烤成 Bitmap，每帧只 blit。
+ * 三个关键点：
+ * 1) 【载体】用普通 View（N3urda 同款 BulletView）。弹幕与视频在同一个容器、按屏幕坐标系
+ *    绘制，视频层旋转/换 surface 时弹幕完全不参与——从根上消除独立 surface 在旋转时的
+ *    错位与黑块。不再有 SurfaceView 独立的 surface 层。
+ * 2) 【节奏】Choreographer 对齐 vsync，只做数据 pump 与帧率判定，决定是否 invalidate()；
+ *    真正的绘制在 [onDraw] 里用系统下发的 Canvas 完成。帧率分档靠控制 invalidate 频率
+ *    实现，不靠「跳过绘制」——普通 View 一旦 onDraw 被调用，系统已清屏，跳画会闪。
+ * 3) 【画布】用 onDraw 的 Canvas（HWUI 正常分发），绝不 lockHardwareCanvas——后者和主窗口
+ *    RenderThread 抢 EGL buffer，切集时可能触发 EGL_BAD_ALLOC 让进程 abort。文字预烤成
+ *    Bitmap，每帧只做 blit；普通 View 下 HWUI 对 1:1 drawBitmap 有快路径。
  *
  * 弹幕一次性预排程：数据每批到来时把已缓冲弹幕排到轨道、算好 startMs/endMs，
  * 每帧只做二分定位可见区间 + 位图 blit，不做逐帧轨道分配。
@@ -45,11 +42,7 @@ class DanmakuView(
     context: Context,
     textSizeSp: Float = 20f,
     crossMs: Long = 9_000L,
-    frameRateMode: Int = 0,
-) :
-    SurfaceView(context), SurfaceHolder.Callback, DanmakuRenderer {
-    // 主构造参数需保存为属性，才能在 Choreographer 回调中读取。
-    private val frameRateModeValue = frameRateMode.coerceIn(0, 2)
+) : View(context), DanmakuRenderer {
 
     private data class Scheduled(
         val text: String,
@@ -102,16 +95,13 @@ class DanmakuView(
     private var lineHeightPx = 1f
     private var lanes = 0
 
-    // SurfaceView 渲染调度：Choreographer 对齐屏幕 vsync，帧间隔恒定。
+    // Choreographer 只作节拍器：决定这一帧要不要 invalidate。
     private val choreographer = Choreographer.getInstance()
     private var frameScheduled = false
-    private var surfaceW = 0
-    private var surfaceH = 0
-    private var surfaceAlive = false
+    /** onDraw 要绘制的媒体时间（由 Choreographer 回调定格）。 */
+    private var pendingNow = 0L
 
-    // 软件画布下没有 GPU 帮着缓存字形，每帧 drawText 都要重新扫字形再画两遍，
-    // 同屏十几条就顶不住。把「描边 + 填充」首帧烤进一张小 Bitmap，之后每帧只 blit。
-    // key 是文字 + 颜色；字号/描边宽度变了整体失效（updateMetrics 负责清）。
+    // 烤字缓存：key 是文字 + 颜色；字号/描边宽度变了整体失效（updateMetrics 负责清）。
     private data class TextKey(val text: String, val color: Int)
 
     private val textCache = object : LinkedHashMap<TextKey, Bitmap>(64, 0.75f, true) {
@@ -128,7 +118,6 @@ class DanmakuView(
     private var cachedTextSize = 0f
     private var cachedStrokeWidth = 0f
 
-    private var idleCleared = false
     /** 当前这一集实际用到几条轨道；清屏只清到这里，比整块 lanes 省很多。 */
     private var contentRows = 0
     private var lastVsyncNanos = 0L
@@ -136,7 +125,7 @@ class DanmakuView(
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             frameScheduled = false
-            if (!surfaceAlive) return
+            if (!isAttachedToWindow) return
             val source = loader
             if (running && playbackActive && source != null) {
                 // 数据分批异步加载：数量变了就重排一次（弹幕量很小）。
@@ -158,16 +147,14 @@ class DanmakuView(
                 }
                 val deltaNanos = if (lastVsyncNanos == 0L) 0L else (frameTimeNanos - lastVsyncNanos).coerceAtLeast(0L)
                 lastVsyncNanos = frameTimeNanos
-                val drawRatio = when (frameRateModeValue) {
-                    0 -> 0.5 // 标准：隔帧，约为屏幕刷新率的 50%
-                    1 -> 0.75 // 高帧率：隔半帧，约为屏幕刷新率的 75%
-                    else -> 1.0 // 超帧率：逐帧，跟随屏幕原生刷新率
-                }
+                // 弹幕帧率固定为标准档（隔帧，约为屏幕刷新率的 50%）：性能与流畅度平衡，
+                // 不再提供高/超帧率选项——避免内联改档位时 View 重建不生效的问题。
+                val drawRatio = 0.5
                 val shouldDraw = if (deltaNanos == 0L) {
                     true
                 } else {
                     // 以屏幕实际刷新率计算目标周期，而不是用本次回调间隔。
-                    // 遇到丢帧/刷新率切换时仍按真实时间累积，90Hz × 0.75 可稳定得到 67.5fps。
+                    // 遇到丢帧/刷新率切换时仍按真实时间累积，标准档下 90Hz 稳定得到 45fps。
                     frameRateAccumulatorNanos += deltaNanos.toDouble()
                     val refreshRate = display?.refreshRate
                         ?.takeIf { it > 0f }
@@ -180,63 +167,48 @@ class DanmakuView(
                         false
                     }
                 }
-                if (shouldDraw) drawFrame(now)
+                if (shouldDraw) {
+                    pendingNow = now
+                    invalidate()
+                }
             }
-            if (running && playbackActive && loader != null) scheduleFrame()
+            scheduleFrame()
         }
     }
 
     init {
         isFocusable = false
-        // 弹幕 surface 压在视频 surface 之上、Compose 控制层之下。
-        setZOrderMediaOverlay(true)
-        holder.addCallback(this)
-        holder.setFormat(PixelFormat.TRANSLUCENT)
+        // 普通 View：允许 onDraw 正常执行（View 默认即可，显式声明以防万一）。
+        setWillNotDraw(false)
         visibility = GONE
     }
 
-    // ---------------------------------------------------------------- surface 生命周期
-    /** Surface 中断/重建后丢弃旧 VSync 时间基准，避免把离屏时长算进帧率累积。 */
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // SurfaceView 有独立 surfaceCreated 回调；普通 View 必须在 attach 后补一次节拍，
+        // 否则 bind 早于 attach 时 isAttachedToWindow=false，节拍器起不来、弹幕永远不画。
+        resetFrameClock()
+        invalidate()
+        scheduleFrame()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) resetFrameClock()
+        updateMetrics()
+        reschedule()
+        invalidate()
+    }
+
+    /** surface/布局重建后丢弃旧 VSync 时间基准，避免把离屏时长算进帧率累积。 */
     private fun resetFrameClock() {
         lastVsyncNanos = 0L
         frameRateAccumulatorNanos = 0.0
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        surfaceAlive = true
-        resetFrameClock()
-        updateMetrics()
-        if (running && playbackActive && loader != null) scheduleFrame()
-    }
-
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        if (surfaceW != width || surfaceH != height) resetFrameClock()
-        surfaceW = width
-        surfaceH = height
-        // 新 surface 内容是空的，下一帧必须重画一遍清屏。
-        idleCleared = false
-        updateMetrics()
-        reschedule()
-    }
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        surfaceAlive = false
-        resetFrameClock()
-        choreographer.removeFrameCallback(frameCallback)
-        frameScheduled = false
-    }
-
-    override fun onDetachedFromWindow() {
-        surfaceAlive = false
-        resetFrameClock()
-        choreographer.removeFrameCallback(frameCallback)
-        frameScheduled = false
-        super.onDetachedFromWindow()
-    }
-
     /** 向屏幕刷新节奏挂一帧回调；标志防止一帧内重复 post 造成回调叠加。 */
     private fun scheduleFrame() {
-        if (!surfaceAlive || !running || !playbackActive || loader == null || frameScheduled) return
+        if (!isAttachedToWindow || !running || !playbackActive || loader == null || frameScheduled) return
         frameScheduled = true
         choreographer.postFrameCallback(frameCallback)
     }
@@ -259,7 +231,7 @@ class DanmakuView(
         val metrics = fill.fontMetrics
         val textHeightPx = ceil(metrics.descent - metrics.ascent + outline.strokeWidth).coerceAtLeast(1f)
         lineHeightPx = maxOf(textHeightPx, textSize * 1.55f)
-        val availableLanes = if (surfaceH <= 0) 0 else (surfaceH / lineHeightPx).toInt()
+        val availableLanes = if (height <= 0) 0 else (height / lineHeightPx).toInt()
         lanes = availableLanes.coerceAtMost(maxRows).coerceAtLeast(0)
     }
 
@@ -269,7 +241,7 @@ class DanmakuView(
      */
     private fun reschedule() {
         val source = loader ?: return
-        if (surfaceW <= 0 || travelMs <= 0 || lanes <= 0) return
+        if (width <= 0 || travelMs <= 0 || lanes <= 0) return
         val anchor = positionProvider().coerceAtLeast(0L)
         scheduleAnchorMs = anchor
         val comments = source.between((anchor - travelMs).coerceAtLeast(0L), anchor + SCHEDULE_AHEAD_MS)
@@ -313,7 +285,7 @@ class DanmakuView(
             val widthPx = fill.measureText(text)
             if (widthPx <= 0f) continue
             // 同轨两条的安全间隔：前条尾部离开入口后，后条才入轨，避免追尾。
-            val clearance = ceil(travelMs * (widthPx + gapPx) / (surfaceW + widthPx)).toLong()
+            val clearance = ceil(travelMs * (widthPx + gapPx) / (width + widthPx)).toLong()
                 .coerceAtLeast(MIN_GAP_MS)
             var bestLane = 0
             var bestStart = Long.MAX_VALUE
@@ -363,56 +335,43 @@ class DanmakuView(
     }
 
     /**
-     * 在独立 surface 上画一帧，软件画布。
-     *
-     * 必须用软件画布：硬件画布走 HWUI 的 EGL 上下文，与主窗口 RenderThread 共享，
-     * 切集时两边同时抢 buffer 会 `EGL_BAD_ALLOC` 并让 RenderThread abort 整个进程
-     * （T982 实测无 Java 栈）。软件画布只走 CPU，不碰 EGL。
-     * 为抵消软件光栅化的开销，文字已预先烤成 Bitmap，这里只做 blit。
+     * 在普通 View 的 onDraw Canvas 上画一帧（HWUI 正常分发，不碰 EGL）。
+     * [now] 由 Choreographer 回调定格，保证一帧内所有弹幕位置用同一时间点。
      */
-    private fun drawFrame(now: Long) {
-        if (!surfaceAlive || surfaceW <= 0 || surfaceH <= 0) return
+    private fun drawFrame(canvas: Canvas, now: Long) {
+        if (width <= 0 || height <= 0) return
 
         // 可见区间：startMs 落在 (now - travelMs, now]。
         val from = now - travelMs
         val first = firstStartingAfter(from)
         val end = firstStartingAfter(now)
+        if (first >= end) return
 
-        // 空帧且上一帧已清过就不再 lock：省一次 buffer 轮转。
-        val idle = end <= first
-        if (idle && idleCleared) return
+        // 只清实际用到的那几行；弹幕少时往往只占两三行，比清整块 lanes 省很多 memset。
+        val rows = contentRows.coerceAtLeast(1)
+        val clipBottom = (rows * lineHeightPx).coerceAtMost(height.toFloat())
+        canvas.save()
+        canvas.clipRect(0f, 0f, width.toFloat(), clipBottom)
+        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
 
-        val canvas = try {
-            holder.lockCanvas()
-        } catch (_: Exception) {
-            null
-        } ?: return
-        try {
-            // 只清实际用到的那几行；弹幕少时往往只占两三行，比清整块 lanes 省大量 memset。
-            val rows = contentRows.coerceAtLeast(1)
-            val clipBottom = (rows * lineHeightPx).coerceAtMost(surfaceH.toFloat())
-            canvas.save()
-            canvas.clipRect(0f, 0f, surfaceW.toFloat(), clipBottom)
-            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-
-            // 整数坐标 + 无缩放：Skia 对 1:1 blit 有 memcpy 级快路径。
-            // 不透明度 100% 时 paint 传 null，省掉整趟 alpha 调制。
-            bitmapPaint.alpha = opacityAlpha
-            val paint = if (opacityAlpha == 255) null else bitmapPaint
-            for (i in first until end) {
-                val item = scheduled[i]
-                // 保留亚像素坐标，避免整数像素取整造成移动时的跳格。
-                val x = item.xAt(now, surfaceW)
-                val top = (item.lane * lineHeightPx).roundToInt().toFloat()
-                canvas.drawBitmap(bitmapFor(item), x, top, paint)
-            }
-            canvas.restore()
-            idleCleared = idle
-        } catch (_: Exception) {
-            // surface 尺寸变化/回收时丢掉这一帧即可。
-        } finally {
-            runCatching { holder.unlockCanvasAndPost(canvas) }
+        // 整数坐标 + 无缩放：Skia 对 1:1 blit 有 memcpy 级快路径。
+        // 不透明度 100% 时 paint 传 null，省掉整趟 alpha 调制。
+        bitmapPaint.alpha = opacityAlpha
+        val paint = if (opacityAlpha == 255) null else bitmapPaint
+        for (i in first until end) {
+            val item = scheduled[i]
+            // 保留亚像素坐标，避免整数像素取整造成移动时的跳格。
+            val x = item.xAt(now, width)
+            val top = (item.lane * lineHeightPx).roundToInt().toFloat()
+            canvas.drawBitmap(bitmapFor(item), x, top, paint)
         }
+        canvas.restore()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
+        drawFrame(canvas, pendingNow)
     }
 
     /**
@@ -462,6 +421,7 @@ class DanmakuView(
         maxRows = DanmakuPrefs.rows(rows)
         updateMetrics()
         reschedule()
+        invalidate()
     }
 
     override fun setColorMode(mode: Int) {
@@ -469,17 +429,20 @@ class DanmakuView(
         if (colorMode == normalized) return
         colorMode = normalized
         reschedule()
+        invalidate()
     }
 
     override fun setMergeRepeat(enabled: Boolean) {
         if (mergeRepeat == enabled) return
         mergeRepeat = enabled
         reschedule()
+        invalidate()
     }
 
     override fun setBlockedFilter(filter: (String) -> Boolean) {
         blocked = filter
         reschedule()
+        invalidate()
     }
 
     override fun bind(
@@ -497,24 +460,23 @@ class DanmakuView(
         scheduleAnchorMs = position().coerceAtLeast(0L)
         running = true
         playbackActive = playing
-        idleCleared = false
         visibility = VISIBLE
         updateMetrics()
         reschedule()
         needMore(position().coerceAtLeast(0L))
-        // 启动 vsync 循环；surface 可能已存在（bind 晚于 surfaceCreated），这里补一次调度。
-        surfaceAlive = holder.surface.isValid
+        invalidate()
+        // 启动 vsync 节拍器；attach 可能晚于 bind，这里补一次调度。
         scheduleFrame()
     }
 
-    /** 暂停/恢复：vsync 循环持续运行，只切换绘制开关即可，无需重启线程。 */
+    /** 暂停/恢复：节拍器持续运行，只切换绘制开关即可，无需重启线程。 */
     override fun setPlaybackActive(active: Boolean) {
         if (!running || playbackActive == active) return
         playbackActive = active
         // 暂停期间没有 VSync 回调；恢复时重新建立时间基准，避免把暂停时长计入帧率累积。
         lastVsyncNanos = 0L
         frameRateAccumulatorNanos = 0.0
-        if (active && loader != null && surfaceAlive) {
+        if (active && loader != null && isAttachedToWindow) {
             scheduleFrame()
         } else {
             choreographer.removeFrameCallback(frameCallback)
@@ -525,8 +487,7 @@ class DanmakuView(
     /** 位置按绝对媒体时间计算，seek 后自然落到正确位置，无需清空。 */
     override fun seekTo(positionMs: Long) {
         lastPumpAt = 0L
-        // seek 后画面跳变，下一帧必须重画（哪怕是空帧），否则残留上一处的内容。
-        idleCleared = false
+        invalidate()
     }
 
     override fun unbind() {
@@ -544,6 +505,7 @@ class DanmakuView(
         choreographer.removeFrameCallback(frameCallback)
         frameScheduled = false
         visibility = GONE
+        invalidate()
     }
 
     companion object {

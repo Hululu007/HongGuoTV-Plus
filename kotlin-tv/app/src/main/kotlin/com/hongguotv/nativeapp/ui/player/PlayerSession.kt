@@ -212,6 +212,16 @@ class PlayerSession(
     /** 画面旋转（会话级）：进入播放页读全局默认值，单击图标循环 +90°；切集保持，退出重进回到全局默认。 */
     var screenRotation by mutableStateOf(library.screenRotation)
         private set
+
+    /**
+     * 跨 0° 边界旋转时的播放器重建待办（对齐 N3urda 的 recreateView）：
+     * 0° 用 SurfaceView、非 0° 用 TextureView，两者不能热切，必须 release 旧 player、
+     * 重建 view 后再建新 player 并 seek 回原进度。这里暂存恢复所需的进度/播放状态，
+     * 由 [attachPlayerView] 在新 view 挂载后消费。非 0° 之间切换只改角度，不触发。
+     */
+    private var pendingRotationRebuild: Triple<Int, Long, Boolean>? = null
+    /** 旋转重建后若原来处于暂停：attach 会无条件 playWhenReady=true，这里在首次起播时再按回去。 */
+    private var rotationPauseAfterReady = false
     var loadingLabel by mutableStateOf("正在解析播放地址")
         private set
     var danmakuEnabled by mutableStateOf(library.danmaku)
@@ -272,9 +282,6 @@ class PlayerSession(
     private val danmakuSource = HongguoJsDanmaku(HongguoJsStore.get(context, repository.http))
     private var danmakuView: DanmakuRenderer? = null
     private var danmakuLoader: DanmakuLoader? = null
-    /** 弹幕帧率设置；镜像成 Compose state，播放页内联切换后 DanmakuView 立即重建生效。 */
-    var danmakuFrameRateMode by mutableIntStateOf(library.danmakuFrameRateMode)
-        private set
     /** 合并重复弹幕；镜像成 Compose state，切换后立刻下发给渲染器重排。 */
     var danmakuMergeRepeat by mutableStateOf(library.danmakuMergeRepeat)
         private set
@@ -690,6 +697,15 @@ class PlayerSession(
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (released || owner !== player) return
             PlaybackDiagnostics.event("IS_PLAYING_CHANGED", "isPlaying=$isPlaying", mapOf("episodeIndex" to index, "positionMs" to owner.currentPosition))
+            // 跨 0° 边界旋转重建：attach 无条件 playWhenReady=true，若旋转前是暂停态，
+            // 首次起播这一刻立刻按回去，保持用户原来的暂停状态（一次性）。
+            if (isPlaying && rotationPauseAfterReady) {
+                rotationPauseAfterReady = false
+                runCatching { owner.pause() }
+                playing = false
+                danmakuView?.setPlaybackActive(false)
+                return
+            }
             playing = isPlaying
             // 弹幕跟着播放状态走：暂停时停帧，继续时从当前媒体时间接着滚。
             // 之前没人通知弹幕层，暂停后再播弹幕会卡在暂停那一帧不动。
@@ -1300,6 +1316,21 @@ class PlayerSession(
         if (slot !in 0..1) return
         PlaybackDiagnostics.event("SURFACE_ATTACH", "slot=$slot view=${view.javaClass.simpleName}", mapOf("episodeIndex" to index))
         playerViews[slot] = view
+        // 跨 0° 边界旋转后：新 view 已挂载（TextureView/SurfaceView 已切成正确类型），
+        // 此时才重建 player、绑到新 view、取流并 seek 回原进度——与 N3urda 的
+        // playEpisode(recreateView=true) 同款时序：先有正确的 view，再建 player。
+        // 只在 active 层的 factory 消费一次，避免双 view 各触发一次重建。
+        if (slot == activeSlot && pendingRotationRebuild != null && player == null) {
+            val pending = pendingRotationRebuild!!
+            pendingRotationRebuild = null
+            val (target, resumeAt, wasPlaying) = pending
+            rotationPauseAfterReady = !wasPlaying
+            if (!released && buildPlayer()) {
+                view.player = player
+                prepare(target, resumeAt)
+            }
+            // 后续 view.post 的预载补一次照常走，不受影响。
+        }
         if (slot == activeSlot) {
             if (view.player !== player) view.player = player
         } else {
@@ -2334,12 +2365,6 @@ class PlayerSession(
         applyDanmakuPrefs()
     }
 
-    /** 帧率档位 0=标准、1=高帧率、2=超帧率，与设置页同一套编号。 */
-    fun changeDanmakuFrameRateMode(value: Int) {
-        danmakuFrameRateMode = value.coerceIn(0, 2)
-        library.danmakuFrameRateMode = danmakuFrameRateMode
-    }
-
     /** 合并重复弹幕开关，切换后立刻下发渲染器重排当前窗口。 */
     fun changeDanmakuMergeRepeat(value: Boolean) {
         danmakuMergeRepeat = value
@@ -2353,7 +2378,6 @@ class PlayerSession(
         changeDanmakuSpeed(DanmakuPrefs.SPEED_DEFAULT)
         changeDanmakuRows(DanmakuPrefs.ROWS_DEFAULT)
         changeDanmakuColor(0)
-        changeDanmakuFrameRateMode(0)
         changeDanmakuMergeRepeat(false)
     }
 
@@ -2634,7 +2658,7 @@ class PlayerSession(
             DebugRow("兼容模式", yes(autoDowngraded || qualityOverride != null),
                 if (autoDowngraded || qualityOverride != null) 2 else 1),
             // danmakuLoaded 只被清零、从没赋过实际值，恒显示 0；改用 Loader 现成的 buffered 计数。
-            DebugRow("弹幕", "${danmakuLoader?.buffered ?: 0} 条 · ${danmakuFrameRateMode}档 · ${yes(danmakuMergeRepeat)}"),
+            DebugRow("弹幕", "${danmakuLoader?.buffered ?: 0} 条 · ${yes(danmakuMergeRepeat)}"),
         ), column = 1)
 
         // 容灾诊断：把取流失败/重试/换线的内部状态显式化，正是排查「一直转圈」的抓手。
@@ -3014,13 +3038,43 @@ class PlayerSession(
     }
 
     /**
-     * 单击旋转图标：会话内 +90° 循环，不写全局设置——退出播放页重进后回到设置默认值。
-     * 旋转走视图层：screenRotation 是 Compose state，改变后 PlayerScreen 的 update 会对两层
-     * PlayerView 应用 View.rotation + 90/270° 宽高对调（N3urda 验证过的方案）。
-     * 这里只更新状态，不再用 Media3 setVideoEffects——那只转视频帧、不动容器宽高比，会裁切/压扁。
+     * 旋转图标单击：0→90→180→270→0（会话内，不写全局设置；退出重进回到设置默认值）。
+     *
+     * 对齐 N3urda：只有跨 0° 边界（0°↔非0°，usesTexture 变化）才需要重建 surface——
+     * 0° 用 SurfaceView、非 0° 用 TextureView，ExoPlayer 不能在这两种 surface 间热切，
+     * 否则 TV 上解码器/surface 回调竞态会卡死。跨边界时先保存进度、干净释放旧 player，
+     * 再让 Compose 重建 view（key 随 needsTexture 变化），新 view 挂载后由
+     * [attachPlayerView] 重建 player 并 seek 回原进度、恢复播放。
+     * 90↔180↔270 之间都用 TextureView，只改角度，不重建。
      */
     fun rotateScreen() {
-        screenRotation = screenRotation.next()
+        if (released) return
+        val previous = screenRotation
+        val next = previous.next()
+        val rebuild = !dualVideoLayers && VideoRotation.requiresSurfaceRebuild(previous, next)
+        if (rebuild) {
+            val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
+            val wasPlaying = playing
+            pendingRotationRebuild = Triple(index, resumeAt.coerceAtLeast(0L), wasPlaying)
+            // 先让两层 view 脱离旧 player，再停/清/释放，避免 release 后 surface 回调打到已废弃实例。
+            // 旧实例由 owner 身份守卫（各回调都检查 owner === player），不会串到新实例。
+            playerViews.forEach { view -> runCatching { view?.player = null } }
+            activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
+            activeMainListener = null
+            detachDecoderWatch()
+            clearStandby("画面旋转重建")
+            settleOverlapNow()
+            runCatching { player?.stop() }
+            runCatching { player?.release() }
+            player = null
+            error = null
+            buffering = true
+            ready = false
+            playing = false
+            position = resumeAt.coerceAtLeast(0L)
+            loadingLabel = "正在旋转画面…"
+        }
+        screenRotation = next
     }
 
     /** 旋转变化后由视图层回调，重算两层移屏偏移（90/270° 时 view 宽高对调，偏移基准要跟着变）。 */

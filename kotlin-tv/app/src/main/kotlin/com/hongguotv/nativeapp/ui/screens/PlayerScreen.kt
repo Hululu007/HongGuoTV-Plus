@@ -241,8 +241,8 @@ fun PlayerScreen(
     val rootFocus = remember { FocusRequester() }
     val episodeFocus = remember { FocusRequester() }
     val episodeFirstFocus = remember { FocusRequester() }
-    // 面板七行各一个 requester：首尾互相绕回，方向键不会跑到面板背后的播放控件上。
-    val danmakuRowFocus = remember { List(7) { FocusRequester() } }
+    // 面板六行各一个 requester：首尾互相绕回，方向键不会跑到面板背后的播放控件上。
+    val danmakuRowFocus = remember { List(6) { FocusRequester() } }
     // 弹幕面板底部「恢复默认 / 关闭」两个按钮，与设置行连成闭环焦点链。
     val danmakuResetFocus = remember { FocusRequester() }
     val danmakuCloseFocus = remember { FocusRequester() }
@@ -650,6 +650,12 @@ fun PlayerScreen(
             Modifier.fillMaxSize()
         }
         fun applyRotationToView(view: PlayerView) {
+            // N3urda 同款：view.rotation 是视图变换，尺寸对调已由 Compose 的 videoModifier
+            // （size(屏高,屏宽)）负责。这里只管角度，但要在 layout 后再校准一次——
+            // 外部预设旋转冷启动时 factory 里 view 还没测量，角度虽设了，
+            // TextureView 的 surface 变换矩阵却按未旋转尺寸建立，导致「有声音没画面」。
+            // 对齐 N3urda 的 view.post { applyVideoRotation() }：布局完成后再设一次角度，
+            // 触发 surface 变换矩阵按新角度重建。
             view.rotation = rotation.degree.toFloat()
         }
         fun buildVideoLayer(ctx: android.content.Context, slot: Int): PlayerView {
@@ -674,6 +680,15 @@ fun PlayerScreen(
                     ?.setAspectRatio(9f / 16f)
                 applyRotationToView(this)
                 session.attachPlayerView(this, slot)
+                // N3urda 同款二次校准：view 完成首次 layout 后再设一次角度，
+                // 让 TextureView 的 surface 变换矩阵按旋转后的尺寸重建（修冷启动/外部
+                // 预设旋转「有声音没画面」）。isAttachedToWindow + 失活令牌防止旧 view 干扰。
+                post {
+                    if (isAttachedToWindow) {
+                        applyRotationToView(this)
+                        resizeMode = session.frameResizeMode
+                    }
+                }
             }
         }
         // key(needsTexture)：surface 类型变化时销毁旧 AndroidView（onRelease → detachPlayerView）
@@ -725,18 +740,15 @@ fun PlayerScreen(
                 },
         )
 
-        // 固定使用独立 SurfaceView；帧率设置仅控制隔帧或逐帧绘制。
-        // 只覆盖顶部弹幕带，限制窗口失效和绘制范围。
-        val danmakuView: android.view.View = remember(session.danmakuFrameRateMode) {
-            DanmakuView(context, frameRateMode = session.danmakuFrameRateMode)
-        }
+        // 弹幕：对齐 N3urda 的普通 View 方案——全屏挂在与视频同一个容器，按屏幕坐标系
+        // 绘制，完全不参与视频旋转（视频转 90/270° 时弹幕仍按屏幕方向横排）。
+        // DanmakuView 内部用 clipRect 只清/只画实际用到的轨道行，绘制范围可控。
+        // 弹幕帧率已固定为标准档（隔帧），不再提供修改选项——避免内联改帧率时 View 重建失效。
+        val danmakuView: android.view.View = remember { DanmakuView(context) }
         val danmakuRenderer = danmakuView as DanmakuRenderer
         AndroidView(
             factory = { danmakuView },
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.46f)
-                .padding(top = d(26)),
+            modifier = Modifier.fillMaxSize(),
         )
         DisposableEffect(danmakuRenderer) {
             session.attachDanmaku(danmakuRenderer)
@@ -1420,18 +1432,10 @@ fun PlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(d(8)),
                 ) {
                     DanmakuStepperRow(
-                        title = "弹幕帧率",
-                        description = "越高越流畅，性能消耗也越大",
-                        value = danmakuFrameRateLabel(session.danmakuFrameRateMode),
-                        focusRequester = danmakuRowFocus[0],
-                        // 三档循环，左右和确定都切一档，避免到端点时按键无反应。
-                        onLeft = { session.changeDanmakuFrameRateMode((session.danmakuFrameRateMode + 2) % 3) },
-                        onRight = { session.changeDanmakuFrameRateMode((session.danmakuFrameRateMode + 1) % 3) },
-                        // 首行向上绕到底部「关闭」按钮，与底部两按钮连成闭环。
-                        onUp = { danmakuCloseFocus.tryRequestFocus() },
-                    )
-                    DanmakuStepperRow(
                         title = "不透明度",
+                        // 首行向上绕到底部「关闭」按钮，与底部两按钮连成闭环。
+                        focusRequester = danmakuRowFocus[0],
+                        onUp = { danmakuCloseFocus.tryRequestFocus() },
                         description = "太高会挡住字幕，太低在亮场景看不清",
                         value = "${session.danmakuOpacity}%",
                         onLeft = { session.changeDanmakuOpacity(stepOpacity(session.danmakuOpacity, -5)) },
@@ -1462,19 +1466,19 @@ fun PlayerScreen(
                         title = "展示行数",
                         description = "同时在屏幕上滚动的轨道数量",
                         value = "${session.danmakuRows} 行",
-                        focusRequester = danmakuRowFocus[5],
+                        focusRequester = danmakuRowFocus[4],
                         onLeft = { session.changeDanmakuRows(session.danmakuRows - 1) },
                         onRight = { session.changeDanmakuRows(session.danmakuRows + 1) },
-                        onDown = { danmakuRowFocus[6].tryRequestFocus() },
+                        onDown = { danmakuRowFocus[5].tryRequestFocus() },
                     )
                     DanmakuStepperRow(
                         title = "合并重复弹幕",
                         description = "十秒内重复的字幕只显示一条",
                         value = if (session.danmakuMergeRepeat) "开启" else "关闭",
-                        focusRequester = danmakuRowFocus[6],
+                        focusRequester = danmakuRowFocus[5],
                         onLeft = { session.changeDanmakuMergeRepeat(!session.danmakuMergeRepeat) },
                         onRight = { session.changeDanmakuMergeRepeat(!session.danmakuMergeRepeat) },
-                        onUp = { danmakuRowFocus[5].tryRequestFocus() },
+                        onUp = { danmakuRowFocus[4].tryRequestFocus() },
                         // 末行向下落到「恢复默认」，不再直接绕回首行。
                         onDown = { danmakuResetFocus.tryRequestFocus() },
                     )
@@ -1493,7 +1497,7 @@ fun PlayerScreen(
                         tone = ButtonTone.Ghost,
                         modifier = Modifier.focusProperties { right = danmakuCloseFocus },
                         focusRequester = danmakuResetFocus,
-                        upFocus = danmakuRowFocus[6],
+                        upFocus = danmakuRowFocus[5],
                         downFocus = danmakuCloseFocus,
                     )
                     Spacer(Modifier.width(d(18)))
@@ -2494,10 +2498,6 @@ private fun danmakuColorName(mode: Int): String = when (mode) {
     else -> listOf("白色", "红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色")
         .getOrElse(mode - 2) { "默认" }
 }
-
-/** 与设置页「弹幕帧率」同一套编号：0=标准、1=高帧率、2=超帧率。 */
-private fun danmakuFrameRateLabel(mode: Int): String =
-    listOf("标准", "高帧率", "超帧率").getOrElse(mode.coerceIn(0, 2)) { "标准" }
 
 /**
  * 平滑进度：父级 position 每 400ms 才刷新一次，直接用会一跳一跳（每秒 2.5 帧）。

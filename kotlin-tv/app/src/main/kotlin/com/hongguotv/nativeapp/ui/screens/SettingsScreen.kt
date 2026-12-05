@@ -598,26 +598,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     }
     item {
         SettingRow(
-            title = "弹幕帧率",
-            description = "控制弹幕流畅度，帧率越高越流畅，性能消耗也越大",
-            value = listOf("标准", "高帧率", "超帧率")[snapshot.danmakuFrameRateMode.coerceIn(0, 2)],
-            onClick = {
-                onChoice(
-                    ChoiceRequest(
-                        "弹幕帧率",
-                        listOf(
-                            Choice("0", "标准"),
-                            Choice("1", "高帧率"),
-                            Choice("2", "超帧率"),
-                        ),
-                        snapshot.danmakuFrameRateMode.toString(),
-                    ) { vm.setDanmakuFrameRateMode(it.toIntOrNull() ?: 0) },
-                )
-            },
-        )
-    }
-    item {
-        SettingRow(
             title = "合并重复弹幕",
             description = "十秒内重复的弹幕只显示一条",
             toggle = snapshot.danmakuMergeRepeat,

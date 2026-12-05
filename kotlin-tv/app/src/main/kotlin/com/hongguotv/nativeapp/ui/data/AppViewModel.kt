@@ -3224,7 +3224,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         danmakuFont = library.danmakuFont,
         danmakuSpeed = library.danmakuSpeed,
         danmakuRows = library.danmakuRows,
-        danmakuFrameRateMode = library.danmakuFrameRateMode,
         danmakuMergeRepeat = library.danmakuMergeRepeat,
         danmakuColor = extras.danmakuColorMode,
         blockedWords = extras.blockedWords.sorted(),
@@ -3270,12 +3269,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setDanmaku(value: Boolean) {
         library.danmaku = value
         toast(if (value) "弹幕已开启" else "弹幕已关闭")
-    }
-
-    fun setDanmakuFrameRateMode(value: Int) {
-        library.danmakuFrameRateMode = value.coerceIn(0, 2)
-        touchSettings()
-        toast("弹幕帧率 · " + listOf("标准", "高帧率", "超帧率")[library.danmakuFrameRateMode])
     }
 
     fun setDanmakuMergeRepeat(value: Boolean) {
@@ -3436,7 +3429,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.danmakuFont = DanmakuPrefs.FONT_DEFAULT
         library.danmakuSpeed = DanmakuPrefs.SPEED_DEFAULT
         library.danmakuRows = DanmakuPrefs.ROWS_DEFAULT
-        library.danmakuFrameRateMode = 0
         library.danmakuMergeRepeat = false
         extras.danmakuColorMode = 0
         toast("弹幕效果已恢复默认")
