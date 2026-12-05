@@ -1635,10 +1635,13 @@ private fun EnterInfoCapsule(session: PlayerSession) {
                 .background(Color(0xFFF5F5F7)),
             contentAlignment = Alignment.Center,
         ) {
+            // 用真正的位图 ic_launcher_fg_i（webp）。不要用 ic_launcher_fg_i_safe——它是 <inset>
+            // 包装的 XML，painterResource 只支持 VectorDrawable / PNG / JPG / WEBP，加载会在首帧后抛
+            // IllegalArgumentException 闪退。留白由 padding 表达，视觉与安全区等价。
             Image(
-                painter = painterResource(R.drawable.ic_launcher_fg_i_safe),
+                painter = painterResource(R.drawable.ic_launcher_fg_i),
                 contentDescription = null,
-                modifier = Modifier.size(d(32)),
+                modifier = Modifier.size(d(32)).padding(d(4)),
             )
         }
         Spacer(Modifier.width(d(14)))
