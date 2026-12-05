@@ -94,6 +94,7 @@ import com.hongguotv.core.JsConcurrency
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.core.VideoFrameMode
+import com.hongguotv.core.VideoRotation
 import com.hongguotv.nativeapp.HeroSource
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.ui.components.AppDialog
@@ -807,6 +808,22 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
                         VideoFrameMode.entries.map { Choice(it.name, it.label) },
                         snapshot.frameMode,
                     ) { vm.setFrameMode(VideoFrameMode.fromStored(it)) },
+                )
+            },
+        )
+    }
+    item {
+        SettingRow(
+            title = "画面旋转",
+            description = "播放页画面默认旋转角度，仅作用于播放器",
+            value = VideoRotation.fromStored(snapshot.screenRotation).label,
+            onClick = {
+                onChoice(
+                    ChoiceRequest(
+                        "画面旋转",
+                        VideoRotation.entries.map { Choice(it.name, it.label) },
+                        VideoRotation.fromStored(snapshot.screenRotation).name,
+                    ) { vm.setScreenRotation(VideoRotation.fromStored(it)) },
                 )
             },
         )

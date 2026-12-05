@@ -546,7 +546,7 @@ private fun PhonePane(
     }
 }
 
-/** 区号选择弹窗：常用地区列表，当前项高亮，遥控器逐项聚焦。 */
+/** 区号选择弹窗：常用地区列表 + 自定义输入，当前项高亮，遥控器逐项聚焦。 */
 @Composable
 private fun CountryCodePicker(
     current: String,
@@ -562,19 +562,66 @@ private fun CountryCodePicker(
         "+81" to "日本",
         "+82" to "韩国",
     )
+    // 自定义区号：数字键盘输入，留空或 +86 即默认；点「使用」回报给上层。
+    var custom by remember { mutableStateOf("") }
+    var editing by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Color(0xFF141821),
-        title = { Text("选择区号", color = Paper.Pure, fontWeight = FontWeight.Bold) },
+        title = {
+            Text(
+                if (editing) "输入区号（留空默认 +86）" else "选择区号",
+                color = Paper.Pure,
+                fontWeight = FontWeight.Bold,
+            )
+        },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(d(6))) {
-                options.forEach { (code, name) ->
-                    val selected = code == current
-                    TvButton(
-                        text = "$code  $name",
-                        tone = if (selected) ButtonTone.Primary else ButtonTone.Ghost,
+            if (editing) {
+                Column(verticalArrangement = Arrangement.spacedBy(d(8))) {
+                    Text(
+                        "+" + custom,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = Paper.Pure,
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth(),
-                        onClick = { onPick(code) },
+                    )
+                    NumberPad(
+                        onDigit = { if (custom.length < 4) custom += it },
+                        onDelete = { custom = custom.dropLast(1) },
+                        onClear = { custom = "" },
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(d(8))) {
+                        TvButton(
+                            text = "使用",
+                            tone = ButtonTone.Primary,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onPick(if (custom.isEmpty() || custom == "86") "+86" else "+$custom") },
+                        )
+                        TvButton(
+                            text = "返回",
+                            tone = ButtonTone.Quiet,
+                            modifier = Modifier.weight(1f),
+                            onClick = { editing = false },
+                        )
+                    }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(d(6))) {
+                    options.forEach { (code, name) ->
+                        val selected = code == current
+                        TvButton(
+                            text = "$code  $name",
+                            tone = if (selected) ButtonTone.Primary else ButtonTone.Ghost,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { onPick(code) },
+                        )
+                    }
+                    TvButton(
+                        text = "＋ 自定义区号",
+                        tone = ButtonTone.Ghost,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { editing = true },
                     )
                 }
             }

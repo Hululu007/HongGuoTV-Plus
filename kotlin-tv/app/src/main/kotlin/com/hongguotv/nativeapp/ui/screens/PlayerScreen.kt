@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.ScreenRotationAlt
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -98,6 +99,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.VideoFrameMode
+import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.nativeapp.ui.components.ButtonTone
@@ -123,6 +125,8 @@ import com.hongguotv.nativeapp.ui.data.SettingsSnapshot
 import com.hongguotv.nativeapp.ui.data.StartupCategory
 import com.hongguotv.nativeapp.ui.theme.d
 import com.hongguotv.nativeapp.ui.theme.ui
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -185,6 +189,11 @@ fun PlayerScreen(
     // 进播放页直接出画面：控制层（进度条 + 底部选项）初始隐藏，不给「先闪一层 UI 再收起」的过程。
     // 遥控器按确定随时叫出来；此前是 true，开播瞬间会盖住画面底部一大块。
     var controlsVisible by remember { mutableStateOf(false) }
+    // 左上角入场信息胶囊：本次进入播放页只显示一次。
+    // shown 用 remember 存在本页组合里——连播切集不重建本页，故不会重现；
+    // 退出播放页再进来会重新组合、shown 归零，于是再显示一次。
+    var enterCapsuleShown by remember { mutableStateOf(false) }
+    var enterCapsuleVisible by remember { mutableStateOf(false) }
     var episodesOpen by remember { mutableStateOf(false) }
     var seekHint by remember { mutableStateOf<String?>(null) }
     var hintToken by remember { mutableIntStateOf(0) }
@@ -346,6 +355,23 @@ fun PlayerScreen(
         if (!controlsVisible) return@LaunchedEffect
         delay(5000)
         if (session.playing && !session.buffering && !episodesOpen && !danmakuOpen && !sleepOpen) controlsVisible = false
+    }
+    // 左上角入场胶囊：首帧真正渲染后显示一次，停留 3 秒再动态收起。
+    // firstFrameReady 切集时会归零再置位，但 enterCapsuleShown 在本页生命周期内只置一次，
+    // 所以连播切集不会再触发；退出本页重新组合后 shown 归零，才会再显示。
+    // 触发显示与 3 秒收起拆成两个 effect：切集归零 firstFrameReady 不会取消收起倒计时，
+    // 否则 delay 被中断后 visible 卡在 true，胶囊会一直挂在屏幕上。
+    LaunchedEffect(session.firstFrameReady) {
+        if (session.firstFrameReady && !enterCapsuleShown && session.error == null) {
+            enterCapsuleShown = true
+            enterCapsuleVisible = true
+        }
+    }
+    LaunchedEffect(enterCapsuleVisible) {
+        if (enterCapsuleVisible) {
+            delay(3000)
+            enterCapsuleVisible = false
+        }
     }
     // 第一层不再自动倒计时进入第二层：停留在本剧，当前集播完后由 session 层的
     // 自动连播（autoNext）无缝进入下一集。想进第二层由用户主动按确定键。
@@ -907,7 +933,8 @@ fun PlayerScreen(
                                 append("第 ${session.index + 1} 集 / 共 ${session.episodes.size} 集")
                                 if (session.videoWidth > 0) append(" · ${session.videoWidth}×${session.videoHeight}")
                                 if (session.videoFrameRate > 0f) append(" · ${"%.0f".format(session.videoFrameRate)} fps")
-                                if (!session.qualityLabel.isBlank()) append(" · ${session.qualityLabel}")
+                                // fps 后展示当前倍速（如 1.25×），不再显示清晰度；清晰度仍由选项行 ControlChip 承载。
+                                append(" · ${PlaybackSpeed.label(session.speed)}")
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = Paper.Secondary,
@@ -960,8 +987,8 @@ fun PlayerScreen(
                     // 遥控器提示并入本行末尾，按钮优先完整显示，提示在剩余空间内单行省略。
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(d(10)), verticalAlignment = Alignment.CenterVertically) {
-                            CircleAction(Icons.Rounded.SkipPrevious, "上一集", d(46)) { session.previous() }
-                            CircleAction(Icons.Rounded.SkipNext, "下一集", d(46)) { session.next() }
+                            IconChip(Icons.Rounded.SkipPrevious, "上一集") { session.previous() }
+                            IconChip(Icons.Rounded.SkipNext, "下一集") { session.next() }
                             ControlChip("选集", Icons.AutoMirrored.Rounded.PlaylistPlay) { episodesOpen = true }
                             ControlChip(if (session.qualityLabel.isBlank()) "清晰度" else session.qualityLabel, Icons.Rounded.HighQuality) {
                                 qualityDialog = true
@@ -999,10 +1026,11 @@ fun PlayerScreen(
                                 // 定时面板有自己的焦点闭环（modeTab 请求焦点），不会丢。
                                 controlsVisible = false
                             }
-                            // 画面模式（对应设置页「画面模式」，即此前的帧模式）：移到定时之后，样式与其他 chip 一致。
-                            ControlChip(session.frameMode.label, Icons.Rounded.AspectRatio) {
-                                frameDialog = true
-                            }
+                            // 画面模式（对应设置页「画面模式」，即此前的帧模式）：移到定时之后，
+                            // 改成弹幕同款角标——主图标 AspectRatio + 右下角 F/Z/L，当前档位一眼可见。
+                            FrameBadgeChip(session.frameMode) { frameDialog = true }
+                            // 画面旋转：单击 +90° 循环，右下角角标显示当前角度；会话内有效、切集保持、退出回设置默认值。
+                            RotationBadgeChip(session.screenRotation) { session.rotateScreen() }
                             // 遥控器提示：保持在按钮行最右，保留原来的图标 + 文字样式，压成单行简化文案。
                             // 文案由设置的按键映射实时推导，改完设置回播放页即生效；纯展示不抢焦点。
                             Spacer(Modifier.weight(1f))
@@ -1129,6 +1157,19 @@ fun PlayerScreen(
                     )
                 }
             }
+        }
+
+        // 左上角入场胶囊：首帧后从左侧滑入展开、停留 3 秒、再沿原路向左滑出淡出。
+        // 独立于控制层，控制层隐藏时它也能显示；不聚焦、不拦截遥控输入。
+        AnimatedVisibility(
+            visible = enterCapsuleVisible,
+            enter = slideInHorizontally(initialOffsetX = { -it }) + fadeIn(animationSpec = tween(420)),
+            exit = slideOutHorizontally(targetOffsetX = { -it }) + fadeOut(animationSpec = tween(420)),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = ui.gutter, top = d(26)),
+        ) {
+            EnterInfoCapsule(session)
         }
 
         // 调试模式：视频左侧叠一屏诊断面板，带半透明背景、所有信息一屏展示，不滚动、不抢焦点。
@@ -1559,6 +1600,102 @@ private fun DebugInfoRow(row: DebugRow) {
     }
 }
 
+/**
+ * 左上角入场信息胶囊：进入播放页、首帧渲染后短暂出现，展示当前集的真实播放参数。
+ * 布局对齐参考样式——圆角应用图标 + 竖线 + 两栏大字/小字 + 竖线 + 两栏。
+ * 全部数据取自 session 的实时字段，随每一集变化，不写死。
+ */
+@Composable
+private fun EnterInfoCapsule(session: PlayerSession) {
+    // 画质大字：优先脚本档位（如 1080P），无档位时用真实高度兜底。
+    val qualityText = session.qualityLabel.trim()
+        .ifBlank { if (session.videoHeight > 0) "${session.videoHeight}P" else "画质" }
+    val colorText = session.hdrLabel // SDR / HDR10 / HLG
+    val videoCodecText = session.videoCodec.ifBlank { "视频" }
+    val audioCodecText = session.audioCodec.ifBlank { "音频" }
+    // 右栏小字：真实帧率；无帧率时用码率兜底，都没有则留声道占位。
+    val audioSpecText = when {
+        session.videoFrameRate > 0f -> "%.0f fps".format(session.videoFrameRate)
+        session.videoBitrate > 0 -> "%.1f Mbps".format(session.videoBitrate / 1_000_000f)
+        else -> "实时"
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(RoundedCornerShape(d(20)))
+            .background(Color(0xE623252B))
+            .border(d(1f), Color(0x1FFFFFFF), RoundedCornerShape(d(20)))
+            .padding(horizontal = d(14), vertical = d(10)),
+    ) {
+        // 应用图标：前景 vector 叠在白色圆角方块上，对齐参考图的圆角 logo。
+        Box(
+            Modifier
+                .size(d(44))
+                .clip(RoundedCornerShape(d(13)))
+                .background(Color(0xFFF5F5F7)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                painter = painterResource(R.drawable.ic_launcher_fg_i_safe),
+                contentDescription = null,
+                modifier = Modifier.size(d(32)),
+            )
+        }
+        Spacer(Modifier.width(d(14)))
+        CapsuleDivider()
+        Spacer(Modifier.width(d(14)))
+        // 左栏：大字「画质 · 色彩」，小字「视频编码」。
+        Column(verticalArrangement = Arrangement.spacedBy(d(2))) {
+            Text(
+                "$qualityText $colorText",
+                style = MaterialTheme.typography.titleSmall,
+                color = Color(0xFFF2F3F5),
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                videoCodecText,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFFA8ABB2),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Spacer(Modifier.width(d(16)))
+        CapsuleDivider()
+        Spacer(Modifier.width(d(16)))
+        // 右栏：大字「音频编码」，小字「帧率/码率」。
+        Column(verticalArrangement = Arrangement.spacedBy(d(2))) {
+            Text(
+                audioCodecText,
+                style = MaterialTheme.typography.titleSmall,
+                color = Color(0xFFF2F3F5),
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                audioSpecText,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFFA8ABB2),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CapsuleDivider() {
+    Box(
+        Modifier
+            .width(d(1))
+            .height(d(40))
+            .background(Color(0x33FFFFFF)),
+    )
+}
+
 @Composable
 private fun CircleAction(icon: ImageVector, description: String, size: androidx.compose.ui.unit.Dp, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
@@ -1586,12 +1723,115 @@ private fun ControlChip(label: String, icon: ImageVector, onClick: () -> Unit) {
             .background(if (focused) Color(0x2EFFFFFF) else Color(0x14FFFFFF))
             .border(d(1.2f), if (focused) Rouge.Bright else Color(0x22FFFFFF), RoundedCornerShape(d(999)))
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = d(14), vertical = d(9)),
+            .padding(horizontal = d(13), vertical = d(9)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, tint = if (focused) Color.White else Paper.Secondary, modifier = Modifier.size(d(16)))
-        Spacer(Modifier.width(d(7)))
+        Icon(icon, null, tint = if (focused) Color.White else Paper.Secondary, modifier = Modifier.size(d(18)))
+        Spacer(Modifier.width(d(6)))
         Text(label, style = MaterialTheme.typography.labelSmall, color = if (focused) Color.White else Paper.Secondary, maxLines = 1)
+    }
+}
+
+/** 纯图标胶囊选项：与 ControlChip 同款背景/边框/尺寸，供上一集/下一集使用，形状不再与其他选项割裂。 */
+@Composable
+private fun IconChip(icon: ImageVector, description: String, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(d(999)))
+            .background(if (focused) Color(0x2EFFFFFF) else Color(0x14FFFFFF))
+            .border(d(1.2f), if (focused) Rouge.Bright else Color(0x22FFFFFF), RoundedCornerShape(d(999)))
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = d(13), vertical = d(9)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, description, tint = if (focused) Color.White else Paper.Secondary, modifier = Modifier.size(d(18)))
+    }
+}
+
+/** 画面模式胶囊：主图标 AspectRatio + 右下角圆形单字母角标（F=FIT / Z=ZOOM / L=FILL），与弹幕/定时角标同款。 */
+@Composable
+private fun FrameBadgeChip(mode: VideoFrameMode, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(d(999)))
+            .background(if (focused) Color(0x2EFFFFFF) else Color(0x14FFFFFF))
+            .border(d(1.2f), if (focused) Rouge.Bright else Color(0x22FFFFFF), RoundedCornerShape(d(999)))
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = d(13), vertical = d(9)),
+    ) {
+        Box {
+            Icon(
+                Icons.Rounded.AspectRatio,
+                "画面模式",
+                tint = if (focused) Color.White else Paper.Secondary,
+                modifier = Modifier.size(d(18)),
+            )
+            Box(
+                Modifier
+                    .offset(x = d(9), y = d(9))
+                    .size(d(12))
+                    .clip(CircleShape)
+                    .background(Color(0xE60A0C12))
+                    .border(d(0.8f), Color(0x66FFFFFF), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    when (mode) {
+                        VideoFrameMode.FIT -> "F"
+                        VideoFrameMode.ZOOM -> "Z"
+                        VideoFrameMode.FILL -> "L"
+                    },
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, fontWeight = FontWeight.Bold),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 画面旋转胶囊：主图标固定不转（ScreenRotationAlt）+ 右下角角标显示当前角度（0/90/180/270）。
+ * 单击直接 +90° 循环，不弹窗；与画面模式/弹幕/定时角标同款样式。
+ */
+@Composable
+private fun RotationBadgeChip(rotation: VideoRotation, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(d(999)))
+            .background(if (focused) Color(0x2EFFFFFF) else Color(0x14FFFFFF))
+            .border(d(1.2f), if (focused) Rouge.Bright else Color(0x22FFFFFF), RoundedCornerShape(d(999)))
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = d(13), vertical = d(9)),
+    ) {
+        Box {
+            Icon(
+                Icons.Rounded.ScreenRotationAlt,
+                "画面旋转 ${rotation.label}",
+                tint = if (focused) Color.White else Paper.Secondary,
+                modifier = Modifier.size(d(18)),
+            )
+            Box(
+                Modifier
+                    .offset(x = d(9), y = d(9))
+                    .size(d(14))
+                    .clip(CircleShape)
+                    .background(Color(0xE60A0C12))
+                    .border(d(0.8f), Color(0x66FFFFFF), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    rotation.degree.toString(),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 7.sp, fontWeight = FontWeight.Bold),
+                )
+            }
+        }
     }
 }
 
@@ -2159,7 +2399,8 @@ private fun SeekBar(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(formatSeconds(position), style = MaterialTheme.typography.labelSmall, color = Paper.Pure)
             Spacer(Modifier.width(d(4)))
-            Text("/", style = MaterialTheme.typography.labelSmall, color = Paper.Disabled)
+            // 分隔符与上方「第 X 集 / 共 Y 集」同为 Paper.Secondary，避免用 Disabled 灰到看不清。
+            Text("/", style = MaterialTheme.typography.labelSmall, color = Paper.Secondary)
             Spacer(Modifier.width(d(4)))
             Text(formatSeconds(duration), style = MaterialTheme.typography.labelSmall, color = Paper.Secondary)
         }

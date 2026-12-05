@@ -47,7 +47,7 @@ sealed class ScriptUpdateOutcome {
 /**
  * main.js 热更新器。
  *
- * 流程：六条线路并发竞速取清单 → 摘要比对 → 下载（同样竞速）→ 校验 → 原子落盘。
+ * 流程：六条线路并发竞速取清单 → 摘要 + 版本号比对 → 下载（同样竞速）→ 校验 → 原子落盘。
  *
  * 新协议（HongGuoAPI，密文 main.br）校验收尾：
  *  1. 密文长度 + cipherSha256（挡住错误页与损坏）；
@@ -90,8 +90,19 @@ class JsScriptUpdater(
             return fail(error)
         }
 
-        val current = runCatching { HongguoJsStore.get(context, http).contentDigest }.getOrNull()
-        if (current != null && current.equals(manifest.sha256, ignoreCase = true)) {
+        // 更新判断 = 摘要 或 版本号任一变化都要更新。
+        // 原来只比摘要：若 CI 只 bump 了 version（内容字节恰好没变，如重新打包时间戳未进明文），
+        // 摘要一致就被判「已是最新」，界面版本号永远停在旧值。现在把版本号一起纳入。
+        val installed = runCatching { HongguoJsStore.get(context, http) }.getOrNull()
+        val currentDigest = installed?.contentDigest
+        val currentVersion = installed?.version
+        val sameDigest = currentDigest != null && currentDigest.equals(manifest.sha256, ignoreCase = true)
+        // 版本号归一化：去掉首尾空白、统一大小写、去掉可选的 v 前缀，避免 v1.0.17 / 1.0.17 误判为不同。
+        val remoteVersion = normalizeVersion(manifest.version)
+        val localVersion = currentVersion?.let(::normalizeVersion).orEmpty()
+        // 老清单 / 老脚本没有版本号（回退到构建时间）时两者为空，此时只看摘要，保持旧行为。
+        val sameVersion = remoteVersion.isEmpty() || localVersion.isEmpty() || remoteVersion == localVersion
+        if (sameDigest && sameVersion) {
             prefs.edit().putString(KEY_ERROR, "").apply()
             return ScriptUpdateOutcome.UpToDate
         }
@@ -298,6 +309,10 @@ class JsScriptUpdater(
         }
 
     // ------------------------------------------------------------------ 工具
+
+    /** 版本号归一化：trim + 小写 + 去掉可选 v 前缀，供「摘要或版本任一变」判断使用。 */
+    private fun normalizeVersion(value: String): String =
+        value.trim().lowercase().removePrefix("v")
 
     private suspend fun <T : Any> raceFirst(tasks: List<suspend () -> T>): T = coroutineScope {
         val results = Channel<Result<T>>(tasks.size)

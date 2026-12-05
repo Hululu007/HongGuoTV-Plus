@@ -175,12 +175,19 @@ class PlaybackExtras(context: Context) {
                 REMOTE_NEXT -> "下集"
                 else -> actionLabel(action)
             }
+            fun isCut(action: String) = action == REMOTE_PREVIOUS || action == REMOTE_NEXT
             val parts = buildList {
-                add("左右±${seekSeconds}s")
-                if (up != REMOTE_NONE) add("上${short(up)}")
-                if (down != REMOTE_NONE) add("下${short(down)}")
-                if (confirm != REMOTE_NONE) add("确定${short(confirm)}")
-                if (menu != REMOTE_NONE) add("菜单${short(menu)}")
+                // 左右键固定快进快退；步长仍由设置控制，但提示里不再显示秒数，整行更短。
+                add("左/右 快进快退")
+                // 上下键都配成切集时合并成「上/下 切集」，否则各自按配置显示，避免文案与实际按键不符。
+                if (up != REMOTE_NONE && down != REMOTE_NONE && isCut(up) && isCut(down)) {
+                    add("上/下 切集")
+                } else {
+                    if (up != REMOTE_NONE) add("上 ${short(up)}")
+                    if (down != REMOTE_NONE) add("下 ${short(down)}")
+                }
+                if (confirm != REMOTE_NONE) add("确定 ${short(confirm)}")
+                if (menu != REMOTE_NONE) add("菜单 ${short(menu)}")
             }
             return parts.joinToString(" · ")
         }

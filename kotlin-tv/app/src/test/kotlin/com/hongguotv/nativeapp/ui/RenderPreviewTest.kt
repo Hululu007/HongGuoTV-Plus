@@ -100,7 +100,7 @@ class RenderPreviewTest {
                 progressById = mapOf(
                     all[0].id to BackupProgress(all[0], "ep", 2, 30_000, 120_000, false, 0),
                 ),
-                onPlay = {}, onDetail = {}, onFavorite = {}, onCollection = {}, onRefresh = {}, onHeroIndex = {},
+                onPlay = {}, onDetail = {}, onResume = {}, onFavorite = {}, onCollection = {}, onRefresh = {}, onHeroIndex = {},
             )
         }
     }
@@ -215,7 +215,7 @@ class RenderPreviewTest {
         render("04-detail") {
             DetailScreen(
                 state = state, onBack = {}, onPlay = { _, _ -> }, onNextEpisode = {}, onFavorite = {},
-                onLater = {}, onSeries = {}, onActor = {}, onExpandSynopsis = {},
+                onSeries = {}, onActor = {}, onExpandSynopsis = {},
             )
         }
     }
@@ -252,8 +252,8 @@ class RenderPreviewTest {
         )
         render("06-library", chrome = Tab.LIBRARY) {
             LibraryScreen(
-                state = state, onDetail = {}, onResume = {}, onRemoveHistory = {}, onClearHistory = {},
-                onToggleFavorite = {}, onToggleLater = {}, onGoTheater = {}, version = state.version,
+                state = state, onDetail = {}, onResume = {}, onRemoveHistory = {},
+                onToggleFavorite = {}, onRemoveReservation = {}, onGoTheater = {}, version = state.version,
             )
         }
     }

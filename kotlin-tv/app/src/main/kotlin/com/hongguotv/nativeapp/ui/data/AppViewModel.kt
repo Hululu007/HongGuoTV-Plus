@@ -39,6 +39,7 @@ import com.hongguotv.core.SyncTombstone
 import com.hongguotv.core.TheaterFilterGroup
 import com.hongguotv.nativeapp.SyncStore
 import com.hongguotv.core.VideoFrameMode
+import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.AppUpdate
 import com.hongguotv.core.AppUpdateRepository
 import com.hongguotv.core.DanmakuPrefs
@@ -3218,6 +3219,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         danmaku = library.danmaku,
         showClock = library.showClock,
         frameMode = library.frameMode.name,
+        screenRotation = library.screenRotation.name,
         danmakuOpacity = library.danmakuOpacity,
         danmakuFont = library.danmakuFont,
         danmakuSpeed = library.danmakuSpeed,
@@ -3293,15 +3295,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast("画面模式 · ${mode.label}")
     }
 
+    fun setScreenRotation(rotation: VideoRotation) {
+        library.screenRotation = rotation
+        toast("画面旋转 · ${rotation.label}")
+    }
+
     fun resetPlaybackPreferences() {
         library.resetPlaybackPreferences()
         toast("播放偏好已恢复默认")
     }
 
-    /** 重置设备身份：清掉持久化的 device_register 结果，下次请求会重新注册一台新设备。 */
+    /** 重置设备身份：清掉持久化的 device_register 结果（同步落盘），随后重启进程，让新身份立即生效。 */
     fun resetDeviceIdentity() {
-        HongguoJsStore.resetDeviceIdentity(getApplication())
-        toast("设备身份已重置，下次联网将重新注册")
+        val app = getApplication<Application>()
+        HongguoJsStore.resetDeviceIdentity(app)
+        toast("设备身份已重置，正在重启应用…")
+        // 内存里若还有旧 runtime 缓存着旧 device 身份，必须杀进程才能彻底清掉；
+        // 留一点时间让 toast 显示、让同步落盘完成，再拉起新进程。
+        viewModelScope.launch {
+            delay(800)
+            runCatching {
+                val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                }
+                if (launch != null) app.startActivity(launch)
+            }
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
     }
 
     /**
@@ -4084,19 +4104,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(account = it.account.copy(phone = digits, phoneError = null)) }
     }
 
-    /** 从区号列表中选中指定区号；区号变化后号码清空，避免国内号被误当国际号。 */
+    /**
+     * 设置区号：支持列表预设与手动输入。
+     * 允许 "+数字(1-4位)" 或纯数字；留空 / "+" / "+86" 一律归一为默认 "+86"。
+     * 区号变化后号码清空，避免国内号被误当国际号。
+     */
     fun setCountryCode(code: String) {
-        if (code !in COUNTRY_CODES) return
-        if (_state.value.account.countryCode == code) return
+        val normalized = normalizeCountryCode(code)
+        if (_state.value.account.countryCode == normalized) return
         _state.update {
             it.copy(
                 account = it.account.copy(
-                    countryCode = code,
+                    countryCode = normalized,
                     phone = "",
                     phoneError = null,
                 ),
             )
         }
+    }
+
+    /** 区号归一：去掉非数字，留空/+86 回默认，其余补 "+"；最多 4 位数字。 */
+    private fun normalizeCountryCode(raw: String): String {
+        val digits = raw.filter { it.isDigit() }.take(4)
+        if (digits.isEmpty() || digits == "86") return "+86"
+        return "+$digits"
     }
 
     fun setLoginCode(value: String) {
@@ -4115,6 +4146,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(account = it.account.copy(sending = true, phoneError = null, message = null)) }
         viewModelScope.launch {
             // +86 传纯 11 位（脚本自动补 +86 并剥前缀）；其它区号传「+区号 号码」走国际通道。
+            // 号码格式（含去前导 0）与频控冷却均由 JS 脚本统一处理，Kotlin 侧不再重复。
             val number = if (account.countryCode == "+86") account.phone else "${account.countryCode} ${account.phone}"
             val result = withContext(Dispatchers.IO) { runCatching { jsAccount.sendPhoneCode(number) } }
             result.onSuccess { sent ->

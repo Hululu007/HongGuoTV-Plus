@@ -72,7 +72,8 @@ object HongguoJsStore {
      * 用于被风控封禁后换身份；SharedPreferences 按 name 共享，这里直接构造 store 操作同一份数据即可。
      */
     fun resetDeviceIdentity(context: Context) {
+        // 同步删除并落盘：调用方紧接着会 killProcess 重启，apply 异步写会丢。
         SharedPrefsJsKeyValueStore(context.applicationContext)
-            .set(JsEngineHost.DEVICE_IDENTITY_KEY, null, null)
+            .removeSync(JsEngineHost.DEVICE_IDENTITY_KEY)
     }
 }

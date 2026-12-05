@@ -6,6 +6,17 @@ enum class VideoFrameMode(val label: String) {
     companion object { fun fromStored(value: String?)=entries.firstOrNull { it.name==value } ?: FIT }
 }
 
+/** 画面旋转档位：作用于播放页画面的顺时针旋转角度，全局设置，仅在播放页生效。 */
+enum class VideoRotation(val label: String, val degree: Int) {
+    R0("0°", 0), R90("90°", 90), R180("180°", 180), R270("270°", 270);
+    companion object {
+        fun fromStored(value: String?)=entries.firstOrNull { it.name==value } ?: R0
+        fun fromDegree(degree: Int)=entries.firstOrNull { it.degree==degree } ?: R0
+        /** 单击循环：0→90→180→270→0。 */
+        fun VideoRotation.next()=entries[(ordinal + 1) % entries.size]
+    }
+}
+
 /** Session-only timer driven by a monotonic clock, independent of playback speed. */
 class SleepTimer(private val now: ()->Long) {
     private var deadline: Long?=null

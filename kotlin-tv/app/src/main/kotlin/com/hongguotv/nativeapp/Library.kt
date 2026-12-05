@@ -331,6 +331,10 @@ class Library(context: Context) {
     var frameMode: VideoFrameMode
         get() = state().settings.frame
         set(value) { if (value != frameMode) { state().settings = state().settings.copy(frame = value); put("frameMode", value.name) } }
+    /** 画面旋转：全局设置，播放器进入时读它作默认角度；仅作用播放页画面。 */
+    var screenRotation: VideoRotation
+        get() = state().settings.rotation
+        set(value) { if (value != screenRotation) { state().settings = state().settings.copy(rotation = value); put("screenRotation", value.name) } }
     var showClock: Boolean
         get() = state().settings.showClock
         set(value) { if (value != showClock) { state().settings = state().settings.copy(showClock = value); put("showClock", value) } }

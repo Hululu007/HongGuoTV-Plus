@@ -14,8 +14,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import android.graphics.Matrix
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -29,6 +31,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.effect.MatrixTransformation
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.hongguotv.core.ContentRepository
@@ -38,6 +41,8 @@ import com.hongguotv.core.RemoteVideo
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.Series
 import com.hongguotv.core.VideoFrameMode
+import com.hongguotv.core.VideoRotation
+import com.hongguotv.core.VideoRotation.Companion.next
 import com.hongguotv.js.HongguoJsDanmaku
 import com.hongguotv.js.HongguoJsStore
 import com.hongguotv.js.HongguoJsStreamSource
@@ -173,6 +178,9 @@ class PlayerSession(
         private set
     var frameMode by mutableStateOf(library.frameMode)
         private set
+    /** 画面旋转（会话级）：进入播放页读全局默认值，单击图标循环 +90°；切集保持，退出重进回到全局默认。 */
+    var screenRotation by mutableStateOf(library.screenRotation)
+        private set
     var loadingLabel by mutableStateOf("正在解析播放地址")
         private set
     var danmakuEnabled by mutableStateOf(library.danmaku)
@@ -189,8 +197,34 @@ class PlayerSession(
         private set
     var videoFrameRate by mutableFloatStateOf(0f)
         private set
+    /** 左上角入场胶囊用：当前集真实视频编码（如 H.264 / HEVC），首帧时取 videoFormat。 */
+    var videoCodec by mutableStateOf("")
+        private set
+    /** 左上角入场胶囊用：当前集真实音频编码（如 AAC）。 */
+    var audioCodec by mutableStateOf("")
+        private set
+    /** 左上角入场胶囊用：当前集色彩（SDR / HDR10 / HLG）。 */
+    var hdrLabel by mutableStateOf("SDR")
+        private set
     var networkMbps by mutableFloatStateOf(0f)
         private set
+
+    /** 把 Media3 的 mime/codecs 归一成胶囊上的友好名（H.264 / AAC），不暴露 avc1 这类原始串。 */
+    private fun prettyCodec(mime: String?, codecs: String?): String {
+        val raw = ((mime ?: "") + " " + (codecs ?: "")).lowercase()
+        return when {
+            "av01" in raw -> "AV1"
+            "hevc" in raw || "hvc1" in raw || "h265" in raw -> "H.265"
+            "avc" in raw || "h264" in raw -> "H.264"
+            "vp09" in raw || "vp9" in raw -> "VP9"
+            "mp4a" in raw || "aac" in raw -> "AAC"
+            "opus" in raw -> "Opus"
+            "ac3" in raw -> "AC-3"
+            else -> (codecs?.takeIf { it.isNotBlank() }?.take(12))
+                ?: mime?.substringAfter('/')?.take(12) ?: ""
+        }
+    }
+
     var danmakuLoaded by mutableIntStateOf(0)
         private set
 
@@ -221,7 +255,11 @@ class PlayerSession(
     /** 单实例预载的 IO 取消令牌，避免旧清晰度/旧目标的结果迟到写入队列。 */
     private var queueGeneration = 0
 
-    private data class PreparedStream(val video: RemoteVideo, val quality: String)
+    /**
+     * [greenDowngraded] 记录这一路流在取流阶段是否触发过绿屏降档。
+     * 预载流切上来成为当前集时，靠它把「本集降过档」恢复到全局标志，供调试面板显示。
+     */
+    private data class PreparedStream(val video: RemoteVideo, val quality: String, val greenDowngraded: Boolean = false)
 
     /** Closes a partially prepared stream if parsing or preparation fails. */
     private fun createPreparedStream(
@@ -294,7 +332,7 @@ class PlayerSession(
                         client, episodeId, notifyOnFallback,
                         qualityHint = next, allowGreenDowngrade = false,
                         primaryPlayback = primaryPlayback, avoidUrl = avoidUrl,
-                    )
+                    ).copy(greenDowngraded = true) // 无论主播放/预载都标记，供预载流切上来恢复调试标志。
                 }
             }
             PreparedStream(video, info.quality)
@@ -433,8 +471,16 @@ class PlayerSession(
     private var standbyHttp: OkHttpClient? = null
     private var standbyIndex = -1
     private var standbyQuality = ""
+    /** 备用流是否在取流阶段触发过绿屏降档；该流晋升为当前集时恢复到全局标志，供调试面板显示。 */
+    private var standbyGreenDowngraded = false
     private var standbyReady = false
     private var standbyFirstFrameAt = 0L
+    /** 备用首帧耗时拆分：错开等待段（启动预热→真正开始取流），首帧回调时定格，面板显示如 1200ms。 */
+    private var standbyStaggerCostMs = 0L
+    /** 备用首帧耗时拆分：纯工作段（开始取流→首帧渲染），首帧回调时定格，面板显示如 500ms。 */
+    private var standbyWorkCostMs = 0L
+    /** 错开延迟结束、真正开始取流的时刻；用于把总耗时拆成「等待 + 工作」两段。 */
+    private var standbyWorkStartAt = 0L
     private var standbyJob: Job? = null
     /** 备用 IO 可能无法立即响应 coroutine cancel；generation 防止旧请求污染同一目标集的新请求。 */
     private var standbyGeneration = 0
@@ -524,6 +570,14 @@ class PlayerSession(
                         videoHeight = format.height
                         videoBitrate = format.bitrate
                         videoFrameRate = format.frameRate
+                        // 左上角入场胶囊：当前集真实编码/色彩/音频，随每集刷新。
+                        videoCodec = prettyCodec(format.sampleMimeType, format.codecs)
+                        hdrLabel = when (format.colorInfo?.colorTransfer) {
+                            C.COLOR_TRANSFER_ST2084 -> "HDR10"
+                            C.COLOR_TRANSFER_HLG -> "HLG"
+                            else -> "SDR"
+                        }
+                        exo.audioFormat?.let { af -> audioCodec = prettyCodec(af.sampleMimeType, af.codecs) }
                         // 自动降低分辨率：前移检测已在取流阶段处理降档；这里是 tkhd 读不到时的兜底。
                         // 低档若全是 BYTEVC2 被脚本过滤，取回流还是同档，靠 nonAlignedDowngraded 只降一次。
                         downgrading = maybeDowngradeNonAligned(format.width, format.height, exo.currentPosition)
@@ -844,6 +898,7 @@ class PlayerSession(
             created = exo
             exo.setHandleAudioBecomingNoisy(true)
             exo.playWhenReady = true
+            applyRotation(exo)
             applyPlaylistPolicy(exo)
             val listener = mainListenerFor(exo)
             exo.addListener(listener)
@@ -1509,6 +1564,7 @@ class PlayerSession(
             discardQueue()
             remote = prepared.video
             qualityLabel = prepared.quality
+            nonAlignedDowngraded = prepared.greenDowngraded
             previous?.let(::releaseSoon)
             applyPlaylistPolicy(exo)
             attach(prepared.video, targetIndex, 0L)
@@ -1557,6 +1613,8 @@ class PlayerSession(
         if (queued != null) {
             remote = queued.video
             qualityLabel = queued.quality
+            // 预载流降档发生在取流阶段（未登记全局标志），切上来时恢复，供调试面板正确显示。
+            nonAlignedDowngraded = queued.greenDowngraded
             queuedIndex = -1
             queuedStream = null
             queuedAppended = false
@@ -1572,6 +1630,13 @@ class PlayerSession(
                     videoHeight = format.height
                     videoBitrate = format.bitrate
                     videoFrameRate = format.frameRate
+                    videoCodec = prettyCodec(format.sampleMimeType, format.codecs)
+                    hdrLabel = when (format.colorInfo?.colorTransfer) {
+                        C.COLOR_TRANSFER_ST2084 -> "HDR10"
+                        C.COLOR_TRANSFER_HLG -> "HLG"
+                        else -> "SDR"
+                    }
+                    exo.audioFormat?.let { af -> audioCodec = prettyCodec(af.sampleMimeType, af.codecs) }
                     // playlist 过渡不回调 STATE_READY，按真实宽高补一次降档失败提示。
                     noticeGreenRiskIfNeeded(format.width, format.height)
                 }
@@ -1738,6 +1803,8 @@ class PlayerSession(
             if (released || !useDualDecoder || standbyIndex != nextIndex ||
                 standbyGeneration != requestGeneration
             ) return@launch
+            // 错开等待结束、即将真正取流：记下工作段起点，供首帧耗时拆分。
+            standbyWorkStartAt = SystemClock.elapsedRealtime()
             val pending = AtomicReference<PreparedStream?>(null)
             try {
                 val prepared = withContext(Dispatchers.IO) {
@@ -1755,6 +1822,7 @@ class PlayerSession(
                 }
                 standbyRemote = prepared.video
                 standbyQuality = prepared.quality
+                standbyGreenDowngraded = prepared.greenDowngraded
                 pending.compareAndSet(prepared, null)
                 buildStandbyPlayer(prepared.video, nextIndex)
             } finally {
@@ -1786,6 +1854,7 @@ class PlayerSession(
             return
         }
         standbyPlayer = secondary
+        applyRotation(secondary)
         // 从这里到 prepare() 全部在保护内：PlayerView.setPlayer() 内部会 addListener，
         // setMediaSource()/prepare() 在实例已不可用时抛 IllegalStateException——
         // 这些异常会直接冒到主线程变成闪退。原来 try 只包住了 build()，恰恰把最危险的几行留在了外面。
@@ -1841,10 +1910,18 @@ class PlayerSession(
 
                 override fun onRenderedFirstFrame() {
                     if (standbyPlayer === secondary && standbyIndex == target && standbyFirstFrameAt == 0L) {
-                        standbyFirstFrameAt = SystemClock.elapsedRealtime()
+                        val now = SystemClock.elapsedRealtime()
+                        standbyFirstFrameAt = now
+                        // 总耗时拆两段定格：错开等待段 + 纯工作段（取流→首帧）。
+                        standbyStaggerCostMs = if (lastStandbyAttemptAt > 0L && standbyWorkStartAt > lastStandbyAttemptAt)
+                            (standbyWorkStartAt - lastStandbyAttemptAt).coerceAtLeast(0L) else 0L
+                        standbyWorkCostMs = if (standbyWorkStartAt > 0L)
+                            (now - standbyWorkStartAt).coerceAtLeast(0L) else 0L
                     PlaybackDiagnostics.event("STANDBY_FIRST_FRAME", "standby first frame rendered", mapOf(
                         "targetIndex" to target, "quality" to standbyQuality,
                         "firstFrameAtElapsedRealtimeMs" to standbyFirstFrameAt,
+                        "staggerCostMs" to standbyStaggerCostMs,
+                        "workCostMs" to standbyWorkCostMs,
                     ))
                     }
                 }
@@ -1928,6 +2005,7 @@ class PlayerSession(
         stopDanmaku()
         danmakuLoaded = 0
         qualityLabel = standbyQuality
+        nonAlignedDowngraded = standbyGreenDowngraded
         discardQueue()
         // 重叠换层：只把新层移入，旧层原地保留（仍绑着旧播放器、仍显示最后一帧）。
         // 旧层的移出、解绑、释放统一交给 finishOverlapSwap()，等新层真正出画后再做——
@@ -1953,6 +2031,9 @@ class PlayerSession(
         standbyGeneration += 1
         standbyReady = false
         standbyFirstFrameAt = 0L
+        standbyStaggerCostMs = 0L
+        standbyWorkCostMs = 0L
+        standbyWorkStartAt = 0L
         standbyIndex = -1
         standbyJob = null
         // 接管不等于资源退役：新主播放器仍通过 RemoteVideo 使用这个独立 HTTP 客户端。
@@ -1975,6 +2056,13 @@ class PlayerSession(
                 videoHeight = format.height
                 videoBitrate = format.bitrate
                 videoFrameRate = format.frameRate
+                videoCodec = prettyCodec(format.sampleMimeType, format.codecs)
+                hdrLabel = when (format.colorInfo?.colorTransfer) {
+                    C.COLOR_TRANSFER_ST2084 -> "HDR10"
+                    C.COLOR_TRANSFER_HLG -> "HLG"
+                    else -> "SDR"
+                }
+                standby.audioFormat?.let { af -> audioCodec = prettyCodec(af.sampleMimeType, af.codecs) }
                 // 接管不回调 STATE_READY，兜底检测不到；按真实宽高补一次降档失败提示。
                 noticeGreenRiskIfNeeded(format.width, format.height)
             }
@@ -2059,8 +2147,12 @@ class PlayerSession(
         standbyHttp = null
         standbyIndex = -1
         standbyQuality = ""
+        standbyGreenDowngraded = false
         standbyReady = false
         standbyFirstFrameAt = 0L
+        standbyStaggerCostMs = 0L
+        standbyWorkCostMs = 0L
+        standbyWorkStartAt = 0L
         if (secondary != null) {
             // stop/clear 只是请求停止，不代表 MediaSource/DataSource 已完成释放。
             // RemoteVideo 与独立 HTTP 客户端必须跟播放器一起延迟退役，不能在这里抢先 close。
@@ -2346,6 +2438,8 @@ class PlayerSession(
             else -> "SDR"
         }
         val crypto = if (vf?.cryptoType == C.CRYPTO_TYPE_NONE) "明文" else "加密"
+        // 旋转角度：Media3 Format 直接给出，竖屏源常靠 90°/270° 元数据实现，与宽高配合看。
+        val rotation = vf?.let { "${it.rotationDegrees}°" } ?: "—"
         val audioSpec = af?.let {
             val rate = if (it.sampleRate > 0) "${it.sampleRate / 1000}kHz" else "—"
             "$rate · ${it.channelCount}ch"
@@ -2394,6 +2488,7 @@ class PlayerSession(
 
         val videoSection = DebugSection("视频", listOf(
             DebugRow("分辨率", if (videoWidth > 0) "${videoWidth}×${videoHeight}" else "—"),
+            DebugRow("旋转", rotation),
             DebugRow("画质", qualityLabel.ifBlank { "—" }),
             DebugRow("可用档位", availableQualities),
             DebugRow("取流档位", qualityMatch),
@@ -2407,21 +2502,36 @@ class PlayerSession(
             DebugRow("帧模式", frameMode.toString()),
         ), column = 0)
 
-        // 预载取流详情：备用播放器自己的地址/画质/首帧/缓冲/网络统计，和主链路相互独立。
-        val standbyVideo = standbyRemote
-        val standbyUrl = maskUrl(standbyVideo?.info?.url)
-        val standbyQualityLabel = standbyQuality.ifBlank { "—" }
-        val standbyBuffered = if (standbyReady) "${standbyPlayer?.bufferedPercentage ?: 0}%" else "—"
-        val standbyFirstFrame = if (standbyFirstFrameAt > 0L)
-            "${SystemClock.elapsedRealtime() - standbyFirstFrameAt} ms" else "—"
-        val standbyStats = runCatching { standbyVideo?.stats() }.getOrNull()
-        val standbyFetched = standbyStats?.fetchedBytes?.let { "%.1f MB".format(it / 1_048_576f) } ?: "—"
+        // 预载取流详情：按当前连播模式取数——
+        //  双播放器走备用实例（standby*），单实例走 playlist 队列（queued*）。
+        // 两种模式都填同一组行，不再出现「只有队列一行」的空面板。
+        val preloadByStandby = useDualDecoder
+        val preloadVideo = if (preloadByStandby) standbyRemote else queuedStream?.video
+        val standbyUrl = if (preloadVideo != null) maskUrl(preloadVideo.info?.url) else "—"
+        val standbyQualityLabel = (if (preloadByStandby) standbyQuality else queuedStream?.quality.orEmpty()).ifBlank { "—" }
+        val standbyBuffered = if (preloadByStandby && standbyReady) "${standbyPlayer?.bufferedPercentage ?: 0}%" else "—"
+        // 首帧耗时拆两段显示：纯工作(取流→首帧) + 错开等待，如 500ms+1200ms。
+        // 均在首帧回调时定格，不能再用当前时间回减（会一直涨）。
+        val standbyFirstFrame = if (preloadByStandby && standbyWorkCostMs > 0L)
+            "${standbyWorkCostMs}ms+${standbyStaggerCostMs}ms" else "—"
+        val preloadStats = runCatching { preloadVideo?.stats() }.getOrNull()
+        val standbyFetched = preloadStats?.fetchedBytes?.let { "%.1f MB".format(it / 1_048_576f) } ?: "—"
         val standbyStatus = when {
-            standbyJob?.isActive == true -> "取流中"
-            standbyPlayer != null && !standbyReady -> "预热中"
-            standbyReady -> "就绪"
-            else -> "—"
+            preloadByStandby -> when {
+                standbyJob?.isActive == true -> "取流中"
+                standbyPlayer != null && !standbyReady -> "预热中"
+                standbyReady -> "就绪"
+                else -> "—"
+            }
+            else -> when {
+                queueJob?.isActive == true || queuePreparingIndex >= 0 -> "取流中"
+                queuedIndex >= 0 && queuedAppended -> "已入队列"
+                queuedIndex >= 0 -> "已缓存"
+                else -> "—"
+            }
         }
+        val standbyIndexLabel = if (preloadByStandby) standbyIndex
+            else if (queuedIndex >= 0) queuedIndex else queuePreparingIndex
         val cacheLine = buildString {
             if (stats != null) {
                 val all = stats.cacheHits + stats.cacheMisses
@@ -2444,8 +2554,11 @@ class PlayerSession(
         val seamlessSection = DebugSection("连播", listOf(
             DebugRow("双播放器", yes(useDualDecoder), if (useDualDecoder) 1 else 0),
             DebugRow("当前层", if (dualVideoLayers) "第 ${activeSlot + 1} 层" else "单实例"),
-            DebugRow("预载集", if (standbyIndex >= 0) "第 ${standbyIndex + 1} 集" else "—"),
-            DebugRow("预载状态", standbyStatus, if (standbyReady) 1 else if (standbyStatus == "—") 0 else 2),
+            DebugRow("预载方式", if (preloadByStandby) "备用实例" else "playlist 队列"),
+            DebugRow("预载集", if (standbyIndexLabel >= 0) "第 ${standbyIndexLabel + 1} 集" else "—"),
+            DebugRow("预载状态", standbyStatus,
+                if (standbyStatus == "就绪" || standbyStatus == "已入队列" || standbyStatus == "已缓存") 1
+                else if (standbyStatus == "—") 0 else 2),
             DebugRow("预载画质", standbyQualityLabel),
             DebugRow("预载缓冲", standbyBuffered),
             DebugRow("首帧耗时", standbyFirstFrame),
@@ -2737,6 +2850,36 @@ class PlayerSession(
     fun changeFrameMode(mode: VideoFrameMode) {
         frameMode = mode
         library.frameMode = mode
+    }
+
+    /**
+     * 当前会话的画面旋转 effect：0° 返回空列表——不挂任何 effect，走原生零开销路径。
+     * 非 0° 才挂一个 MatrixTransformation，绕画面中心旋转；effect 应用在视频帧层，
+     * 与 resizeMode（画面模式 FIT/ZOOM/FILL）分层，互不干扰。
+     */
+    @OptIn(UnstableApi::class)
+    private fun rotationEffects(): List<Effect> {
+        val degree = screenRotation.degree
+        if (degree == 0) return emptyList()
+        val matrix = Matrix().apply { postRotate(degree.toFloat()) }
+        return listOf(MatrixTransformation { matrix })
+    }
+
+    /** 把当前旋转角度应用到指定播放器；0° 时传空列表等于卸载 effect。 */
+    @OptIn(UnstableApi::class)
+    private fun applyRotation(exo: ExoPlayer?) {
+        if (exo == null) return
+        runCatching { exo.setVideoEffects(rotationEffects()) }
+            .onFailure { PlayerLog.error("应用画面旋转失败：${it::class.java.simpleName}: ${it.message}") }
+    }
+
+    /** 单击旋转图标：会话内 +90° 循环，不写全局设置——退出播放页重进后回到设置默认值。 */
+    @OptIn(UnstableApi::class)
+    fun rotateScreen() {
+        screenRotation = screenRotation.next()
+        // 主备两层同步应用：双播放器切换后角度依旧一致。
+        applyRotation(player)
+        applyRotation(standbyPlayer)
     }
 
     fun remoteAction(key: com.hongguotv.nativeapp.ui.data.RemoteKey): String = when (key) {

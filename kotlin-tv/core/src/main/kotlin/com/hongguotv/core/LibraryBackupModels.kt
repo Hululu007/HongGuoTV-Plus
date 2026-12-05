@@ -7,5 +7,6 @@ data class BackupSettings(val quality: Int=PlaybackQuality.AUTO_HIGH,val speed: 
     val danmakuOpacity: Int=DanmakuPrefs.OPACITY_DEFAULT,val danmakuFont: Int=DanmakuPrefs.FONT_DEFAULT,val danmakuSpeed: Int=DanmakuPrefs.SPEED_DEFAULT,val danmakuRows: Int=DanmakuPrefs.ROWS_DEFAULT,
     val showClock: Boolean=false,
     val startupAutoplay: Boolean=true,
-    val videoInfoMode: Int=0,val showNetworkSpeed: Boolean=false)
+    val videoInfoMode: Int=0,val showNetworkSpeed: Boolean=false,
+    val rotation: VideoRotation=VideoRotation.R0)
 data class BackupData(val favorites: List<Series>,val history: List<BackupProgress>,val watched: Set<String>,val searches: List<RecentSearch>,val settings: BackupSettings,val later: List<Series> = emptyList(),val hidden: Set<String> = emptySet(),val favoriteGroups: Map<String,String> = emptyMap(),val accountState: String? = null)
