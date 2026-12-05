@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "27fe6bccbd157baac0175255e8c62ee4055bce17",
-  "versionCode": 143,
-  "versionName": "0.0.143",
+  "sourceCommit": "a3c69ab07131c3f9fe142ea61cfb61b69ca06cda",
+  "versionCode": 144,
+  "versionName": "0.0.144",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.143",
+  "tag": "hongguotv-bate-v0.0.144",
   "apk": {
-    "name": "HongguoTV-0.0.143.apk",
+    "name": "HongguoTV-0.0.144.apk",
     "size": 6043397,
-    "sha256": "e731eb29863ed83efde24c7724519a683226ace84410fd605d0b1a039c529f74",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.143/HongguoTV-0.0.143.apk"
+    "sha256": "5f32da3231bc2b613a3a2bf41dae8169881700c0dfd587e9349b71445b24fdf6",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.144/HongguoTV-0.0.144.apk"
   },
-  "notes": "【播放与播放器】\n- 播放页体验增强、画面旋转与登录区号自定义"
+  "notes": "【其他功能与问题修复】\n- 修复入场胶囊闪退：painterResource 不支持 <inset> drawable"
 }
