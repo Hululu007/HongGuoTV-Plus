@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "a3c69ab07131c3f9fe142ea61cfb61b69ca06cda",
-  "versionCode": 144,
-  "versionName": "0.0.144",
+  "sourceCommit": "3bace5c5ee1a3c00e77d8d5427f3778703f9e448",
+  "versionCode": 145,
+  "versionName": "0.0.145",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.144",
+  "tag": "hongguotv-bate-v0.0.145",
   "apk": {
-    "name": "HongguoTV-0.0.144.apk",
-    "size": 6043397,
-    "sha256": "5f32da3231bc2b613a3a2bf41dae8169881700c0dfd587e9349b71445b24fdf6",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.144/HongguoTV-0.0.144.apk"
+    "name": "HongguoTV-0.0.145.apk",
+    "size": 5934469,
+    "sha256": "684bb2705674132cb0023cf2d79fda8d16a334a873804c5d41b2ad5f4ff4a264",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.145/HongguoTV-0.0.145.apk"
   },
-  "notes": "【其他功能与问题修复】\n- 修复入场胶囊闪退：painterResource 不支持 <inset> drawable"
+  "notes": "【播放与播放器】\n- 播放页增强：快进缩略图、选集进度、剩余时间、环境光、倍速联动"
 }
