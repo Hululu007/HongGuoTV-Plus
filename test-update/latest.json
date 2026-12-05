@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "f0d14c56e297b36860c461917105079e4ceeb97d",
-  "versionCode": 146,
-  "versionName": "0.0.146",
+  "sourceCommit": "8f91f0ecf072a3bd93028d42f76098e4879b719e",
+  "versionCode": 147,
+  "versionName": "0.0.147",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.146",
+  "tag": "hongguotv-bate-v0.0.147",
   "apk": {
-    "name": "HongguoTV-0.0.146.apk",
+    "name": "HongguoTV-0.0.147.apk",
     "size": 5934469,
-    "sha256": "e7879028f3cda4af089cf6c328163674855d369a747631ddbd6a6e53ccf94d3b",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.146/HongguoTV-0.0.146.apk"
+    "sha256": "2ed8907ac46f73005b05d6bcff1d78afa5372d08e90bd4b2b6da868e78427b37",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.147/HongguoTV-0.0.147.apk"
   },
-  "notes": "【其他功能与问题修复】\n- 修复旋转卡死与弹幕黑块：对齐 N3urda 方案并移除弹幕帧率选项"
+  "notes": "【其他功能与问题修复】\n- 新增弹幕跟随画面旋转选项（默认开启）\n- 修复旋转后画面/弹幕异常并全面对齐 N3urda 弹幕驱动"
 }
