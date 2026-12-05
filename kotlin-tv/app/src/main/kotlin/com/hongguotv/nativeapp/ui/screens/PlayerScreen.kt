@@ -266,7 +266,7 @@ fun PlayerScreen(
         seekPreviewMs = target
         seekPreviewActive = true
         // 给抽帧留余量：首次读 moov + 解码一帧可能到 300ms+，提示多留一会儿缩略图才看得见。
-        hintDuration = 1400L
+        hintDuration = 2200L
         val token = hintToken
         previewScope.launch {
             val frame = withContext(Dispatchers.IO) { session.grabFrame(target) }
@@ -1046,9 +1046,9 @@ fun PlayerScreen(
                     Modifier
                         .fillMaxWidth()
                         .height(d(150))
-                        // 顶部黑幕保证可读性；叠一层极淡环境色（alpha 0.16）呼应当前画面色调。
+                        // 顶部黑幕保证可读性；叠一层环境色呼应当前画面色调。
                         .background(Brush.verticalGradient(listOf(Color(0xE6000000), Color.Transparent)))
-                        .background(Brush.verticalGradient(listOf(ambientGlow.copy(alpha = 0.16f), Color.Transparent))),
+                        .background(Brush.verticalGradient(listOf(ambientGlow.copy(alpha = 0.30f), Color.Transparent))),
                 )
                 Row(
                     Modifier
@@ -1068,8 +1068,8 @@ fun PlayerScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .background(Brush.verticalGradient(0f to Color.Transparent, 0.45f to Color(0x99000000), 1f to Color(0xE6000000)))
-                        // 环境光：叠一层低到不抢字幕的辉光，切集时随 animateColorAsState 缓慢过渡。
-                        .background(Brush.verticalGradient(0.4f to Color.Transparent, 1f to ambientGlow.copy(alpha = 0.20f)))
+                        // 环境光：叠一层辉光呼应画面色调，切集时随 animateColorAsState 缓慢过渡。
+                        .background(Brush.verticalGradient(0.4f to Color.Transparent, 1f to ambientGlow.copy(alpha = 0.38f)))
                         .padding(horizontal = ui.gutter, vertical = d(24)),
                 ) {
                     // 剧名下移到进度栏上方：柱状动画 + 剧名 + 元信息，与进度行收紧成一组。
@@ -1079,7 +1079,9 @@ fun PlayerScreen(
                             Spacer(Modifier.width(d(12)))
                             Text(
                                 session.series.title,
-                                style = MaterialTheme.typography.titleLarge,
+                                // 字号加大到 30.sp：柱状动画高 22dp，原 titleLarge 视觉上比剧名还高，
+                                // 放大后剧名重新成为主视觉，柱子回到「节奏点缀」的定位。
+                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 30.sp, fontWeight = FontWeight.SemiBold),
                                 color = Paper.Pure,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1360,8 +1362,8 @@ fun PlayerScreen(
                         contentDescription = "快进预览画面",
                         modifier = Modifier
                             .padding(d(8))
-                            .width(d(200))
-                            .height(d(112))
+                            .width(d(280))
+                            .height(d(158))
                             .clip(RoundedCornerShape(d(10))),
                         contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                     )
@@ -2629,6 +2631,14 @@ private fun SeekBar(
                             onSeekBy(10_000)
                             true
                         }
+                        // 遥控器切换「已播 / -剩余」：焦点默认落在进度条上，左右键已被快进占用、
+                        // 走不到右侧时间码，所以把切换绑到进度条的确定键。这样连续快进不受影响，
+                        // 用户停在进度条上按一次 OK 即可切换时间显示。
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                            onToggleRemaining()
+                            onInteract()
+                            true
+                        }
                         else -> false
                     }
                 }
@@ -2665,8 +2675,9 @@ private fun SeekBar(
             }
         }
         Spacer(Modifier.width(d(12)))
-        // 时间码：点击已播时长在「已播 / -剩余」间切换。剩余 = 总长 - 已播，向下取整不为负。
-        // 用 clickable 而非 focusable：不占遥控器焦点链，鼠标/触摸点一下即可切，避免干扰方向键快进。
+        // 时间码：在「已播 / -剩余」间切换。剩余 = 总长 - 已播，向下取整不为负。
+        // 触摸/鼠标点这里即可切；遥控器则走进度条的确定键（见上方 onKeyEvent），
+        // 因为左右键被快进占用、焦点走不到这里。时间码本身不占焦点链，避免干扰方向键快进。
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.clickable(interactionSource = null, indication = null, onClick = onToggleRemaining),

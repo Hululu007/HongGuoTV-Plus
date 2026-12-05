@@ -115,6 +115,8 @@ data class DetailState(
     val resumeIndex: Int = 0,
     val resumePosition: Long = 0L,
     val resumeProgress: Float? = null,
+    /** 每集观看进度（集号 -> 0..1），供选集格子显示进度；从本地持久化读取。 */
+    val episodeProgress: Map<Int, Float> = emptyMap(),
     val seasons: List<SeasonEntry> = emptyList(),
 )
 

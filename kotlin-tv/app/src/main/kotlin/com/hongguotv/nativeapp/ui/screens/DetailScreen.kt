@@ -313,6 +313,7 @@ private fun DetailContent(
                     expanded = episodesExpanded == 1,
                     resumeIndex = state.resumeIndex,
                     resumePosition = state.resumePosition,
+                    episodeProgress = state.episodeProgress,
                     seasonLabel = currentSeason?.label,
                     seasons = state.seasons,
                     currentId = series.id,
@@ -642,6 +643,7 @@ private fun EpisodeSection(
     expanded: Boolean,
     resumeIndex: Int,
     resumePosition: Long,
+    episodeProgress: Map<Int, Float>,
     seasonLabel: String?,
     seasons: List<SeasonEntry>,
     currentId: String,
@@ -687,6 +689,7 @@ private fun EpisodeSection(
                             EpisodeCell(
                                 index = index,
                                 current = index == resumeIndex,
+                                progress = episodeProgress[index] ?: 0f,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     val start = if (index == resumeIndex) resumePosition else 0L
@@ -834,7 +837,7 @@ internal fun SectionTitle(title: String, subtitle: String? = null) {
 }
 
 @Composable
-private fun EpisodeCell(index: Int, current: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun EpisodeCell(index: Int, current: Boolean, progress: Float = 0f, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     Box(
@@ -866,6 +869,19 @@ private fun EpisodeCell(index: Int, current: Boolean, modifier: Modifier = Modif
             color = if (focused || current) Paper.Pure else Paper.Secondary,
             fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
         )
+        // 观看进度：底部一条细线标出已看比例（与播放页选集抽屉一致）。
+        // <3% 不画，避免刚点开就挂一个小点；完结(>=99%)画满。
+        if (progress >= 0.03f) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = d(6), vertical = d(3))
+                    .fillMaxWidth(progress.coerceIn(0f, 1f))
+                    .height(d(2))
+                    .clip(RoundedCornerShape(d(99)))
+                    .background(if (focused || current) Gold.Bright else Rouge.Bright.copy(0.8f)),
+            )
+        }
     }
 }
 

@@ -1514,15 +1514,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 从播放器回到详情页时，同步最新进度与收藏状态。 */
     fun refreshDetailResume() {
         val id = _state.value.detail.series?.id ?: return
-        val progress = library.progress(id) ?: return
+        val progress = library.progress(id)
+        val perEpisode = library.episodeProgress(id)
         _state.update { s ->
             val episodes = s.detail.detail?.episodes?.size ?: 0
             s.copy(
                 detail = s.detail.copy(
                     favorite = library.favorite(id),
-                    resumeIndex = progress.episodeIndex.coerceIn(0, (episodes - 1).coerceAtLeast(0)),
-                    resumePosition = progress.position,
-                    resumeProgress = progressOf(progress),
+                    resumeIndex = progress?.episodeIndex?.coerceIn(0, (episodes - 1).coerceAtLeast(0)) ?: s.detail.resumeIndex,
+                    resumePosition = progress?.position ?: s.detail.resumePosition,
+                    resumeProgress = progress?.let { progressOf(it) } ?: s.detail.resumeProgress,
+                    episodeProgress = perEpisode,
                 ),
             )
         }
@@ -1634,6 +1636,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             resumeIndex = resumeIndex,
                             resumePosition = progress?.position ?: 0L,
                             resumeProgress = progress?.let { p -> progressOf(p) },
+                            episodeProgress = library.episodeProgress(series.id),
                         ),
                     )
                 }
@@ -2925,6 +2928,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     favorite = library.favorite(detail.series.id),
                     resumeIndex = index,
                     resumePosition = 0L,
+                    episodeProgress = library.episodeProgress(detail.series.id),
                 ),
             )
         }
@@ -3180,7 +3184,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pm.queryIntentActivities(intent, 0).forEach { info ->
                 val pkg = info.activityInfo.packageName
                 if (pkg == ctx.packageName || pkg in seen) return@forEach
-                val label = info.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrBlank() } ?: return@forEach
+                val label = runCatching { info.loadLabel(pm).toString().trim() }.getOrNull().takeUnless { it.isNullOrBlank() } ?: return@forEach
                 seen += pkg
                 result += label to pkg
             }

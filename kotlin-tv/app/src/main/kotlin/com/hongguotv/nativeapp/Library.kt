@@ -52,6 +52,7 @@ class Library(context: Context) {
     }
 
     private companion object {
+        const val KEY_EPISODE_PROGRESS = "episodeProgress-v1"
         @Volatile private var processPersistence: PersistenceQueues? = null
 
         private fun persistenceFor(context: Context): PersistenceQueues {
@@ -231,8 +232,8 @@ class Library(context: Context) {
     fun unhideAll() { state().unhideAll(); persist("hidden") }
     fun rememberSearch(query: String, type: ContentType) { state().rememberSearch(query, type); persist("searches") }
     fun clearSearches() { state().clearSearches(); persist("searches") }
-    fun removeHistory(id: String) { state().removeHistory(id); persist("progress", "watched") }
-    fun clearHistory() { state().clearHistory(); persist("progress", "watched") }
+    fun removeHistory(id: String) { state().removeHistory(id); persist("progress", "watched"); removeEpisodeProgress(id) }
+    fun clearHistory() { state().clearHistory(); persist("progress", "watched"); clearEpisodeProgress() }
 
     /** 云同步合并后一次性写回，避免逐条上传/下载造成 N 次磁盘提交。 */
     fun replaceFavoritesMerged(rows: List<Series>) {
@@ -318,6 +319,70 @@ class Library(context: Context) {
     var danmakuFollowRotation: Boolean
         get() = prefs.getBoolean("danmakuFollowRotation", true)
         set(value) { prefs.edit().putBoolean("danmakuFollowRotation", value).apply() }
+
+    // ---- 每集观看进度（选集进度环）----------------------------------------------------
+    // 历史库按剧只存一条当前集，无法表达「每集看过多少」。这里用独立 prefs key 存一份
+    // seriesId -> (集号 -> 0..1) 的映射，JSON 编解码，与「按剧一条」的 history 完全解耦，
+    // 也不进 BackupData / 云同步协议。数据量小（一剧几十集），读写都走这一段同步 prefs，
+    // 详情页打开时无需等 library.loadAsync 即可拿到进度。
+    private val episodeProgressMap = java.util.concurrent.ConcurrentHashMap<String, MutableMap<Int, Float>>()
+    private val episodeProgressLoaded = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun loadEpisodeProgress() {
+        if (episodeProgressLoaded.compareAndSet(false, true)) {
+            val raw = prefs.getString(KEY_EPISODE_PROGRESS, null) ?: return
+            runCatching {
+                val root = org.json.JSONObject(raw)
+                root.keys().forEach { sid ->
+                    val obj = root.optJSONObject(sid) ?: return@forEach
+                    val perSeries = HashMap<Int, Float>()
+                    obj.keys().forEach { key ->
+                        key.toIntOrNull()?.let { idx -> obj.optDouble(key).toFloat().coerceIn(0f, 1f).let { perSeries[idx] = it } }
+                    }
+                    if (perSeries.isNotEmpty()) episodeProgressMap[sid] = perSeries
+                }
+            }
+        }
+    }
+
+    private fun persistEpisodeProgress() {
+        val root = org.json.JSONObject()
+        episodeProgressMap.forEach { (sid, perSeries) ->
+            val obj = org.json.JSONObject()
+            perSeries.forEach { (idx, ratio) -> obj.put(idx.toString(), ratio.toDouble()) }
+            root.put(sid, obj)
+        }
+        prefs.edit().putString(KEY_EPISODE_PROGRESS, root.toString()).apply()
+    }
+
+    /** 读取某剧的每集进度快照（集号 -> 0..1）。 */
+    fun episodeProgress(seriesId: String): Map<Int, Float> {
+        loadEpisodeProgress()
+        return episodeProgressMap[seriesId]?.toMap() ?: emptyMap()
+    }
+
+    /** 记录某剧某集的观看进度（0..1）。退出/切集/播完时由 PlayerSession 调用。 */
+    fun saveEpisodeProgress(seriesId: String, index: Int, ratio: Float) {
+        loadEpisodeProgress()
+        val perSeries = episodeProgressMap.getOrPut(seriesId) { HashMap() }
+        perSeries[index] = ratio.coerceIn(0f, 1f)
+        persistEpisodeProgress()
+    }
+
+    /** 删除某剧的全部每集进度（清除观看记录时调用）。 */
+    fun removeEpisodeProgress(seriesId: String) {
+        loadEpisodeProgress()
+        if (episodeProgressMap.remove(seriesId) != null) persistEpisodeProgress()
+    }
+
+    /** 清空全部每集进度（清空观看历史时调用）。 */
+    fun clearEpisodeProgress() {
+        loadEpisodeProgress()
+        if (episodeProgressMap.isNotEmpty()) {
+            episodeProgressMap.clear()
+            persistEpisodeProgress()
+        }
+    }
     /**
      * 自动降低分辨率：检测到长边非 8 倍数对齐的 1080p 档（部分设备会顶部绿屏并卡死）时，
      * 自动降到低分辨率播放。设备本地偏好，默认关闭。

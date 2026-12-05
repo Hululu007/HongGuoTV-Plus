@@ -979,7 +979,6 @@ class PlayerSession(
      * 把解码器初始化回调挂到当前主播放器，记录实际生效的解码器名字与初始化耗时。
      * 主播放器会在重建 / 双解码接管时换实例，所以每次换实例都要重新挂。
      */
-    @OptIn(UnstableApi::class)
     private fun attachDecoderWatch(exo: ExoPlayer) {
         detachDecoderWatch()
         val listener = object : AnalyticsListener {
@@ -1015,7 +1014,6 @@ class PlayerSession(
         decoderWatch = exo to listener
     }
 
-    @OptIn(UnstableApi::class)
     private fun detachDecoderWatch() {
         decoderWatch?.let { (exo, listener) -> runCatching { exo.removeAnalyticsListener(listener) } }
         decoderWatch = null
@@ -2487,7 +2485,6 @@ class PlayerSession(
     }
 
     /** 汇总播放器内部状态成一屏诊断快照；只在「调试模式」下由心跳调用。 */
-    @OptIn(UnstableApi::class)
     private fun refreshDebugInfo() {
         val exo = player
         fun fmt(ms: Long): String {
@@ -2507,8 +2504,8 @@ class PlayerSession(
         // 播放器/取流细节：只在调试模式读取，正常观看不参与。
         val vf = exo?.videoFormat
         val af = exo?.audioFormat
-        val videoCodec = vf?.codecs?.ifBlank { vf?.sampleMimeType } ?: "—"
-        val audioCodec = af?.codecs?.ifBlank { af?.sampleMimeType } ?: "—"
+        val videoCodec = vf?.codecs?.ifBlank { vf.sampleMimeType } ?: "—"
+        val audioCodec = af?.codecs?.ifBlank { af.sampleMimeType } ?: "—"
         val dropped = if (exo != null) droppedVideoFrames else -1L
         // 解码器诊断：名字来自 Media3 初始化回调（真正在跑的那颗），不是从设置推断。
         val videoDecoder = videoDecoderName.ifBlank { "—" }
@@ -2602,7 +2599,7 @@ class PlayerSession(
         // 两种模式都填同一组行，不再出现「只有队列一行」的空面板。
         val preloadByStandby = useDualDecoder
         val preloadVideo = if (preloadByStandby) standbyRemote else queuedStream?.video
-        val standbyUrl = if (preloadVideo != null) maskUrl(preloadVideo.info?.url) else "—"
+        val standbyUrl = if (preloadVideo != null) maskUrl(preloadVideo.info.url) else "—"
         val standbyQualityLabel = (if (preloadByStandby) standbyQuality else queuedStream?.quality.orEmpty()).ifBlank { "—" }
         val standbyBuffered = if (preloadByStandby && standbyReady) "${standbyPlayer?.bufferedPercentage ?: 0}%" else "—"
         // 首帧耗时拆两段显示：纯工作(取流→首帧) + 错开等待，如 500ms+1200ms。
@@ -2815,19 +2812,40 @@ class PlayerSession(
      * 必须在 IO 线程调用。切集期间 [remote] 可能正在替换，用局部快照避免竞态。
      */
     fun grabFrame(timeMs: Long): Bitmap? {
-        val video = remote ?: return null
+        val video = remote
+        if (video == null) {
+            runCatching { PlaybackDiagnostics.event("SEEK_FRAME", "抽帧失败：无远程流", mapOf("atMs" to timeMs)) }
+            return null
+        }
+        val source = mediaDataSourceFor(video)
+        if (source == null) {
+            runCatching { PlaybackDiagnostics.event("SEEK_FRAME", "抽帧失败：流大小未知", mapOf("atMs" to timeMs, "total" to video.total)) }
+            return null
+        }
         val retriever = MediaMetadataRetriever()
-        return try {
-            val source = mediaDataSourceFor(video) ?: return null
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        val result = try {
             retriever.setDataSource(source)
             val us = (timeMs.coerceAtLeast(0L)) * 1000L
             // OPTION_CLOSEST_SYNC：取最接近的关键帧，比精确帧快得多，缩略图足够用。
             retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         } catch (t: Throwable) {
+            runCatching {
+                PlaybackDiagnostics.event("SEEK_FRAME", "抽帧异常", mapOf("atMs" to timeMs, "error" to (t.message ?: t.javaClass.simpleName)))
+            }
             null
         } finally {
             runCatching { retriever.release() }
         }
+        val cost = android.os.SystemClock.elapsedRealtime() - startedAt
+        runCatching {
+            PlaybackDiagnostics.event(
+                "SEEK_FRAME",
+                if (result != null) "抽帧成功" else "抽帧返回空帧",
+                mapOf("atMs" to timeMs, "costMs" to cost, "w" to (result?.width ?: 0), "h" to (result?.height ?: 0)),
+            )
+        }
+        return result
     }
 
     /**
@@ -2977,9 +2995,11 @@ class PlayerSession(
 
     fun selectEpisode(target: Int) {
         if (target != index) {
-            // 切走前先把当前集进度记入会话表，避免心跳还没到就切集导致进度环缺一格。
+            // 切走前先把当前集进度记入会话表并落盘，避免心跳还没到就切集导致进度环缺一格。
             if (duration > 0L && position > 0L) {
-                episodeProgress[index] = (position.toFloat() / duration).coerceIn(0f, 1f)
+                val ratio = (position.toFloat() / duration).coerceIn(0f, 1f)
+                episodeProgress[index] = ratio
+                runCatching { library.saveEpisodeProgress(series.id, index, ratio) }
             }
             nonAlignedDowngraded = false
             prepare(target, 0L)
@@ -3146,9 +3166,12 @@ class PlayerSession(
     fun save(completed: Boolean, report: Boolean = false) {
         if (episodes.isEmpty()) return
         if (position <= 0 && !completed) return
-        // 会话内每集进度：供选集抽屉的进度环显示。completed 记满，历史库那条仍按原逻辑落盘。
+        // 每集进度：会话内 Map 供本次选集抽屉即时显示；同时落盘到本地，退出再进、详情页选集
+        // 也能看到。completed 记满，历史库那条「按剧一条」仍按原逻辑落盘，两者互不干扰。
         if (duration > 0L) {
-            episodeProgress[index] = if (completed) 1f else (position.toFloat() / duration).coerceIn(0f, 1f)
+            val ratio = if (completed) 1f else (position.toFloat() / duration).coerceIn(0f, 1f)
+            episodeProgress[index] = ratio
+            runCatching { library.saveEpisodeProgress(series.id, index, ratio) }
         }
         val progress = com.hongguotv.core.BackupProgress(
             series = series,
