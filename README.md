@@ -8,7 +8,7 @@
 
 **红果TV，不止于红果**　｜　小体积，大容量
 
-<sub>原生 Kotlin · Jetpack Compose · Media3 / ExoPlayer · QuickJS　｜　单包约 5 MB</sub>
+<sub>原生 Kotlin · Jetpack Compose · Media3 / ExoPlayer · QuickJS　｜　单包约 6 MB</sub>
 
  
 
