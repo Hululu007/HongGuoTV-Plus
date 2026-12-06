@@ -1018,14 +1018,15 @@ fun PlayerScreen(
                 ) {
                     // 剧名下移到进度栏上方：柱状动画 + 剧名 + 元信息，与进度行收紧成一组。
                     Column {
-                        // 基线对齐：Text 的 bounds 底含 descent 留白，可见笔画底在 baseline 上；
-                        // 用 Bottom 会让光柱底贴到 bounds 底、看起来比字底低一截。改用 alignByBaseline
-                        // 让光柱底与文字基线重合，才是真正的「底和底对齐」。
+                        // 「底和底对齐」= 光柱底边贴住剧名可见笔画底（即文字基线）。
+                        // Text 自带 FirstBaseline，可直接 alignByBaseline；但 PlayingBars 是普通 Row、
+                        // 没有基线，对它用 alignByBaseline 会取不到基线值导致光柱错位（跑到字的上方）。
+                        // 改用 alignBy { it.measuredHeight } 把光柱底边显式登记为对齐线，与文字基线对齐。
                         Row {
                             PlayingBars(
                                 playing = session.playing,
                                 speed = session.speed,
-                                modifier = Modifier.alignByBaseline(),
+                                modifier = Modifier.alignBy { it.measuredHeight },
                             )
                             Spacer(Modifier.width(d(12)))
                             Text(
@@ -1560,8 +1561,8 @@ private fun PlayingBars(playing: Boolean, speed: Float = 1f, modifier: Modifier 
         frozen.value = if (!playing) live.map { it.value } else null
     }
     val heights = frozen.value ?: live.map { it.value }
-    // 光柱比剧名（24.sp）略矮；modifier 由外层传入 alignByBaseline，
-    // 让光柱底部与文字基线重合（而非 Text bounds 底部）。
+    // 光柱比剧名（24.sp）略矮；modifier 由外层传入 alignBy { it.measuredHeight }，
+    // 把光柱底边作为对齐线，与文字基线重合（而非 Text bounds 底部）。
     Row(
         modifier.height(d(18)),
         verticalAlignment = Alignment.Bottom,
