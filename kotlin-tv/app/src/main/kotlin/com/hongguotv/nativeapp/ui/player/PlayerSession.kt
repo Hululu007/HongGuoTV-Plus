@@ -434,7 +434,7 @@ class PlayerSession(
     /** 当前主播放器最后一帧即将渲染的时刻（elapsedRealtime）；0 表示尚未收到任何帧。 */
     @Volatile private var lastVideoFrameAtMs = 0L
     /** 已经挂在播放器上的帧元数据监听器，换实例时随 decoderWatch 一起摘除。 */
-    private var frameStallListener: androidx.media3.common.Player.VideoFrameMetadataListener? = null
+    private var frameStallListener: androidx.media3.exoplayer.video.VideoFrameMetadataListener? = null
     /** 连续判定停滞的心跳次数：避免偶发抖动误伤，需连续多次才触发自愈。 */
     private var frameStallHits = 0
     /** 本轮停滞是否已做过一次 seek 自愈；true 时再次停滞将降级重建而非反复 seek。 */
@@ -1018,7 +1018,7 @@ class PlayerSession(
         // 画面停滞看门狗：每帧只打一个时间戳，不分配任何对象、不打日志。
         // 挂在 attachDecoderWatch 里的好处：主播放器重建、双解码接管（attachDecoderWatch(standby)）
         // 都会重新调用本函数，监听器自动跟随当前生效实例，绝不会留在废弃 player 上。
-        val frameListener = androidx.media3.common.Player.VideoFrameMetadataListener {
+        val frameListener = androidx.media3.exoplayer.video.VideoFrameMetadataListener {
             _, _, _, _ -> lastVideoFrameAtMs = SystemClock.elapsedRealtime()
         }
         runCatching { exo.setVideoFrameMetadataListener(frameListener) }
@@ -1029,8 +1029,8 @@ class PlayerSession(
     private fun detachDecoderWatch() {
         decoderWatch?.let { (exo, listener) -> runCatching { exo.removeAnalyticsListener(listener) } }
         // 帧监听是挂在具体 player 实例上的，必须先按旧实例摘除再清空引用。
-        if (frameStallListener != null) {
-            decoderWatch?.first?.let { exo -> runCatching { exo.setVideoFrameMetadataListener(null) } }
+        frameStallListener?.let { listener ->
+            decoderWatch?.first?.let { exo -> runCatching { exo.clearVideoFrameMetadataListener(listener) } }
         }
         frameStallListener = null
         decoderWatch = null
