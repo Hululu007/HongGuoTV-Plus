@@ -221,7 +221,8 @@ data class SettingsSnapshot(
     val danmakuColor: Int = 0,
     val blockedWords: List<String> = emptyList(),
     // ---- 播放增强 ----
-    val startupAutoplay: Boolean = false,
+    /** 启动落地目标：内置 tab 名 / RECOMMEND / SEARCH / CAST / shortcut:<id>。 */
+    val startupTarget: String = "HOME",
     val seamlessPlayback: Boolean = false,
     /** 自动降低分辨率：非 8 对齐的 1080p 档自动降到低分辨率，默认关闭。 */
     val autoDowngradeNonAligned: Boolean = false,

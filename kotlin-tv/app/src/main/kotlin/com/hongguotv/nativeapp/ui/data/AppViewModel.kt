@@ -320,10 +320,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             onReady = {
                 _state.update { it.copy(booted = true, bootError = null, scriptSetup = ScriptSetupState()) }
                 refreshLibraryState()
-                // 启动自动播放开启时 feed 绝对优先：门控阶段不预加载首页，
+                // 启动页为「推荐放映」时 feed 绝对优先：门控阶段不预加载首页，
                 // 让 feed 独占首屏的脚本运行时与网络。首页数据推迟到起播后/放行到首页时，
-                // 由 setHomeVisible 触发加载。开关关闭时保持原行为（缓存顶首屏、网络后补）。
-                if (!extras.startupAutoplay) loadHome(deferNetwork = true)
+                // 由 setHomeVisible 触发加载。其它启动页保持原行为（缓存顶首屏、网络后补）。
+                if (extras.startupTarget != com.hongguotv.nativeapp.PlaybackExtras.STARTUP_RECOMMEND) loadHome(deferNetwork = true)
                 restoreAccount()
                 bootstrapPreferences()
                 // 接口探针会并发发起多次脚本调用；延后到首屏渲染完成后再跑，首屏阶段只留首页那一个 runtime。
@@ -3232,7 +3232,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         danmakuFollowRotation = library.danmakuFollowRotation,
         danmakuColor = extras.danmakuColorMode,
         blockedWords = extras.blockedWords.sorted(),
-        startupAutoplay = extras.startupAutoplay,
+        startupTarget = extras.startupTarget,
         seamlessPlayback = extras.seamlessPlayback,
         autoDowngradeNonAligned = library.autoDowngradeNonAligned,
         seekStepSeconds = extras.seekStepSeconds,
@@ -3449,9 +3449,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- 播放增强 ----
 
-    fun setStartupAutoplay(value: Boolean) {
-        extras.startupAutoplay = value
-        toast(if (value) "下次启动直接播放信息流推荐" else "已关闭启动自动播放")
+    fun setStartupTarget(value: String) {
+        extras.startupTarget = value
+        toast("启动页面 · ${startupTargetLabel(value)}")
+    }
+
+    /** 启动页选项的显示文案；外部应用目标从其快捷方式标签取。 */
+    fun startupTargetLabel(target: String): String = when {
+        target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_RECOMMEND -> "推荐放映"
+        target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_SEARCH -> "搜索"
+        target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_CAST -> "投播"
+        target.startsWith(com.hongguotv.nativeapp.PlaybackExtras.STARTUP_SHORTCUT_PREFIX) -> {
+            val id = target.removePrefix(com.hongguotv.nativeapp.PlaybackExtras.STARTUP_SHORTCUT_PREFIX)
+            navLayout.value.shortcuts.firstOrNull { it.id == id }?.label ?: "已移除的应用"
+        }
+        else -> com.hongguotv.nativeapp.ui.nav.Tab.entries.firstOrNull { it.name == target }?.label ?: "首页"
     }
 
     fun setSeamlessPlayback(value: Boolean) {
@@ -3498,7 +3510,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun consumeStartupRecommendations(): List<Series> = withContext(Dispatchers.IO) {
         if (startupConsumed) return@withContext emptyList()
-        if (!extras.startupAutoplay) {
+        if (extras.startupTarget != com.hongguotv.nativeapp.PlaybackExtras.STARTUP_RECOMMEND) {
             startupConsumed = true
             return@withContext emptyList()
         }

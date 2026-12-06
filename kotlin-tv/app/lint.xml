@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- Media3 的 @UnstableApi 标记广泛存在于播放器 API（PlayerScreen/PlayerSession 等），
+         项目整体接受该实验性 API，按官方文档用全局 opt-in 配置，避免每个调用点逐个标注。
+         参考：https://developer.android.com/guide/topics/media/media3 -->
+    <issue id="UnsafeOptInUsageError">
+        <option name="opt-in" value="androidx.media3.common.util.UnstableApi" />
+    </issue>
+</lint>

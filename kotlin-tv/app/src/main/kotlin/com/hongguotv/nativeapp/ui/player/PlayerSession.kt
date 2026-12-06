@@ -5,6 +5,9 @@ import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -204,7 +207,7 @@ class PlayerSession(
         private set
 
     /**
-     * 跨 0° 边界旋转时的播放器重建待办（对齐 N3urda 的 recreateView）：
+     * 跨 0° 边界旋转时的播放器重建待办：
      * 0° 用 SurfaceView、非 0° 用 TextureView，两者不能热切，必须 release 旧 player、
      * 重建 view 后再建新 player 并 seek 回原进度。这里暂存恢复所需的进度/播放状态，
      * 由 [attachPlayerView] 在新 view 挂载后消费。非 0° 之间切换只改角度，不触发。
@@ -497,6 +500,28 @@ class PlayerSession(
     private var lastSavedAt = 0L
     private var lastDiagnosticPositionAt = 0L
     private val retiredRemotes = mutableListOf<RemoteVideo>()
+
+    // ------------------------------------------------------------ 会话级音频焦点
+    /**
+     * 焦点由整个播放会话统一持有，不跟随播放器实例切换。
+     *
+     * 根因：无感连播每次接管都会 release 旧主播放器，而 ExoPlayer.release() 会 abandon 焦点；
+     * 新接管的实例是备用播放器（handleAudioFocus=false，从不 request），于是 Android 12+
+     * 下 app 处于「用 USAGE_MEDIA 出声却不持有焦点」的状态，被系统 fade/mute 且无监听器恢复，
+     * 表现就是播几集后没声音、重新进入才恢复。若改成让播放器各自 setAudioAttributes(true)，
+     * 双播放器下反而会在旧实例 release 时丢焦点，正是官方不建议的做法。
+     *
+     * 因此这里会话开始 request 一次、结束 abandon 一次，中间所有实例切换都不碰焦点。
+     */
+    private val audioManager: AudioManager? =
+        runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var audioFocusHeld = false
+    /** 仅当因焦点丢失而暂停时才置位，避免焦点回来覆盖用户此前的手动暂停。 */
+    private var resumeOnAudioFocusGain = false
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        onAudioFocusChanged(focusChange)
+    }
 
     // ------------------------------------------------------------ 双播放器状态
 
@@ -941,9 +966,94 @@ class PlayerSession(
         ))
         if (buildPlayer()) {
             runCatching { context.registerComponentCallbacks(memoryCallback) }
+            // 会话级申请音频焦点：整个播放期间持有，切换播放器实例不释放。
+            requestAudioFocus()
             // 续播位置必须带进第一次 prepare：之前固定从 0 开始，
             // 用户从详情页「继续观看」进来也是从头播，看起来就像进度没保存。
             prepare(index, initialPositionMs.coerceAtLeast(0L))
+        }
+    }
+
+    /** 所有播放器实例共用的音频属性：媒体用途 + 电影内容类型，焦点交给会话级统一管理。 */
+    private fun mediaAudioAttributes(): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .build()
+
+    /**
+     * 会话开始申请一次焦点。焦点归整个会话所有，与具体哪个 ExoPlayer 实例在播无关。
+     * Android 12+ 用 AudioFocusRequest，低版本走已废弃的 requestAudioFocus；
+     * 请求失败也照常播放（只是失去系统级焦点保护），不阻断用户看剧。
+     */
+    private fun requestAudioFocus() {
+        val manager = audioManager ?: return
+        if (audioFocusHeld) return
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(audioFocusListener)
+                .build()
+            audioFocusRequest = request
+            runCatching { manager.requestAudioFocus(request) }
+                .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                manager.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN,
+                )
+            }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        }
+        audioFocusHeld = granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        PlayerLog.info("requestAudioFocus granted=$audioFocusHeld api=${Build.VERSION.SDK_INT}")
+    }
+
+    /** 会话结束放弃焦点；未持有则不重复 abandon。 */
+    private fun abandonAudioFocus() {
+        val manager = audioManager ?: return
+        if (!audioFocusHeld) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { request ->
+                runCatching { manager.abandonAudioFocusRequest(request) }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { manager.abandonAudioFocus(audioFocusListener) }
+        }
+        audioFocusRequest = null
+        audioFocusHeld = false
+        resumeOnAudioFocusGain = false
+    }
+
+    /**
+     * 焦点变化处理：永久丢失/短暂丢失暂停并标记，可 duck 保持播放，重新获得时续播。
+     * 恢复播放前检查 released 与标记，避免覆盖用户手动暂停或已退出会话。
+     */
+    private fun onAudioFocusChanged(focusChange: Int) {
+        if (released) return
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (resumeOnAudioFocusGain) {
+                    resumeOnAudioFocusGain = false
+                    if (player?.isPlaying != true) runCatching { player?.play() }
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (player?.isPlaying == true) {
+                    resumeOnAudioFocusGain = true
+                    runCatching { player?.pause() }
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                // 短暂让路（如通知音）：保持播放，由系统混音，不暂停以避免画面一顿。
+            }
         }
     }
 
@@ -957,6 +1067,10 @@ class PlayerSession(
                 .setBandwidthMeter(bandwidthMeter)
                 .build()
             created = exo
+            // 与备用实例统一音频属性：所有实例都不各自申请焦点（handleAudioFocus=false），
+            // 焦点由会话级 AudioFocusRequest 统一持有，切换播放器实例不会丢焦点。
+            // 主实例此前没设这个，默认也是 USAGE_MEDIA 但 contentType=UNKNOWN，和备用实例不一致。
+            exo.setAudioAttributes(mediaAudioAttributes(), false)
             exo.setHandleAudioBecomingNoisy(true)
             exo.playWhenReady = true
             applyPlaylistPolicy(exo)
@@ -1341,8 +1455,7 @@ class PlayerSession(
         PlaybackDiagnostics.event("SURFACE_ATTACH", "slot=$slot view=${view.javaClass.simpleName}", mapOf("episodeIndex" to index))
         playerViews[slot] = view
         // 跨 0° 边界旋转后：新 view 已挂载（TextureView/SurfaceView 已切成正确类型），
-        // 此时才重建 player、绑到新 view、取流并 seek 回原进度——与 N3urda 的
-        // playEpisode(recreateView=true) 同款时序：先有正确的 view，再建 player。
+        // 此时才重建 player、绑到新 view、取流并 seek 回原进度——先有正确的 view，再建 player。
         // 只在 active 层的 factory 消费一次，避免双 view 各触发一次重建。
         if (slot == activeSlot && pendingRotationRebuild != null && player == null) {
             val pending = pendingRotationRebuild!!
@@ -1960,15 +2073,9 @@ class PlayerSession(
         // setMediaSource()/prepare() 在实例已不可用时抛 IllegalStateException——
         // 这些异常会直接冒到主线程变成闪退。原来 try 只包住了 build()，恰恰把最危险的几行留在了外面。
         try {
-            // 备用实例不申请音频焦点：主实例一直持有，接管时也不需要重新走一遍焦点协商，
-            // 否则某些设备上会出现「画面接上了、声音没要回来」。
-            secondary.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                    .build(),
-                false,
-            )
+            // 所有实例都不各自申请焦点：焦点由会话级 AudioFocusRequest 统一持有，
+            // 实例接管时不重新协商，避免「画面接上了、声音没要回来」。
+            secondary.setAudioAttributes(mediaAudioAttributes(), false)
             secondary.volume = 0f
             secondary.playWhenReady = false
             // 备用实例固定绑定到 inactive 层（物理移出屏幕），在其中渲染首帧。
@@ -2330,7 +2437,7 @@ class PlayerSession(
             danmakuKey = ""
         }
         danmakuView = view
-        // 页面级激活驱动（对齐上游 foreground）：只在这里开 tick，旋转/切集都不碰。
+        // 页面级激活驱动：只在这里开 tick，旋转/切集都不碰。
         view.activate(true)
         applyDanmakuPrefs()
         view.setBlockedFilter { extras.blocks(it) }
@@ -2430,8 +2537,7 @@ class PlayerSession(
             runCatching { view.unbind() }
             return
         }
-        // 有些片源（HLS / 直播切片）拿不到时长，duration 一直是 0。
-        // 原来这一条直接 return，整集弹幕永远不启动——这就是「时有时无」里最隐蔽的一类。
+        // 有些片源（HLS / 直播切片）拿不到时长，duration 一直是 0；
         // 给一个足够长的兜底时长，让弹幕先跑起来。
         val span = if (duration > 0L) duration else UNKNOWN_DURATION_MS
         val key = "$currentEpisodeId@$span"
@@ -2441,8 +2547,8 @@ class PlayerSession(
         val loader = DanmakuLoader(danmakuSource, series.id, currentEpisodeId, span)
         danmakuLoader = loader
         danmakuKey = key
-        // 时钟与播放态都读 player 实时值（非 UI 的 400ms 快照）：旋转重建后 player 字段
-        // 自动指向新实例，播放态每帧实时读，不依赖任何快照或外部事件——对齐上游。
+        // 时钟与播放态都读 player 实时值：旋转重建后 player 字段自动指向新实例，
+        // 不依赖 UI 快照或外部事件同步。
         view.bind(
             loader,
             { runCatching { player?.currentPosition }.getOrNull()?.coerceAtLeast(0L) ?: position },
@@ -2821,6 +2927,8 @@ class PlayerSession(
 
     fun togglePlay() {
         val exo = player ?: return
+        // 用户主动切换播放态：取消「焦点回来自动续播」的挂起意图。
+        resumeOnAudioFocusGain = false
         if (error != null) {
             prepare(index, position)
             return
@@ -2833,10 +2941,14 @@ class PlayerSession(
     }
 
     fun play() {
+        // 用户主动恢复播放：取消「焦点回来自动续播」的挂起意图。
+        resumeOnAudioFocusGain = false
         player?.play()
     }
 
     fun pause() {
+        // 用户主动暂停：焦点回来就不该再自动续播。
+        resumeOnAudioFocusGain = false
         player?.pause()
     }
 
@@ -3064,7 +3176,7 @@ class PlayerSession(
     /**
      * 旋转图标单击：0→90→180→270→0（会话内，不写全局设置；退出重进回到设置默认值）。
      *
-     * 对齐 N3urda：只有跨 0° 边界（0°↔非0°，usesTexture 变化）才需要重建 surface——
+     * 只有跨 0° 边界（0°↔非0°，usesTexture 变化）才需要重建 surface——
      * 0° 用 SurfaceView、非 0° 用 TextureView，ExoPlayer 不能在这两种 surface 间热切，
      * 否则 TV 上解码器/surface 回调竞态会卡死。跨边界时先保存进度、干净释放旧 player，
      * 再让 Compose 重建 view（key 随 needsTexture 变化），新 view 挂载后由
@@ -3080,11 +3192,9 @@ class PlayerSession(
             val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
             val wasPlaying = playing
             pendingRotationRebuild = Triple(index, resumeAt.coerceAtLeast(0L), wasPlaying)
-            // 对齐 N3urda：旋转重建播放器时【不停弹幕】。它的弹幕每帧直接读 player()?.currentPosition，
-            // 播放器重建后自动跟上，没有 bind/unbind/playbackActive 状态机。我们的弹幕时钟闭包同样读
-            // player?.currentPosition ?: position，旋转期间 player=null 会回退到 position（已设为 resumeAt），
-            // 新 player READY 后自动读实时值；startDanmaku 因 loader/key 未变会去重 return，保持原绑定。
-            // 此前这里 stopDanmaku() 人为制造「停→重启」时序黑洞，是旋转后弹幕消失的架构根因——删除。
+            // 旋转重建播放器时不停弹幕：时钟闭包读 player?.currentPosition ?: position，
+            // 重建期间 player=null 回退到 position（已设为 resumeAt），新 player READY 后
+            // 自动读实时值；startDanmaku 因 loader/key 未变会去重 return，保持原绑定。
             // 先让两层 view 脱离旧 player，再停/清/释放，避免 release 后 surface 回调打到已废弃实例。
             // 旧实例由 owner 身份守卫（各回调都检查 owner === player），不会串到新实例。
             playerViews.forEach { view -> runCatching { view?.player = null } }
@@ -3181,6 +3291,8 @@ class PlayerSession(
         ))
         saveLeavingEpisode()
         released = true
+        // 会话结束放弃音频焦点，避免退出后仍占用焦点影响其它 app。
+        abandonAudioFocus()
         // 退出会话时先静音、摘掉监听并主动断开当前视频流。
         // ExoPlayer 的加载线程很可能正阻塞在网络读取上，player.release() 会等它退出，
         // 最坏要等到 socket 读超时才返回；这段时间全在主线程上，表现就是

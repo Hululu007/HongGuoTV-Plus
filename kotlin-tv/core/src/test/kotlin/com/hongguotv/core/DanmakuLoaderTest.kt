@@ -189,4 +189,16 @@ class DanmakuLoaderTest {
         loader.loadUpTo(0)
         assertEquals(2, loader.buffered)
     }
+
+    @Test fun loadGenerationGrowsWhenNewCommentsArrive() {
+        // 回归：渲染层用 loadGeneration 而非 buffered 判断重排。缓冲触顶时净条数会不变，
+        // 但只要真的有新弹幕入库，代数必须继续增长，否则新弹幕永远触发不了重排。
+        val (loader, _) = loader(180_000) { start -> window(start, start + 30_000, listOf("弹幕$start")) }
+        assertEquals(0L, loader.loadGeneration)
+        loader.loadUpTo(0)
+        assertEquals("每批新弹幕都应让代数增长", 3L, loader.loadGeneration)
+        // 同一批窗口重复加载（全部被 seen 去重）不应虚增代数。
+        loader.loadUpTo(0)
+        assertEquals("重复数据不应虚增代数", 3L, loader.loadGeneration)
+    }
 }

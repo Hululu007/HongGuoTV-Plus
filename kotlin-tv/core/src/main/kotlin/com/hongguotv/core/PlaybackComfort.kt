@@ -15,7 +15,7 @@ enum class VideoRotation(val label: String, val degree: Int) {
         /** 单击循环：0→90→180→270→0。 */
         fun VideoRotation.next()=entries[(ordinal + 1) % entries.size]
 
-        /** 对齐 N3urda：非 0° 旋转必须走 TextureView（SurfaceView 的 View.rotation 在部分系统上不可靠）。 */
+        /** 非 0° 旋转必须走 TextureView（SurfaceView 的 View.rotation 在部分系统上不可靠）。 */
         fun usesTexture(rotation: VideoRotation)=rotation.degree != 0
 
         /**

@@ -78,18 +78,33 @@ fun HongguoApp(vm: AppViewModel) {
         navEntries.filterIsInstance<com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut>()
             .associate { it.id to FocusRequester() }
     }
-    var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
+    // 冷启动落地目标：五个内置 tab（Tab.name）/ 推荐放映 / 搜索 / 投播 / 外部应用（shortcut:<id>）。
+    // 一次性读入并固定：旋转/重组不再重判，改设置在下次冷启动生效。
+    val startupTarget = remember { vm.extras.startupTarget }
+    val startupIsRecommend = startupTarget == PlaybackExtras.STARTUP_RECOMMEND
+    var tab by rememberSaveable {
+        mutableStateOf(Tab.entries.firstOrNull { it.name == startupTarget && it.inTopBar } ?: Tab.HOME)
+    }
     val topBarAnchored = tab == Tab.ACCOUNT || navEntries.any { entry ->
         entry is com.hongguotv.nativeapp.ui.nav.NavEntry.Builtin && entry.tab == tab
     }
-    var route by remember { mutableStateOf<Route>(Route.Main) }
-    // 启动门控：开关开启时，feed 就绪前显示启动态而不是首页——满足「打开就播 feed、不闪首页」。
-    // feed 拿到后直接进播放器；失败/关闭则放行到首页。一次开机只判定一次，返回首页不会重播。
-    var startupGate by remember { mutableStateOf(vm.extras.startupAutoplay) }
-    // 启动返回保护：开启启动播放的这次开机，第一次按返回只回首页、不退出 app。
+    // 搜索/投播作为启动页时直接落在对应路由；外部应用目标仍停 Main（页面在首页，跳转走 startActivity）。
+    var route by remember {
+        mutableStateOf<Route>(
+            when (startupTarget) {
+                PlaybackExtras.STARTUP_SEARCH -> Route.Search
+                PlaybackExtras.STARTUP_CAST -> Route.Cast
+                else -> Route.Main
+            }
+        )
+    }
+    // 启动门控：仅「推荐放映」目标需要——feed 就绪前显示启动态而不是首页——满足「打开就播 feed、不闪首页」。
+    // feed 拿到后直接进播放器；失败则放行到首页。一次开机只判定一次，返回首页不会重播。
+    var startupGate by remember { mutableStateOf(startupIsRecommend) }
+    // 启动返回保护：推荐放映这次开机，第一次按返回只回首页、不退出 app。
     // 覆盖三个阶段：门控期间（feed 加载中）、启动播放器、feed 为空已放行。
     // 用掉后置 false，之后在首页按返回才正常退出，符合标准返回栈。
-    var startupBackGuard by remember { mutableStateOf(vm.extras.startupAutoplay) }
+    var startupBackGuard by remember { mutableStateOf(startupIsRecommend) }
     // 焦点是否在顶栏：内容区按返回先把光标钉回导航栏（不切页、不退出），
     // 已在导航栏再按返回才回首页/退出。由 TopBar 的 onFocusChanged 实时上报。
     var navFocused by remember { mutableStateOf(true) }
@@ -202,6 +217,20 @@ fun HongguoApp(vm: AppViewModel) {
         }
     }
 
+    // 启动页=外部应用：脚本就绪后拉起一次。navEntries 此时已含用户配置的快捷方式。
+    // 目标被移除给提示；未安装/打不开由 vm.launchShortcut 内部兜底 toast，本 app 始终停在首页不黑屏。
+    var startupShortcutFired by remember { mutableStateOf(false) }
+    LaunchedEffect(state.booted, startupTarget) {
+        if (!state.booted || startupShortcutFired) return@LaunchedEffect
+        if (!startupTarget.startsWith(PlaybackExtras.STARTUP_SHORTCUT_PREFIX)) return@LaunchedEffect
+        startupShortcutFired = true
+        val id = startupTarget.removePrefix(PlaybackExtras.STARTUP_SHORTCUT_PREFIX)
+        val entry = navEntries.filterIsInstance<com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut>()
+            .firstOrNull { it.id == id && it.enabled }
+        if (entry != null) vm.launchShortcut(entry.packageName, entry.label)
+        else vm.toast("启动应用已移除，已回到首页")
+    }
+
     // 定时关闭·退出应用：到点在顶层落到 Activity，彻底退出回桌面。
     // 暂停动作由 PlayerRoute 单独收集，避免顶层拿不到播放器会话。
     LaunchedEffect(Unit) {
@@ -236,7 +265,7 @@ fun HongguoApp(vm: AppViewModel) {
     // 用户在 feed 加载期间按了返回（startupBackGuard 已消费）：不再跳播放器，放行首页。
     LaunchedEffect(state.booted, route) {
         if (!state.booted) return@LaunchedEffect
-        if (!vm.extras.startupAutoplay) {
+        if (!startupIsRecommend) {
             startupGate = false
             startupBackGuard = false
             return@LaunchedEffect

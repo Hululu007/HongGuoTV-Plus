@@ -35,6 +35,6 @@ fun hongguoTypography(scale: Float): Typography {
         bodySmall = style(12f, FontWeight.Normal, 0.25f, 1.5f),
         labelLarge = style(14f, FontWeight.SemiBold, 0.6f, 1.2f),
         labelMedium = style(12f, FontWeight.Medium, 0.8f, 1.2f),
-        labelSmall = style(11f, FontWeight.Medium, 1.0f, 1.2f),
+        labelSmall = style(12f, FontWeight.Medium, 1.0f, 1.2f),
     )
 }

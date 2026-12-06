@@ -19,7 +19,7 @@ android {
     defaultConfig {
         applicationId = System.getenv("HONGGUOTV_APPLICATION_ID") ?: "com.x.hongguotv"
         manifestPlaceholders["appLabel"] = System.getenv("HONGGUOTV_APP_LABEL") ?: "红果TV"
-        minSdk = 26
+        minSdk = 23 // Android 6.0；API 26+ 的 API 已通过 Desugaring + 版本判断兼容
         // targetSdk 34：兼容 Play 2024 起的最低要求。本项目没有 Service/通知，
         // 主要适配点是 Scoped Storage（备份目录已迁到应用专属存储）与导出组件声明。
         targetSdk = 34

@@ -9,7 +9,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        minSdk = 26
+        minSdk = 23 // Android 6.0；与 app 模块保持一致
         consumerProguardFiles("consumer-rules.pro")
     }
 

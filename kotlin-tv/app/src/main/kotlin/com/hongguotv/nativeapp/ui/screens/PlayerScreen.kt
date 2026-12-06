@@ -577,15 +577,15 @@ fun PlayerScreen(
         // 不用 alpha / z-order——那两类「改属性」方式在独立 surface 上有传播时序窗口，
         // 会让备用首帧偶发闪到前台。位置切换是 View 属性、同步生效，无此问题。
         // 旋转走视图层：TextureView 支持 View.rotation，配合 90/270° 交换宽高让画面正好铺满屏幕——
-        // 这是 N3urda 验证过的方案；旧的 Media3 setVideoEffects(MatrixTransformation) 只转帧、
-        // 不动 AspectRatioFrameLayout 的宽高比与容器，导致竖屏源旋转后被裁切/压扁（见鬼）。
+        // 旧的 Media3 setVideoEffects(MatrixTransformation) 只转帧、不动 AspectRatioFrameLayout
+        // 的宽高比与容器，导致竖屏源旋转后被裁切/压扁。
         // 播放器与 view 的绑定、位置切换由 session 管理，这里的 update 同步缩放模式与旋转。
         val rotation = session.screenRotation
         val config = LocalConfiguration.current
         val swapped = rotation.degree % 180 != 0
         // surface 类型分流：单实例 + 0° 用 SurfaceView（合成更轻、避免 TextureView 的额外一层
         // 合成开销），双播放器 或 任意非 0° 旋转 用 TextureView（SurfaceView 的 View.rotation
-        // 在部分系统上不可靠，视图旋转必须 TextureView——N3urda 同款判断 usesTexture）。
+        // 在部分系统上不可靠，视图旋转必须 TextureView）。
         // 该布尔值是 AndroidView 的 key：跨边界（0°↔非0°，或开关双播放器）时重建 view，
         // 让 surface 类型真正切换；非 0° 之间（90↔180↔270）key 不变，只更新角度不重建。
         val needsTexture = session.dualVideoLayers || rotation.degree != 0
@@ -596,8 +596,8 @@ fun PlayerScreen(
         // 关键：必须用 requiredSize 而非 size。父 Box 是 fillMaxSize，其高度约束 = 屏高；
         // 对调后请求的高度是「屏宽」（>屏高），普通 size 会被父约束 clamp 回屏高，view 退化成
         // 近似正方形，再 rotation=90° 就缩在屏幕中间（表现为「必须手动点等比拉伸才铺满」）。
-        // requiredSize 无视父约束、按对调尺寸测量 view，与 N3urda 原生 layoutParams 直接设
-        // (屏高,屏宽) 且允许超出父容器完全等价，旋转后正好铺满。
+        // requiredSize 无视父约束、按对调尺寸测量 view，直接按 (屏高,屏宽) 布局并允许超出父容器，
+        // 旋转后正好铺满。
         val videoModifier = if (swapped) {
             Modifier
                 .align(Alignment.Center)
@@ -606,12 +606,11 @@ fun PlayerScreen(
             Modifier.fillMaxSize()
         }
         fun applyRotationToView(view: PlayerView) {
-            // N3urda 同款：view.rotation 是视图变换，尺寸对调已由 Compose 的 videoModifier
+            // view.rotation 是视图变换，尺寸对调已由 Compose 的 videoModifier
             // （size(屏高,屏宽)）负责。这里只管角度，但要在 layout 后再校准一次——
             // 外部预设旋转冷启动时 factory 里 view 还没测量，角度虽设了，
             // TextureView 的 surface 变换矩阵却按未旋转尺寸建立，导致「有声音没画面」。
-            // 对齐 N3urda 的 view.post { applyVideoRotation() }：布局完成后再设一次角度，
-            // 触发 surface 变换矩阵按新角度重建。
+            // 布局完成后再设一次角度，触发 surface 变换矩阵按新角度重建。
             view.rotation = rotation.degree.toFloat()
         }
         fun buildVideoLayer(ctx: android.content.Context, slot: Int): PlayerView {
@@ -636,15 +635,15 @@ fun PlayerScreen(
                     ?.setAspectRatio(9f / 16f)
                 applyRotationToView(this)
                 session.attachPlayerView(this, slot)
-                // N3urda 同款二次校准：view 完成首次 layout 后再设一次角度，
+                // 二次校准：view 完成首次 layout 后再设一次角度，
                 // 让 TextureView 的 surface 变换矩阵按旋转后的尺寸重建（修冷启动/外部
                 // 预设旋转「有声音没画面」）。isAttachedToWindow + 失活令牌防止旧 view 干扰。
                 post {
                     if (isAttachedToWindow) {
                         applyRotationToView(this)
                         resizeMode = session.frameResizeMode
-                        // 对齐 N3urda applyVideoRotation：旋转/重建后 AspectRatioFrameLayout
-                        // 内部 content frame 仍按旧容器尺寸缓存，竖屏源转 90° 后画面缩在中间
+                        // 旋转/重建后 AspectRatioFrameLayout 内部 content frame 仍按旧容器尺寸缓存，
+                        // 竖屏源转 90° 后画面缩在中间
                         // （必须手动切一次画面模式才重排）。主动 requestLayout 让 content frame
                         // 按对调后的容器宽高重算，画面铺满——这是旧代码缺失的关键一步。
                         requestLayout()
@@ -704,7 +703,7 @@ fun PlayerScreen(
                 },
         )
 
-        // 弹幕：对齐 N3urda 的普通 View 方案——全屏挂在与视频同一个容器，按屏幕坐标系
+        // 弹幕：普通 View 方案——全屏挂在与视频同一个容器，按屏幕坐标系
         // 绘制。默认不参与视频旋转（弹幕始终屏幕横排）；开启「弹幕跟随画面旋转」偏好后，
         // 弹幕层复用视频层的「对调尺寸 + 视图旋转」，画布与画面方向一致、文字随画面侧躺。
         // DanmakuView 内部用 clipRect 只清/只画实际用到的轨道行，绘制范围可控。
@@ -1019,17 +1018,25 @@ fun PlayerScreen(
                 ) {
                     // 剧名下移到进度栏上方：柱状动画 + 剧名 + 元信息，与进度行收紧成一组。
                     Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            PlayingBars(playing = session.playing, speed = session.speed)
+                        // 基线对齐：Text 的 bounds 底含 descent 留白，可见笔画底在 baseline 上；
+                        // 用 Bottom 会让光柱底贴到 bounds 底、看起来比字底低一截。改用 alignByBaseline
+                        // 让光柱底与文字基线重合，才是真正的「底和底对齐」。
+                        Row {
+                            PlayingBars(
+                                playing = session.playing,
+                                speed = session.speed,
+                                modifier = Modifier.alignByBaseline(),
+                            )
                             Spacer(Modifier.width(d(12)))
                             Text(
                                 session.series.title,
-                                // 字号加大到 30.sp：柱状动画高 22dp，原 titleLarge 视觉上比剧名还高，
-                                // 放大后剧名重新成为主视觉，柱子回到「节奏点缀」的定位。
-                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 30.sp, fontWeight = FontWeight.SemiBold),
+                                // 字号收敛到 24.sp（titleLarge 基准）：原先 30.sp 在 TV 上过于抢眼，
+                                // 与略矮的光柱底对齐后主次分明、整体更和谐。
+                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 24.sp, fontWeight = FontWeight.SemiBold),
                                 color = Paper.Pure,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.alignByBaseline(),
                             )
                         }
                         Spacer(Modifier.height(d(6)))
@@ -1531,7 +1538,7 @@ fun PlayerScreen(
 
 /** 剧名前的播放柱状动画：5 根金条错相起伏，仅在控制层展开时随剧名出现；暂停时定格当前高度。 */
 @Composable
-private fun PlayingBars(playing: Boolean, speed: Float = 1f) {
+private fun PlayingBars(playing: Boolean, speed: Float = 1f, modifier: Modifier = Modifier) {
     val transition = rememberInfiniteTransition(label = "playingBars")
     // 柱动画节奏跟随倍速：倍速越高周期越短，视听节奏对得上；限幅避免极速下闪烁。
     val rate = speed.coerceIn(0.25f, 4f)
@@ -1553,8 +1560,10 @@ private fun PlayingBars(playing: Boolean, speed: Float = 1f) {
         frozen.value = if (!playing) live.map { it.value } else null
     }
     val heights = frozen.value ?: live.map { it.value }
+    // 光柱比剧名（24.sp）略矮；modifier 由外层传入 alignByBaseline，
+    // 让光柱底部与文字基线重合（而非 Text bounds 底部）。
     Row(
-        Modifier.height(d(22)),
+        modifier.height(d(18)),
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(d(3)),
     ) {

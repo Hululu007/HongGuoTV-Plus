@@ -17,10 +17,13 @@ class PlaybackExtras(context: Context) {
 
     fun blocks(text: String) = blockedWords.any { it.isNotEmpty() && text.contains(it, ignoreCase = true) }
 
-    /** 进入应用后直接播放首页推荐位第一部。 */
-    var startupAutoplay: Boolean
-        get() = prefs.getBoolean(KEY_STARTUP_AUTOPLAY, false)
-        set(value) { prefs.edit().putBoolean(KEY_STARTUP_AUTOPLAY, value).apply() }
+    /**
+     * 启动落地目标：五个内置 tab（存 Tab.name）／推荐放映／搜索／投播／外部应用快捷方式（shortcut:<id>）。
+     * 存字符串而非枚举，兼容外部应用这种动态目标，老值也不会错位。默认首页。
+     */
+    var startupTarget: String
+        get() = prefs.getString(KEY_STARTUP_TARGET, STARTUP_HOME) ?: STARTUP_HOME
+        set(value) { prefs.edit().putString(KEY_STARTUP_TARGET, value).apply() }
 
     /** 无感连播：开启时第二个播放器预渲染下一集首帧并接管；关闭时同一播放器用 playlist 预载下一集。 */
     var seamlessPlayback: Boolean
@@ -83,7 +86,7 @@ class PlaybackExtras(context: Context) {
         private const val KEY_REMOTE_DOWN = "remoteDownAction"
         private const val KEY_REMOTE_CONFIRM = "remoteConfirmAction"
         private const val KEY_REMOTE_MENU = "remoteMenuAction"
-        private const val KEY_STARTUP_AUTOPLAY = "startupAutoplay"
+        private const val KEY_STARTUP_TARGET = "startupTarget"
         private const val KEY_SEAMLESS = "seamlessPlayback"
         private const val KEY_POSTER_COLUMNS = "posterColumns"
         private const val KEY_HERO_SOURCE = "heroSource"
@@ -92,6 +95,15 @@ class PlaybackExtras(context: Context) {
         const val INDICATOR_NETWORK = "network"
         const val INDICATOR_RECOMMEND = "recommend"
         private val HOME_INDICATOR_ACTIONS = listOf(INDICATOR_NETWORK, INDICATOR_RECOMMEND)
+
+        // ---- 启动落地目标 ----
+        // 内置 tab 直接用 Tab.name（HOME/THEATER/RANK/LIBRARY/SETTINGS）；下面是非 tab 目标。
+        const val STARTUP_RECOMMEND = "RECOMMEND"
+        const val STARTUP_SEARCH = "SEARCH"
+        const val STARTUP_CAST = "CAST"
+        const val STARTUP_SHORTCUT_PREFIX = "shortcut:"
+        const val STARTUP_HOME = "HOME"
+
         const val REMOTE_PREVIOUS = "previous"
         const val REMOTE_NEXT = "next"
         const val REMOTE_MENU = "menu"

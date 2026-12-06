@@ -137,7 +137,10 @@ class LibraryTransferServer(
                         out.write(buffer,0,count);remaining-=count
                     }
                 }
-                runCatching{java.nio.file.Files.move(temp.toPath(),destination.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING)}.getOrElse{java.nio.file.Files.move(temp.toPath(),destination.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING)}
+                // Android 6 (API 23) 没有 java.nio.file；temp 与 destination 同目录，
+                // 先删旧目标再 renameTo 即可覆盖，纯 java.io 实现。
+                if (destination.exists() && !destination.delete()) throw java.io.IOException("无法覆盖已有文件")
+                if (!temp.renameTo(destination)) throw java.io.IOException("保存失败")
                 respond(socket,200,"上传完成：${html(name)}")
             }catch(e:Exception){temp.delete();respond(socket,500,"上传失败：${html(e.message?: "未知错误")}") }
         }

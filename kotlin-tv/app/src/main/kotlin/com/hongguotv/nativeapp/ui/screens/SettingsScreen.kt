@@ -18,6 +18,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -249,38 +251,49 @@ fun SettingsScreen(
         sectionEnter.animateTo(1f, tween(220))
     }
     val sections = SettingsSection.entries
+    val railScroll = rememberScrollState()
 
     Row(modifier.fillMaxSize()) {
-        // 左侧分类导轨（普通 Column：上下键在导轨内自然遍历）
+        // 左侧分类导轨：标题区固定不滚，只有下方分类列表可滚。
+        // 界面缩放放大（userScale 可达 200%）时分类项总高超屏，滚动容器会在焦点项
+        // 移出视口时自动 bringIntoView，上下键照常遍历、光标所在项始终可见；
+        // 标题固定则避免整栏跟着滚走、视觉上晃动。
         Column(
             Modifier
                 .width(d(240))
                 .fillMaxHeight()
                 .padding(start = ui.gutter, top = d(96), bottom = d(40)),
-            verticalArrangement = Arrangement.spacedBy(d(6)),
         ) {
             Text("设置", style = MaterialTheme.typography.displaySmall, color = Paper.Pure, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(d(4)))
             Text("偏好会保存在本机", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
             Spacer(Modifier.height(d(24)))
-            sections.forEachIndexed { index, item ->
-                val atTop = index == 0
-                val atBottom = index == sections.lastIndex
-                SectionTab(
-                    section = item,
-                    selected = item == section,
-                    onClick = { section = item },
-                    // 「设置」按「下」时落在当前分类项上；分类项本身是导轨的焦点入口。
-                    requester = if (item == section) entryFocus else null,
-                    rightFocus = contentFocus,
-                    // 末项按下没有下一个分类，直接交给内容区，避免焦点掉出去。
-                    downFocus = if (atBottom) contentFocus else null,
-                    // 首项按上回到顶栏导航项。
-                    upFocus = if (atTop) upFocus else null,
-                )
+            // 只有分类列表滚动；weight(1f) 占满标题以下的剩余高度，滚动约束在此层生效。
+            Column(
+                Modifier
+                    .weight(1f)
+                    .verticalScroll(railScroll),
+                verticalArrangement = Arrangement.spacedBy(d(6)),
+            ) {
+                sections.forEachIndexed { index, item ->
+                    val atTop = index == 0
+                    val atBottom = index == sections.lastIndex
+                    SectionTab(
+                        section = item,
+                        selected = item == section,
+                        onClick = { section = item },
+                        // 「设置」按「下」时落在当前分类项上；分类项本身是导轨的焦点入口。
+                        requester = if (item == section) entryFocus else null,
+                        rightFocus = contentFocus,
+                        // 末项按下没有下一个分类，直接交给内容区，避免焦点掉出去。
+                        downFocus = if (atBottom) contentFocus else null,
+                        // 首项按上回到顶栏导航项。
+                        upFocus = if (atTop) upFocus else null,
+                    )
+                }
+                Spacer(Modifier.height(d(12)))
+                Text("红果 TV · $versionName", style = MaterialTheme.typography.labelSmall, color = Paper.Disabled)
             }
-            Spacer(Modifier.weight(1f))
-            Text("红果 TV · $versionName", style = MaterialTheme.typography.labelSmall, color = Paper.Disabled)
         }
 
         Column(
@@ -321,8 +334,10 @@ fun SettingsScreen(
                     SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm, { choice = it }) { slider = it }
                     SettingsSection.CONTROL -> controlPanel(snapshot, vm) { choice = it }
                     SettingsSection.LAYOUT -> layoutPanel(
+                        snapshot = snapshot,
                         navLayout = navLayout,
                         vm = vm,
+                        onChoice = { choice = it },
                         grabbedKey = grabbedKey,
                         orderRequesters = orderRequesters,
                         onGrab = { key, fromIndex ->
@@ -544,14 +559,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
                     },
                 )
             },
-        )
-    }
-    item {
-        SettingRow(
-            title = "启动时播放推荐",
-            description = "打开应用进入选剧画面，上下键切剧、确定键开始播放，返回键回首页",
-            toggle = snapshot.startupAutoplay,
-            onToggle = { vm.setStartupAutoplay(it) },
         )
     }
     item {
@@ -943,6 +950,63 @@ private fun androidx.compose.foundation.lazy.LazyListScope.controlPanel(
     }
     item {
         SettingRow(
+            title = "屏幕返回按钮",
+            description = "各页面顶部显示可点击的返回箭头；遥控器返回键始终可用",
+            toggle = snapshot.showScreenBack,
+            onToggle = { vm.setShowScreenBack(it) },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ 布局
+
+private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
+    snapshot: SettingsSnapshot,
+    navLayout: com.hongguotv.nativeapp.ui.nav.NavLayout,
+    vm: AppViewModel,
+    onChoice: (ChoiceRequest) -> Unit,
+    grabbedKey: String?,
+    orderRequesters: MutableMap<Int, FocusRequester>,
+    onGrab: (String?, Int) -> Unit,
+    onMove: (String, Int, Int) -> Unit,
+    shortcutReturnFocus: FocusRequester,
+    shortcutRequesters: MutableMap<String, FocusRequester>,
+    onPickShortcut: () -> Unit,
+    onRename: (com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut) -> Unit,
+    onShortcutChanged: () -> Unit,
+) {
+    // 启动页面选项：五个内置 tab + 推荐放映 + 搜索 + 投播 + 用户已配置且启用的外部应用快捷方式。
+    val startupChoices = buildList {
+        add(Choice("HOME", "首页", "冷启动进入首页"))
+        add(Choice("THEATER", "剧场", "冷启动进入剧场"))
+        add(Choice("RANK", "排行榜", "冷启动进入排行榜"))
+        add(Choice("LIBRARY", "追剧", "冷启动进入追剧页"))
+        add(Choice("SETTINGS", "设置", "冷启动进入设置页"))
+        add(Choice(PlaybackExtras.STARTUP_RECOMMEND, "推荐放映", "打开即进选剧画面，返回键回首页"))
+        add(Choice(PlaybackExtras.STARTUP_SEARCH, "搜索", "冷启动进入搜索页"))
+        add(Choice(PlaybackExtras.STARTUP_CAST, "投播", "冷启动进入投播页"))
+        navLayout.shortcuts.filter { it.enabled }.forEach { s ->
+            add(Choice("${PlaybackExtras.STARTUP_SHORTCUT_PREFIX}${s.id}", s.label, "启动应用 · ${s.packageName}"))
+        }
+    }
+
+    // 第一栏：启动页面。第二栏：首页信标。两者从播放/按键栏移入布局栏，与导航次序归组。
+    item {
+        SettingRow(
+            title = "启动页面",
+            description = "冷启动进入的页面；选外部应用时若未安装则留在首页",
+            value = vm.startupTargetLabel(snapshot.startupTarget),
+            onClick = {
+                onChoice(
+                    ChoiceRequest("启动页面", startupChoices, snapshot.startupTarget) {
+                        vm.setStartupTarget(it)
+                    },
+                )
+            },
+        )
+    }
+    item {
+        SettingRow(
             title = "首页信标",
             description = "轻触顶栏四叶信标的响应",
             value = PlaybackExtras.homeIndicatorLabel(snapshot.homeIndicatorAction),
@@ -955,38 +1019,16 @@ private fun androidx.compose.foundation.lazy.LazyListScope.controlPanel(
             },
         )
     }
-    item {
-        SettingRow(
-            title = "屏幕返回按钮",
-            description = "各页面顶部显示可点击的返回箭头；遥控器返回键始终可用",
-            toggle = snapshot.showScreenBack,
-            onToggle = { vm.setShowScreenBack(it) },
-        )
-    }
-}
 
-// ------------------------------------------------------------------ 布局
-
-private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
-    navLayout: com.hongguotv.nativeapp.ui.nav.NavLayout,
-    vm: AppViewModel,
-    grabbedKey: String?,
-    orderRequesters: MutableMap<Int, FocusRequester>,
-    onGrab: (String?, Int) -> Unit,
-    onMove: (String, Int, Int) -> Unit,
-    shortcutReturnFocus: FocusRequester,
-    shortcutRequesters: MutableMap<String, FocusRequester>,
-    onPickShortcut: () -> Unit,
-    onRename: (com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut) -> Unit,
-    onShortcutChanged: () -> Unit,
-) {
     val shortcutById = navLayout.shortcuts.associateBy { "shortcut:${it.id}" }
 
     item {
-        Text("导航次序", style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
+        // 标题与下方选项左对齐：选项行内边距 d(16)，标题同步缩进，避免向左突出来。
+        Text("导航次序", Modifier.padding(start = d(16)), style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(d(4)))
         Text(
             "确定键抓起，上下键移动，再按确定放下；顶栏按此顺序排列。",
+            Modifier.padding(start = d(16)),
             style = MaterialTheme.typography.bodySmall,
             color = Paper.Tertiary,
         )
@@ -1127,9 +1169,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
 
     item {
         Spacer(Modifier.height(d(16)))
-        Text("导航显隐", style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
+        Text("导航显隐", Modifier.padding(start = d(16)), style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(d(4)))
-        Text("首页与设置固定显示；其余内置页与直达项可隐藏。", style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
+        Text("首页与设置固定显示；其余内置页与直达项可隐藏。", Modifier.padding(start = d(16)), style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
         Spacer(Modifier.height(d(12)))
     }
     com.hongguotv.nativeapp.ui.nav.NavLayout.BUILTIN_KEYS.forEach { key ->
@@ -1160,10 +1202,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
 
     item {
         Spacer(Modifier.height(d(16)))
-        Text("导航直达", style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
+        Text("导航直达", Modifier.padding(start = d(16)), style = MaterialTheme.typography.titleMedium, color = Gold.Bright, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(d(4)))
         Text(
             "点顶栏直达项唤起对应应用，退出后回到红果 TV。最多 ${com.hongguotv.nativeapp.ui.nav.NavLayout.MAX_SHORTCUTS} 个。",
+            Modifier.padding(start = d(16)),
             style = MaterialTheme.typography.bodySmall,
             color = Paper.Tertiary,
         )

@@ -41,7 +41,9 @@ internal object AppUpdateInstaller {
             version != update.versionCode ||
             candidate.versionName != update.versionName ||
             version <= BuildConfig.VERSION_CODE ||
-            candidate.applicationInfo?.minSdkVersion != update.minSdk ||
+            // ApplicationInfo.minSdkVersion 是 API 24 才有的字段；API 23 上跳过此项，
+            // 目标包若要求更高系统版本，系统安装器自身会拒绝安装。
+            (Build.VERSION.SDK_INT >= 24 && candidate.applicationInfo?.minSdkVersion != update.minSdk) ||
             signers(installed).isEmpty() ||
             signers(installed) != signers(candidate)
         ) {
@@ -53,7 +55,9 @@ internal object AppUpdateInstaller {
      * @return true 表示已经拉起系统安装器；false 表示先跳到了「允许安装未知应用」页面。
      */
     fun install(activity: Activity, apk: File, update: AppUpdate): Boolean {
-        if (!activity.packageManager.canRequestPackageInstalls()) {
+        // canRequestPackageInstalls() 是 API 26 才有的「安装未知应用」权限检查；
+        // Android 6/7（API 23-25）无此限制，直接跳过。
+        if (Build.VERSION.SDK_INT >= 26 && !activity.packageManager.canRequestPackageInstalls()) {
             val permissionIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${activity.packageName}"),

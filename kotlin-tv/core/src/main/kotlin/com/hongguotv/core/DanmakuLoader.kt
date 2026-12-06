@@ -27,6 +27,13 @@ class DanmakuLoader(
     private val loading = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
     private var frontier = 0L
+    /**
+     * 单调递增的"数据代数"：每次真的有新弹幕入库就 +1。渲染层用它判断是否需要重排，
+     * 不能用 buffered（净条数）——缓冲触顶后每批加进来又会等量淘汰旧的，净数不变，
+     * 会导致新弹幕永远不触发重排。
+     */
+    @Volatile var loadGeneration: Long = 0L
+        private set
     /** 上一次 loadUpTo 看到的播放位置，用来识别真正的向后 seek（位置突降）。 */
     private var lastPositionMs = 0L
     private var exhausted = false
@@ -104,10 +111,12 @@ class DanmakuLoader(
                 synchronized(this) {
                     if (cancelled.get()) return
                     failures = 0
+                    var added = false
                     for (comment in window.comments) {
                         val key = keyOf(comment)
-                        if (seen.add(key)) comments.add(comment)
+                        if (seen.add(key)) { comments.add(comment); added = true }
                     }
+                    if (added) loadGeneration++
                     // A source may return overlapping or out-of-order windows. Checking only the
                     // final two entries is insufficient (e.g. 0, 3000, 1000, 4000 remains unsorted).
                     // Keep the invariant required by between()'s binary search and trimCache().

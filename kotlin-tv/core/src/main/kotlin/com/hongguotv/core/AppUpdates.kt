@@ -131,9 +131,10 @@ object UpdateFiles {
             }
             if (!verify(partial, update)) throw IOException("安装包校验未通过，请重新下载")
             if (!partial.renameTo(destination)) {
-                // File.renameTo refuses to replace an existing target on Windows.
-                try { java.nio.file.Files.move(partial.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
-                catch(e: Exception) { throw IOException("无法保存安装包", e) }
+                // Android 6 (API 23) 没有 java.nio.file；Windows 上 renameTo 又拒绝覆盖已存在文件。
+                // 两段逻辑合一：先删旧目标再重命名，纯 java.io 实现，API 23+ 全平台可用。
+                if (destination.exists() && !destination.delete()) throw IOException("无法删除旧安装包")
+                if (!partial.renameTo(destination)) throw IOException("无法保存安装包")
             }
         } finally { partial.delete() }
     }

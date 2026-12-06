@@ -12,7 +12,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -94,7 +93,7 @@ import kotlinx.coroutines.launch
  * 详情页：整幅剧照做底，信息压在画面左下，下面是演职员 / 选集 / 相关推荐。
  *
  * 布局要点：
- *  - 选集按可用宽度均分列宽（BoxWithConstraints + weight），不再出现「右边空一大片」；
+ *  - 选集按可用宽度均分列宽（固定列数 + weight），不再出现「右边空一大片」；
  *  - 进入页面焦点直接落在「播放/继续观看」上，遥控器一进来就知道按确定会发生什么；
  *  - 系列剧用海报卡 + 第几季标签，当前季带「正在看」标记；
  *  - 点演员头像在本页弹出 [ActorSheet]：档案和作品同屏，返回即回原处，不切路由。
@@ -677,7 +676,7 @@ private fun EpisodeSection(
             }
         }
         Spacer(Modifier.height(d(16)))
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
+        Box(Modifier.fillMaxWidth()) {
             val gap = d(10)
             val columns = if (ui.compact) 8 else 12
             val rows = episodes.take(shown).chunked(columns)
