@@ -135,6 +135,10 @@ fun ChoiceDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    // 打开即把焦点落到当前选中项。原来这里是空的 LaunchedEffect，弹窗没有任何选项获焦，
+    // 焦点高亮（选项条）要等用户按几次方向键、焦点偶然落到某项才出现，看起来像「卡了一下」。
+    val initialFocus = remember { FocusRequester() }
+    val selectedIndex = choices.indexOfFirst { it.key == selected }.coerceAtLeast(0)
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
             Modifier
@@ -147,9 +151,9 @@ fun ChoiceDialog(
             Text(title, style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(d(16)))
             Column(verticalArrangement = Arrangement.spacedBy(d(8))) {
-                choices.forEach { choice ->
+                choices.forEachIndexed { index, choice ->
                     val active = choice.key == selected
-                    ChoiceRow(choice, active) {
+                    ChoiceRow(choice, active, if (index == selectedIndex) initialFocus else null) {
                         onSelect(choice.key)
                     }
                 }
@@ -157,17 +161,23 @@ fun ChoiceDialog(
             Spacer(Modifier.height(d(12)))
             TextButtonRow("关闭", onDismiss)
         }
-        LaunchedEffect(Unit) { }
+        LaunchedEffect(Unit) { initialFocus.tryRequestFocus() }
     }
 }
 
 @Composable
-private fun ChoiceRow(choice: Choice, selected: Boolean, onClick: () -> Unit) {
+private fun ChoiceRow(
+    choice: Choice,
+    selected: Boolean,
+    focusRequester: FocusRequester? = null,
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     Row(
         Modifier
             .fillMaxWidth()
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .clip(RoundedCornerShape(d(12)))
             .background(
                 when {
