@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "8f91f0ecf072a3bd93028d42f76098e4879b719e",
-  "versionCode": 147,
-  "versionName": "0.0.147",
+  "sourceCommit": "cd4284dcd3e4aa311fbcb5528859d5a8012b5ab1",
+  "versionCode": 148,
+  "versionName": "0.0.148",
   "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.147",
+  "tag": "hongguotv-bate-v0.0.148",
   "apk": {
-    "name": "HongguoTV-0.0.147.apk",
-    "size": 5934469,
-    "sha256": "2ed8907ac46f73005b05d6bcff1d78afa5372d08e90bd4b2b6da868e78427b37",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.147/HongguoTV-0.0.147.apk"
+    "name": "HongguoTV-0.0.148.apk",
+    "size": 5950853,
+    "sha256": "930b353cf5904112ac4ba4d4e06ef762a1843a3901a615be490f9a7777f25163",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.148/HongguoTV-0.0.148.apk"
   },
-  "notes": "【其他功能与问题修复】\n- 新增弹幕跟随画面旋转选项（默认开启）\n- 修复旋转后画面/弹幕异常并全面对齐 N3urda 弹幕驱动"
+  "notes": "【播放与播放器】\n- 界面缩放滑块与字体档位、播放画面停滞看门狗、移除抽帧环境光、登录区号左键焦点\n- 播放页五项体验修复 + 每集进度持久化 + 清理编译警告\n【片源与数据管理】\n- 修复3ca63d6引入的编译错误: VideoFrameMetadataListener包路径与Compose KeyEvent.type导入"
 }
