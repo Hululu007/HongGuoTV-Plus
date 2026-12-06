@@ -128,7 +128,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var installedContentGateway: HongguoJsContent? = null
     private var installedAccountGateway: HongguoJsAccount? = null
 
-    private val _state = MutableStateFlow(AppState())
+    private val _state = MutableStateFlow(AppState(uiScale = library.uiScale))
     val state: StateFlow<AppState> = _state.asStateFlow()
 
     /** 接口指示器状态：顶栏品牌灯与「设置 · 网络」共用。 */
@@ -3236,6 +3236,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         seamlessPlayback = extras.seamlessPlayback,
         autoDowngradeNonAligned = library.autoDowngradeNonAligned,
         seekStepSeconds = extras.seekStepSeconds,
+        uiScale = library.uiScale,
         posterColumns = extras.posterColumns,
         heroSource = extras.heroSource,
         videoInfoMode = library.videoInfoMode,
@@ -3810,6 +3811,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---- 画面 ----
+
+    fun setUiScale(value: Int) {
+        library.uiScale = value
+        // 同步进 state：主题层订阅 state.uiScale 即时重组整棵视图树。
+        _state.update { it.copy(uiScale = value) }
+        toast("界面缩放 · $value%")
+    }
+
+    /** 滑块拖动时的静默实时预览：只更新 state 并落盘，不弹 toast，避免逐档刷屏。 */
+    fun previewUiScale(value: Int) {
+        library.uiScale = value
+        _state.update { it.copy(uiScale = value) }
+    }
+
+    /** 滑块关闭时刷新设置页快照，让「界面缩放」那一行的数值显示更新为最新值。 */
+    fun commitUiScale() {
+        _state.update { it.copy(settingsRevision = it.settingsRevision + 1) }
+    }
 
     fun setPosterColumns(value: Int) {
         extras.posterColumns = value

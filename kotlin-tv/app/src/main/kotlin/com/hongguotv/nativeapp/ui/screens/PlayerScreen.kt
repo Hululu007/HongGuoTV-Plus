@@ -4,7 +4,6 @@ package com.hongguotv.nativeapp.ui.screens
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -142,7 +141,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.graphics.asImageBitmap
 
 /**
  * 切剧种后「整池补全」相对首部起播的错峰延时。给视频的 resolveMedia（另一次 js.call）
@@ -197,8 +195,6 @@ fun PlayerScreen(
     // 连按时标签根本不跟手。现在每次按键都立即切标签，旧协程结果作废而非吞键。
     var categoryFillToken by remember { mutableIntStateOf(0) }
     val categoryScope = rememberCoroutineScope()
-    // 快进缩略图抽帧用的独立作用域：退出播放页随组合销毁，未完成的抽帧协程一并取消。
-    val previewScope = rememberCoroutineScope()
     // 进播放页直接出画面：控制层（进度条 + 底部选项）初始隐藏，不给「先闪一层 UI 再收起」的过程。
     // 遥控器按确定随时叫出来；此前是 true，开播瞬间会盖住画面底部一大块。
     var controlsVisible by remember { mutableStateOf(false) }
@@ -211,25 +207,8 @@ fun PlayerScreen(
     var seekHint by remember { mutableStateOf<String?>(null) }
     var hintToken by remember { mutableIntStateOf(0) }
     var hintDuration by remember { mutableLongStateOf(900L) }
-    // 快进缩略图预览：目标时间点 + 抽到的帧。与控制层显隐无关，跟随 seekHint 浮层显示。
-    // token 与 hintToken 同步递增，用于作废迟到的抽帧结果（连续快进时只认最后一次）。
-    var seekPreviewBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-    var seekPreviewMs by remember { mutableLongStateOf(0L) }
-    // 是否处于「快进预览」态：只有 seek() 置 true，其它写 seekHint 的地方（暂停/跨季提示）不动它，
-    // 保证缩略图不会串到非快进的提示上。seekHint 收起时一并清掉。
-    var seekPreviewActive by remember { mutableStateOf(false) }
     // 时间码显示模式：true 显示「-剩余时长」，false 显示「已播时长」。
     var showRemaining by remember { mutableStateOf(false) }
-    // 环境光：session 抽帧取色后写回，这里读出来做平滑过渡（控制层背后的极淡辉光）。
-    // 直接读值：session.ambientColor 是对外只读的委托属性（非 State），
-    // 但读取发生在组合内，snapshot state 订阅照常生效，updateAmbientColor 写回后会自动重组。
-    val ambientArgb = session.ambientColor
-    val ambientRaw = if (ambientArgb != 0L) Color(ambientArgb.toInt()) else Color.Transparent
-    val ambientGlow by animateColorAsState(
-        targetValue = ambientRaw,
-        animationSpec = tween(600, easing = FastOutSlowInEasing),
-        label = "ambientGlow",
-    )
     var interaction by remember { mutableIntStateOf(0) }
     var qualityDialog by remember { mutableStateOf(false) }
     var speedDialog by remember { mutableStateOf(false) }
@@ -257,26 +236,10 @@ fun PlayerScreen(
     }
 
     fun seek(delta: Long, label: String) {
-        val target = (session.position + delta).coerceIn(0L, session.duration)
         session.seekBy(delta)
         seekHint = label
         hintToken++
-        // 缩略图：先清掉上一帧，记录本次目标时间；IO 抽帧后按 token 认领，避免连续快进时旧帧串台。
-        seekPreviewBitmap = null
-        seekPreviewMs = target
-        seekPreviewActive = true
-        // 给抽帧留余量：首次读 moov + 解码一帧可能到 300ms+，提示多留一会儿缩略图才看得见。
-        hintDuration = 2200L
-        val token = hintToken
-        previewScope.launch {
-            val frame = withContext(Dispatchers.IO) { session.grabFrame(target) }
-            if (token == hintToken) {
-                seekPreviewBitmap = frame
-            } else {
-                // 迟到的旧帧：已被更新的快进取代，回收避免连续快进累积 Bitmap。
-                frame?.recycle()
-            }
-        }
+        hintDuration = 900L
         // 只重置自动收起计时，不把控制层叫出来：它一出现就会抢走焦点，
         // 第二次按左右变成移动光标，连续快进就此中断。
         interaction++
@@ -326,7 +289,6 @@ fun PlayerScreen(
         startupCategory = target
         currentStartupIndex = 0
         seekHint = target.label
-        seekPreviewActive = false
         hintToken++
         // 新一次切标签：作废之前所有在途的首部加载与补池结果。
         val fillToken = ++categoryFillToken
@@ -353,7 +315,6 @@ fun PlayerScreen(
             }
             if (first == null) {
                 seekHint = "${target.label}暂无内容"
-                seekPreviewActive = false
                 hintToken++
             }
 
@@ -382,7 +343,6 @@ fun PlayerScreen(
             PlaybackExtras.REMOTE_COMMENTS -> {
                 session.toggleDanmaku()
                 seekHint = if (session.danmakuEnabled) "弹幕已开启" else "弹幕已关闭"
-                seekPreviewActive = false
                 hintToken++
             }
             PlaybackExtras.REMOTE_MENU -> {
@@ -431,8 +391,6 @@ fun PlayerScreen(
         if (hintToken == 0) return@LaunchedEffect
         delay(hintDuration)
         seekHint = null
-        seekPreviewActive = false
-        seekPreviewBitmap = null
         hintDuration = 900L
     }
     // 跨季连播：把会话层的切季提示接到统一的 hint 通道显示，随后清掉会话状态。
@@ -440,7 +398,6 @@ fun PlayerScreen(
     LaunchedEffect(seasonNotice) {
         if (seasonNotice != null) {
             seekHint = seasonNotice
-            seekPreviewActive = false
             hintToken++
             session.clearSeasonNotice()
         }
@@ -460,7 +417,6 @@ fun PlayerScreen(
         if (downgradeNotice != null) {
             if (downgradeNoticeIndex == session.index) {
                 seekHint = downgradeNotice
-                seekPreviewActive = false
                 hintDuration = 3000L
                 hintToken++
             }
@@ -475,13 +431,6 @@ fun PlayerScreen(
             lastEpisodeIndex = session.index
             onEpisodeAdvanced()
         }
-    }
-    // 环境光取色：每集首帧就绪后取一次，IO 抽帧 + 边缘采样，成功后写回会话色，
-    // UI 的 animateColorAsState 会平滑过渡过去。取色失败保持上一集颜色，不闪黑色。
-    LaunchedEffect(session.index, session.firstFrameGeneration) {
-        if (!session.firstFrameReady) return@LaunchedEffect
-        val argb = withContext(Dispatchers.IO) { session.sampleAmbientColor() }
-        if (argb != 0L) session.updateAmbientColor(argb)
     }
     // 焦点跟着画面状态走：控制层可见时落在主播放键上（一进来就能按方向键操作），
     // 隐藏时收回根节点（方向键直接变成快进/快退），选集抽屉打开则进抽屉。
@@ -749,7 +698,6 @@ fun PlayerScreen(
                                 session.play()
                                 seekHint = "播放"
                             }
-                            seekPreviewActive = false
                             hintToken++
                         },
                     )
@@ -1046,9 +994,8 @@ fun PlayerScreen(
                     Modifier
                         .fillMaxWidth()
                         .height(d(150))
-                        // 顶部黑幕保证可读性；叠一层环境色呼应当前画面色调。
-                        .background(Brush.verticalGradient(listOf(Color(0xE6000000), Color.Transparent)))
-                        .background(Brush.verticalGradient(listOf(ambientGlow.copy(alpha = 0.30f), Color.Transparent))),
+                        // 顶部黑幕保证可读性
+                        .background(Brush.verticalGradient(listOf(Color(0xE6000000), Color.Transparent))),
                 )
                 Row(
                     Modifier
@@ -1068,8 +1015,6 @@ fun PlayerScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .background(Brush.verticalGradient(0f to Color.Transparent, 0.45f to Color(0x99000000), 1f to Color(0xE6000000)))
-                        // 环境光：叠一层辉光呼应画面色调，切集时随 animateColorAsState 缓慢过渡。
-                        .background(Brush.verticalGradient(0.4f to Color.Transparent, 1f to ambientGlow.copy(alpha = 0.38f)))
                         .padding(horizontal = ui.gutter, vertical = d(24)),
                 ) {
                     // 剧名下移到进度栏上方：柱状动画 + 剧名 + 元信息，与进度行收紧成一组。
@@ -1154,7 +1099,6 @@ fun PlayerScreen(
                             ) {
                                 session.toggleDanmaku()
                                 seekHint = if (session.danmakuEnabled) "弹幕已开启" else "弹幕已关闭"
-                                seekPreviewActive = false
                                 hintToken++
                                 poke()
                             }
@@ -1344,10 +1288,7 @@ fun PlayerScreen(
         }
 
         seekHint?.let { hint ->
-            // 快进/快退浮层：独立于控制层，控制层收起时照样居中显示。
-            // 有缩略图时露出目标帧 + 目标时间码；抽帧失败/未完成则退回纯文字，不阻塞交互。
-            // seekPreviewActive 确保缩略图只出现在快进/快退提示上，不串到暂停/跨季提示。
-            val preview = if (seekPreviewActive) seekPreviewBitmap else null
+            // 快进/快退浮层：独立于控制层，控制层收起时照样居中显示纯文字提示。
             Column(
                 Modifier
                     .align(Alignment.Center)
@@ -1356,29 +1297,11 @@ fun PlayerScreen(
                     .border(d(1f), Color(0x2AFFFFFF), RoundedCornerShape(d(18))),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (preview != null) {
-                    androidx.compose.foundation.Image(
-                        bitmap = preview.asImageBitmap(),
-                        contentDescription = "快进预览画面",
-                        modifier = Modifier
-                            .padding(d(8))
-                            .width(d(280))
-                            .height(d(158))
-                            .clip(RoundedCornerShape(d(10))),
-                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                    )
-                    Text(
-                        formatSeconds(seekPreviewMs),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Gold.Bright,
-                        modifier = Modifier.padding(bottom = d(6)),
-                    )
-                }
                 Text(
                     hint,
                     style = MaterialTheme.typography.titleSmall,
                     color = Paper.Pure,
-                    modifier = Modifier.padding(horizontal = d(22), vertical = d(if (preview != null) 8 else 12)),
+                    modifier = Modifier.padding(horizontal = d(22), vertical = d(12)),
                 )
             }
         }

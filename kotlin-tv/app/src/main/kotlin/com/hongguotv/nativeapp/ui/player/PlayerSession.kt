@@ -5,9 +5,6 @@ import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.media.MediaDataSource
-import android.media.MediaMetadataRetriever
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -160,13 +157,6 @@ class PlayerSession(
      * 不写盘、不上云，纯会话内 UI 状态。
      */
     val episodeProgress = mutableStateMapOf<Int, Float>()
-
-    /**
-     * 环境光主色（ARGB）。由 [grabFrame] 抽当前帧后取边缘平均色写入，UI 层据此在控制层背后
-     * 投一层极淡辉光。默认透明；取色失败保持原值，不影响播放。
-     */
-    var ambientColor by mutableLongStateOf(0L)
-        private set
 
     var error by mutableStateOf<String?>(null)
         private set
@@ -438,6 +428,19 @@ class PlayerSession(
     // 以增量回调，这里累加成会话总数，换播放器实例时清零。
     private var droppedVideoFrames = 0L
     private var decoderWatch: Pair<ExoPlayer, AnalyticsListener>? = null
+
+    // ---- 画面停滞看门狗（治「播一会儿后画面冻结、声音/进度继续、不切集」）----
+    // 每帧回调只写一个 Long 时间戳（零对象分配）；判断与自愈都放到 400ms 心跳里做。
+    /** 当前主播放器最后一帧即将渲染的时刻（elapsedRealtime）；0 表示尚未收到任何帧。 */
+    @Volatile private var lastVideoFrameAtMs = 0L
+    /** 已经挂在播放器上的帧元数据监听器，换实例时随 decoderWatch 一起摘除。 */
+    private var frameStallListener: androidx.media3.common.Player.VideoFrameMetadataListener? = null
+    /** 连续判定停滞的心跳次数：避免偶发抖动误伤，需连续多次才触发自愈。 */
+    private var frameStallHits = 0
+    /** 本轮停滞是否已做过一次 seek 自愈；true 时再次停滞将降级重建而非反复 seek。 */
+    private var frameStallRecovered = false
+    /** 发起 seek 自愈的时刻（elapsedRealtime）；用于给 seek 完成/首帧渲染留观察期，0 表示无。 */
+    private var frameStallSeekAtMs = 0L
 
     /**
      * 本会话内不再创建第二解码器。
@@ -1012,12 +1015,35 @@ class PlayerSession(
         }
         runCatching { exo.addAnalyticsListener(listener) }
         decoderWatch = exo to listener
+        // 画面停滞看门狗：每帧只打一个时间戳，不分配任何对象、不打日志。
+        // 挂在 attachDecoderWatch 里的好处：主播放器重建、双解码接管（attachDecoderWatch(standby)）
+        // 都会重新调用本函数，监听器自动跟随当前生效实例，绝不会留在废弃 player 上。
+        val frameListener = androidx.media3.common.Player.VideoFrameMetadataListener {
+            _, _, _, _ -> lastVideoFrameAtMs = SystemClock.elapsedRealtime()
+        }
+        runCatching { exo.setVideoFrameMetadataListener(frameListener) }
+        frameStallListener = frameListener
+        resetFrameStall()
     }
 
     private fun detachDecoderWatch() {
         decoderWatch?.let { (exo, listener) -> runCatching { exo.removeAnalyticsListener(listener) } }
+        // 帧监听是挂在具体 player 实例上的，必须先按旧实例摘除再清空引用。
+        if (frameStallListener != null) {
+            decoderWatch?.first?.let { exo -> runCatching { exo.setVideoFrameMetadataListener(null) } }
+        }
+        frameStallListener = null
         decoderWatch = null
         droppedVideoFrames = 0L
+        resetFrameStall()
+    }
+
+    /** 换实例 / 切集 / 恢复播放时复位看门狗，避免用上一集的帧时间戳误判新集。 */
+    private fun resetFrameStall() {
+        lastVideoFrameAtMs = 0L
+        frameStallHits = 0
+        frameStallRecovered = false
+        frameStallSeekAtMs = 0L
     }
 
     /** 软解兜底时把系统软解 codec 排到最前；平时保持系统默认优先级。 */
@@ -1678,6 +1704,7 @@ class PlayerSession(
         buffering = true
         ready = false
         nonAlignedDowngraded = false
+        resetFrameStall() // 切集不换 player 实例，帧时间戳必须清零，避免用旧集最后一帧误判新集。
         loadingLabel = ""
         stopDanmaku()
         danmakuLoaded = 0
@@ -2435,9 +2462,88 @@ class PlayerSession(
         runCatching { danmakuView?.unbind() }
     }
 
+    /**
+     * 画面停滞看门狗：每 400ms 心跳调用一次。
+     *
+     * 现象：播一会儿后画面冻结，但声音照常、进度条继续走、且不自动切下一集。
+     * 根因是 video renderer 停摆——音频时钟独立推进，而 Media3 要等所有 renderer
+     * 排空才进 STATE_ENDED，视频卡住就永远等不到，于是既不刷新也不切集。
+     *
+     * 这里不猜具体根因（硬解 buffer 累积 / surface 变换滞后 / codec 被回收 / 预载竞争
+     * 都可能），只认最终事实：播放中却长时间没有新帧渲染。命中后先 seekTo 强制
+     * 解码器 flush 重出帧（复用同一 player，内存零增长），连续自愈无效才降级重建。
+     *
+     * 全部判断都靠已有时钟和状态字段，不分配对象；帧回调本身只写一个 Long 时间戳。
+     */
+    private fun checkFrameStall(exo: ExoPlayer) {
+        val lastFrameAt = lastVideoFrameAtMs
+        // 守卫 1：只有「确实在播放」才检测。暂停/缓冲/未就绪/出错时无帧是正常的。
+        val inNormalPlayback = ready && !buffering && error.isNullOrEmpty() &&
+            exo.playbackState == Player.STATE_READY && exo.isPlaying
+        // 守卫 2：双播放器接管窗口内不出帧是正常的（换实例、重叠换层、首帧协商），完全静默。
+        val inHandoff = handoffInProgress ||
+            (lastHandoffAt > 0L && SystemClock.elapsedRealtime() - lastHandoffAt < HANDOFF_RECOVER_WINDOW_MS)
+        // 守卫 3：换实例/重建后 600ms 内不给 renderer 施压（解码器正在初始化）。
+        val recentlyRebuilt = lastHandoffAt > 0L &&
+            SystemClock.elapsedRealtime() - lastHandoffAt < DECODER_RELEASE_DELAY_MS
+        // 守卫 4：片尾区间交给正常的 STATE_ENDED / 预载过渡处理，不在这里 seek，避免抢切集。
+        val nearEnd = duration > 0L && position >= duration - 3_000L
+        // 守卫 5：还没收到过任何帧（刚建实例/刚复位），没有判断依据。
+        // 注意：守卫命中时只清「连续命中计数」，绝不清 frameStallRecovered / frameStallSeekAtMs。
+        // 否则 seek 自愈后的缓冲窗口（!inNormalPlayback）会把「已自愈一次」的标记擦掉，
+        // 使第二次命中仍走 seek 而非降级，retrySameStream 在该场景永远不可达（F1）。
+        if (!inNormalPlayback || inHandoff || recentlyRebuilt || nearEnd || lastFrameAt <= 0L) {
+            if (frameStallHits > 0) frameStallHits = 0
+            return
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        val silentMs = nowMs - lastFrameAt
+        if (silentMs < VIDEO_STALL_THRESHOLD_MS) {
+            // 有帧在正常渲染：本轮停滞结束（含此前的 seek 自愈成功），清干净整套标记，
+            // 让下一次真卡顿时能重新获得一次 seek 机会。
+            if (frameStallHits > 0 || frameStallRecovered || frameStallSeekAtMs > 0L) {
+                frameStallHits = 0
+                frameStallRecovered = false
+                frameStallSeekAtMs = 0L
+            }
+            return
+        }
+        // silentMs 已超阈值且仍在正常播放态 → 确实长时间无帧。
+        // 已经自愈过一次：先过观察期，再降级走现有的解码器原地重开路径。
+        if (frameStallRecovered) {
+            // seek 后 decoder flush + 关键帧重出需要时间，观察期内即便仍无帧也不急着重建，
+            // 避免把「慢恢复」误判成「seek 无效」；观察期过仍无帧才判定 seek 失败。
+            if (frameStallSeekAtMs > 0L && nowMs - frameStallSeekAtMs < VIDEO_STALL_SEEK_GRACE_MS) return
+            PlaybackDiagnostics.event("VIDEO_STALL_ESCALATE", "seek recovery failed, rebuild", mapOf(
+                "episodeIndex" to index, "silentMs" to silentMs, "positionMs" to position,
+            ))
+            // 重建前整套复位（含帧时间戳）：让看门狗在重建缓冲期静默，等新帧到达再恢复判定。
+            resetFrameStall()
+            val resumeAt = runCatching { exo.currentPosition }.getOrDefault(position)
+            retrySameStream(resumeAt)
+            return
+        }
+        frameStallHits += 1
+        // 连续 3 次心跳（约 1.2s）都无帧才动手，滤掉单次抖动/解码瞬断。
+        if (frameStallHits < VIDEO_STALL_CONFIRM_HITS) return
+        frameStallHits = 0
+        frameStallRecovered = true
+        frameStallSeekAtMs = nowMs
+        // 关键：这里不再清零 lastVideoFrameAtMs。清零会让守卫 5（lastFrameAt <= 0）在
+        // 后续每次心跳都命中并 return，使降级分支永远不可达（F1 的根因之一）。
+        // 保留旧帧时间戳，seek 成功后新帧会自然刷新它、走上面的恢复分支。
+        val resumeAt = runCatching { exo.currentPosition }.getOrDefault(position)
+        PlaybackDiagnostics.event("VIDEO_STALL_SEEK", "no video frames, seek to flush decoder", mapOf(
+            "episodeIndex" to index, "silentMs" to silentMs, "positionMs" to resumeAt,
+        ))
+        // +1ms 保证是一次真实 seek，强制 decoder flush 并从最近关键帧重出画面。
+        runCatching { exo.seekTo(resumeAt + 1L) }
+    }
+
     fun refreshPosition() {
         val exo = player ?: return
         if (released) return
+        checkFrameStall(exo)
         runCatching {
             // Heartbeat 校正实际 MediaItem，修复极端回调时序下画面已切集而进度仍属于旧集。
             if (!useDualDecoder) {
@@ -2778,126 +2884,6 @@ class PlayerSession(
         seekTo(position + deltaMs)
     }
 
-    // ------------------------------------------------------------ 画面抽帧（缩略图预览 / 环境光）
-    // 视频源是自定义 RemoteVideo（按字节随机读取 + 按需解密），MediaMetadataRetriever 无法直接
-    // 吃 hongguotv:// 伪 URI。这里把它包装成 android.media.MediaDataSource：readAt 直接转给
-    // RemoteVideo.readInto（返回的已是解密后的明文字节），getSize 返回 total。这样抽帧走的是
-    // 与播放完全相同的取流通道，不需要新的网络请求、也不碰 URL 签名。
-    // 抽帧是同步阻塞的（ retriever 内部要读 moov + seek + 解码一帧），调用方必须在 IO 线程。
-
-    /** 把当前流包装成 MediaDataSource；无流或尚未解析出大小时返回 null。 */
-    private fun mediaDataSourceFor(video: RemoteVideo): MediaDataSource? {
-        val size = video.total
-        if (size <= 0L) return null
-        return object : MediaDataSource() {
-            override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-                if (size <= 0) return 0
-                // RemoteVideo.beginRead 要求 length ≤ chunkBytes(2MB)；retriever 偶发大请求
-                // （如读 moov）会被 require 拒绝。这里按 chunk 上限切片，返回部分长度是
-                // MediaDataSource 的合法契约，retriever 会自动续读剩余部分。
-                val bounded = minOf(size, 2 * 1024 * 1024)
-                return try {
-                    video.readInto(buffer, offset, position, bounded)
-                } catch (t: Throwable) {
-                    -1 // MediaDataSource 约定：-1 表示读取失败
-                }
-            }
-            override fun getSize(): Long = video.total
-            override fun close() { /* RemoteVideo 的生命周期由会话统一管理，这里不能关 */ }
-        }
-    }
-
-    /**
-     * 抽取指定时间点的画面帧（缩略图预览用）。返回 Bitmap 或 null（任何异常/不支持都降级为 null）。
-     * 必须在 IO 线程调用。切集期间 [remote] 可能正在替换，用局部快照避免竞态。
-     */
-    fun grabFrame(timeMs: Long): Bitmap? {
-        val video = remote
-        if (video == null) {
-            runCatching { PlaybackDiagnostics.event("SEEK_FRAME", "抽帧失败：无远程流", mapOf("atMs" to timeMs)) }
-            return null
-        }
-        val source = mediaDataSourceFor(video)
-        if (source == null) {
-            runCatching { PlaybackDiagnostics.event("SEEK_FRAME", "抽帧失败：流大小未知", mapOf("atMs" to timeMs, "total" to video.total)) }
-            return null
-        }
-        val retriever = MediaMetadataRetriever()
-        val startedAt = android.os.SystemClock.elapsedRealtime()
-        val result = try {
-            retriever.setDataSource(source)
-            val us = (timeMs.coerceAtLeast(0L)) * 1000L
-            // OPTION_CLOSEST_SYNC：取最接近的关键帧，比精确帧快得多，缩略图足够用。
-            retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        } catch (t: Throwable) {
-            runCatching {
-                PlaybackDiagnostics.event("SEEK_FRAME", "抽帧异常", mapOf("atMs" to timeMs, "error" to (t.message ?: t.javaClass.simpleName)))
-            }
-            null
-        } finally {
-            runCatching { retriever.release() }
-        }
-        val cost = android.os.SystemClock.elapsedRealtime() - startedAt
-        runCatching {
-            PlaybackDiagnostics.event(
-                "SEEK_FRAME",
-                if (result != null) "抽帧成功" else "抽帧返回空帧",
-                mapOf("atMs" to timeMs, "costMs" to cost, "w" to (result?.width ?: 0), "h" to (result?.height ?: 0)),
-            )
-        }
-        return result
-    }
-
-    /**
-     * 提取环境光颜色：抽一帧缩略图，取四条边抽样像素的平均色，压暗并降低饱和度后作为 ARGB 返回。
-     * 必须在 IO 线程调用。返回 0 表示取色失败（保持原环境色）。
-     */
-    fun sampleAmbientColor(): Long {
-        val frame = grabFrame(position) ?: return 0L
-        return try {
-            val w = frame.width
-            val h = frame.height
-            if (w < 2 || h < 2) return 0L
-            // 只取上下左右四条边的稀疏采样点，避开画面中心主体，取到的多是背景色调。
-            val pts = ArrayList<Int>(64)
-            val stepX = (w / 8).coerceAtLeast(1)
-            val stepY = (h / 8).coerceAtLeast(1)
-            var x = 0
-            while (x < w) {
-                pts.add(frame.getPixel(x, 0))
-                pts.add(frame.getPixel(x, h - 1))
-                x += stepX
-            }
-            var y = stepY
-            while (y < h - 1) {
-                pts.add(frame.getPixel(0, y))
-                pts.add(frame.getPixel(w - 1, y))
-                y += stepY
-            }
-            if (pts.isEmpty()) return 0L
-            var r = 0; var g = 0; var b = 0
-            for (c in pts) {
-                r += android.graphics.Color.red(c)
-                g += android.graphics.Color.green(c)
-                b += android.graphics.Color.blue(c)
-            }
-            val n = pts.size
-            r /= n; g /= n; b /= n
-            // 压暗到 55% + 向灰度混合 30%，保证辉光极淡、不抢画面、不出现刺眼纯色。
-            val gray = (r * 0.299f + g * 0.587f + b * 0.114f).toInt()
-            r = (r * 0.55f + gray * 0.45f).toInt().coerceIn(0, 255)
-            g = (g * 0.55f + gray * 0.45f).toInt().coerceIn(0, 255)
-            b = (b * 0.55f + gray * 0.45f).toInt().coerceIn(0, 255)
-            (0xFFL shl 24) or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
-        } catch (t: Throwable) {
-            0L
-        } finally {
-            runCatching { frame.recycle() }
-        }
-    }
-
-    /** 由 UI 层在取到环境色后写回（IO → 主线程）。 */
-    fun updateAmbientColor(argb: Long) { ambientColor = argb }
 
     /**
      * 跨季连播：本季最后一集播完后，异步取下一季分集并在同一会话内接着播。
@@ -3268,6 +3254,18 @@ class PlayerSession(
          * 立刻重建时同一颗 codec 经常还被旧实例占着，会再失败一次。
          */
         const val DECODER_RELEASE_DELAY_MS = 600L
+
+        /** 画面停滞阈值：超过这么久没有新帧即视为 video renderer 卡住（400ms 心跳判定）。 */
+        const val VIDEO_STALL_THRESHOLD_MS = 2_000L
+
+        /** 连续这么多次心跳都判定停滞才自愈，滤掉解码瞬断/单次抖动（约 1.2 秒）。 */
+        const val VIDEO_STALL_CONFIRM_HITS = 3
+
+        /**
+         * seek 自愈后的观察期：这段时间内即便仍无帧也不判降级，给 decoder flush 与
+         * 关键帧重出留时间，避免把「慢恢复」误判成「seek 无效」。观察期过仍无帧才重建。
+         */
+        const val VIDEO_STALL_SEEK_GRACE_MS = 2_000L
 
         /** 单集内解码类错误的最大自愈次数，超过就如实报错，避免无限重试。 */
         const val MAX_DECODE_RETRIES = 4

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.components
 
+import android.view.KeyEvent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -9,16 +10,20 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,13 +35,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -194,6 +204,128 @@ private fun ChoiceRow(choice: Choice, selected: Boolean, onClick: () -> Unit) {
         Spacer(Modifier.weight(1f))
         if (choice.hint != null) {
             Text(choice.hint, style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
+        }
+    }
+}
+
+/**
+ * 遥控器友好的连续滑块弹窗：焦点自动落在滑轨上，左右键按 step 微调，
+ * 确定/完成键提交并关闭。每一步都实时回调 onPreview，用于所见即所得的即时缩放。
+ * 用于界面缩放等需要平滑调节（而非离散选项）的场景。
+ */
+@Composable
+fun SliderDialog(
+    title: String,
+    value: Int,
+    min: Int,
+    max: Int,
+    step: Int,
+    format: (Int) -> String,
+    onPreview: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var current by remember(value) { mutableIntStateOf(value) }
+    val trackFocus = remember { FocusRequester() }
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    LaunchedEffect(Unit) { runCatching { trackFocus.requestFocus() } }
+
+    fun move(delta: Int) {
+        val next = (current + delta).coerceIn(min, max)
+        if (next != current) {
+            current = next
+            onPreview(next)
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier
+                .widthIn(min = d(360), max = d(480))
+                .clip(RoundedCornerShape(d(24)))
+                .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
+                .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
+                .padding(d(26)),
+        ) {
+            Text(title, style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(d(20)))
+            Text(
+                format(current),
+                style = MaterialTheme.typography.displaySmall,
+                color = if (focused) Rouge.Bright else Paper.Pure,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.CenterHorizontally),
+            )
+            Spacer(Modifier.height(d(20)))
+
+            // 滑轨：focusable 节点，方向键左右调档；点击轨道任意位置也能直接跳转。
+            // onKeyEvent 必须在 focusable 之前，才能拦截焦点节点的按键。
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(d(44))
+                    .clip(RoundedCornerShape(d(12)))
+                    .onKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                        when (event.nativeKeyEvent.keyCode) {
+                            KeyEvent.KEYCODE_DPAD_LEFT -> { move(-step); true }
+                            KeyEvent.KEYCODE_DPAD_RIGHT -> { move(step); true }
+                            else -> false // 上/下与确定键交给系统做焦点移动 / 触发完成按钮
+                        }
+                    }
+                    .focusRequester(trackFocus)
+                    .focusable(interactionSource = interaction)
+                    .pointerInput(min, max, step) {
+                        detectTapGestures { offset ->
+                            val ratio = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            val raw = min + ratio * (max - min)
+                            val snapped = min + ((raw - min) / step + 0.5f).toInt() * step
+                            val next = snapped.coerceIn(min, max)
+                            if (next != current) {
+                                current = next
+                                onPreview(next)
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                val thumb = d(22)
+                val fraction = (current - min).toFloat() / (max - min).toFloat()
+                // 轨道底线
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(d(8))
+                        .clip(RoundedCornerShape(d(4)))
+                        .background(Color(0x1FFFFFFF)),
+                )
+                // 已填充段
+                Box(
+                    Modifier
+                        .width(maxWidth * fraction)
+                        .height(d(8))
+                        .clip(RoundedCornerShape(d(4)))
+                        .background(Rouge.Core),
+                )
+                // 滑块圆点
+                Box(
+                    Modifier
+                        .offset(x = (maxWidth * fraction) - thumb / 2)
+                        .size(thumb)
+                        .clip(CircleShape)
+                        .background(if (focused) Rouge.Bright else Paper.Pure)
+                        .border(d(2f), Rouge.Core, CircleShape),
+                )
+            }
+            // 刻度提示
+            Text(
+                "◀ 左键 −$step%　　右键 +$step% ▶",
+                style = MaterialTheme.typography.bodySmall,
+                color = Paper.Tertiary,
+                modifier = Modifier.align(Alignment.CenterHorizontally),
+            )
+            Spacer(Modifier.height(d(16)))
+            TextButtonRow("完成", onDismiss)
         }
     }
 }

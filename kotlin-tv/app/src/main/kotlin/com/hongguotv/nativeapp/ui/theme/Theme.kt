@@ -38,13 +38,17 @@ private val MidnightScheme = darkColorScheme(
  * 浅色主题会让海报失去沉浸度，也会破坏焦点描边的层次。
  */
 @Composable
-fun HongguoTheme(content: @Composable () -> Unit) {
+fun HongguoTheme(
+    /** 用户在设置里选的界面缩放（1f = 100%）。与屏幕/系统字体缩放相乘，等比放大字体、圆角与布局。 */
+    userScale: Float = 1f,
+    content: @Composable () -> Unit,
+) {
     val configuration = LocalConfiguration.current
     val widthDp = configuration.screenWidthDp.toFloat()
     val heightDp = configuration.screenHeightDp.toFloat()
     // 系统字体缩放一并计入，避免大字号辅助模式下布局溢出。
     val fontScale = configuration.fontScale
-    val rawScale = minOf(widthDp / 1280f, heightDp / 720f).coerceIn(0.62f, 2.6f) * fontScale.coerceIn(0.85f, 1.3f)
+    val rawScale = minOf(widthDp / 1280f, heightDp / 720f).coerceIn(0.62f, 2.6f) * fontScale.coerceIn(0.85f, 1.3f) * userScale
     val metrics = remember(rawScale, widthDp) {
         UiMetrics(scale = rawScale, compact = widthDp < 1000f)
     }

@@ -7,7 +7,12 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.view.WindowCompat
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.hongguotv.nativeapp.ui.data.AppViewModel
@@ -35,7 +40,13 @@ class ComposeActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyFullscreen()
         setContent {
-            HongguoTheme {
+            // 界面缩放：主题只订阅 uiScale 这一个字段，避免整棵 AppState 的高频变化
+            // （toast/首页列表等）也都触发这一层重组。改动缩放后 distinctUntilChanged
+            // 只在数值真正变化时发射，立即按新系数重组整棵视图树。
+            val uiScale by remember(viewModel) {
+                viewModel.state.map { it.uiScale }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(initialValue = viewModel.state.value.uiScale)
+            HongguoTheme(userScale = uiScale / 100f) {
                 HongguoApp(viewModel)
             }
         }

@@ -405,6 +405,9 @@ private fun PhonePane(
     var target by remember { mutableStateOf(InputTarget.PHONE) }
     var showCountryPicker by remember { mutableStateOf(false) }
     val codeFocus = remember { FocusRequester() }
+    // 区号 chip 嵌在手机号框内部，默认方向键导航只在兄弟节点里找，钻不进框内。
+    // 给它专属 requester，由号码框的 left 显式指向，才能用左键选中。
+    val countryChipFocus = remember { FocusRequester() }
     androidx.compose.runtime.LaunchedEffect(state.codeSent) {
         if (state.codeSent) {
             target = InputTarget.CODE
@@ -460,8 +463,16 @@ private fun PhonePane(
                 onClick = { target = InputTarget.PHONE },
                 focusRequester = if (target == InputTarget.PHONE) entryFocus else null,
                 upFocus = upFocus,
+                leftFocus = countryChipFocus,
                 valueLeading = {
-                    CountryCodeChip(code = state.countryCode, onClick = { showCountryPicker = true })
+                    CountryCodeChip(
+                        code = state.countryCode,
+                        onClick = { showCountryPicker = true },
+                        focusRequester = countryChipFocus,
+                        // 只在号码框持有 entryFocus 时回指它：验证码模式下号码框 focusRequester 为 null，
+                        // 若仍指向会请求到已解绑的 requester（HomeScreen 有同类事故注释）。
+                        rightFocus = if (target == InputTarget.PHONE) entryFocus else null,
+                    )
                 },
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -635,12 +646,19 @@ private fun CountryCodePicker(
 
 /** 区号 chip：手机号框左侧的 +86，点击弹出区号列表。 */
 @Composable
-private fun CountryCodeChip(code: String, onClick: () -> Unit) {
+private fun CountryCodeChip(
+    code: String,
+    onClick: () -> Unit,
+    focusRequester: FocusRequester? = null,
+    rightFocus: FocusRequester? = null,
+) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     Box(
         Modifier
             .height(d(50))
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .then(if (rightFocus != null) Modifier.focusProperties { right = rightFocus } else Modifier)
             .clip(RoundedCornerShape(d(12)))
             .background(if (focused) Color(0x1AF2415A) else Color(0x0AFFFFFF))
             .border(
@@ -678,6 +696,7 @@ private fun InputField(
     onClick: () -> Unit,
     focusRequester: FocusRequester? = null,
     upFocus: FocusRequester? = null,
+    leftFocus: FocusRequester? = null,
     valueLeading: @Composable (() -> Unit)? = null,
     trailing: @Composable (() -> Unit)? = null,
 ) {
@@ -700,7 +719,14 @@ private fun InputField(
                 .graphicsLayer { scaleX = scale; scaleY = scale }
                 .height(d(64))
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-                .then(if (upFocus != null) Modifier.focusProperties { up = upFocus } else Modifier)
+                .then(
+                    if (upFocus != null || leftFocus != null) {
+                        Modifier.focusProperties {
+                            if (upFocus != null) up = upFocus
+                            if (leftFocus != null) left = leftFocus
+                        }
+                    } else Modifier
+                )
                 .clip(shape)
                 .background(
                     Brush.linearGradient(

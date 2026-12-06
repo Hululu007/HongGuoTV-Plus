@@ -101,6 +101,7 @@ import com.hongguotv.nativeapp.ui.components.AppDialog
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.Choice
 import com.hongguotv.nativeapp.ui.components.ChoiceDialog
+import com.hongguotv.nativeapp.ui.components.SliderDialog
 import com.hongguotv.nativeapp.ui.components.ComponentLicenseDialog
 import com.hongguotv.nativeapp.ui.components.SoftwareInfoDialog
 import com.hongguotv.nativeapp.ui.components.TvButton
@@ -167,6 +168,7 @@ fun SettingsScreen(
         }
     }
     var choice by remember { mutableStateOf<ChoiceRequest?>(null) }
+    var slider by remember { mutableStateOf<SliderRequest?>(null) }
     var confirm by remember { mutableStateOf<ConfirmRequest?>(null) }
     var blockEditor by remember { mutableStateOf(false) }
     var customDns by remember { mutableStateOf(false) }
@@ -316,7 +318,7 @@ fun SettingsScreen(
                 when (section) {
                     SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm) { choice = it }
                     SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { blockEditor = true }, { confirm = it })
-                    SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm) { choice = it }
+                    SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm, { choice = it }) { slider = it }
                     SettingsSection.CONTROL -> controlPanel(snapshot, vm) { choice = it }
                     SettingsSection.LAYOUT -> layoutPanel(
                         navLayout = navLayout,
@@ -364,6 +366,21 @@ fun SettingsScreen(
                 choice = null
             },
             onDismiss = { choice = null },
+        )
+    }
+    slider?.let { request ->
+        SliderDialog(
+            title = request.title,
+            value = request.value,
+            min = request.min,
+            max = request.max,
+            step = request.step,
+            format = request.format,
+            onPreview = request.onPreview,
+            onDismiss = {
+                request.onDismiss()
+                slider = null
+            },
         )
     }
     confirm?.let { request ->
@@ -730,6 +747,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
     snapshot: SettingsSnapshot,
     vm: AppViewModel,
     onChoice: (ChoiceRequest) -> Unit,
+    onSlider: (SliderRequest) -> Unit,
 ) {
     item {
         SettingRow(
@@ -759,6 +777,27 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
                         HeroSource.entries.map { Choice(it.storedValue, it.label) },
                         snapshot.heroSource,
                     ) { vm.setHeroSource(HeroSource.fromStored(it)) },
+                )
+            },
+        )
+    }
+    item {
+        SettingRow(
+            title = "界面缩放",
+            description = "左右键 10% 逐档调节，即时预览；100% 为原始大小",
+            value = if (snapshot.uiScale == 100) "默认" else "${snapshot.uiScale}%",
+            onClick = {
+                onSlider(
+                    SliderRequest(
+                        title = "界面缩放",
+                        value = snapshot.uiScale,
+                        min = 80,
+                        max = 200,
+                        step = 10,
+                        format = { if (it == 100) "默认" else "$it%" },
+                        onPreview = { vm.previewUiScale(it) },
+                        onDismiss = { vm.commitUiScale() },
+                    ),
                 )
             },
         )
@@ -1596,6 +1635,17 @@ private data class ChoiceRequest(
     val choices: List<Choice>,
     val selected: String,
     val onPick: (String) -> Unit,
+)
+
+private data class SliderRequest(
+    val title: String,
+    val value: Int,
+    val min: Int,
+    val max: Int,
+    val step: Int,
+    val format: (Int) -> String,
+    val onPreview: (Int) -> Unit,
+    val onDismiss: () -> Unit,
 )
 
 private data class ConfirmRequest(

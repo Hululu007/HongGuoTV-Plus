@@ -407,6 +407,10 @@ class Library(context: Context) {
     var videoInfoMode: Int
         get() = prefs.getInt("videoInfoMode", 0).coerceIn(0, 3)
         set(value) { prefs.edit().putInt("videoInfoMode", value.coerceIn(0, 3)).apply() }
+    /** 界面整体缩放百分比：100 为原尺寸，供字体偏小的电视调大。范围 80–200。 */
+    var uiScale: Int
+        get() = prefs.getInt("uiScale", 100).coerceIn(80, 200)
+        set(value) { prefs.edit().putInt("uiScale", value.coerceIn(80, 200)).apply() }
     var showNetworkSpeed: Boolean
         get() = prefs.getBoolean("showNetworkSpeed", false)
         set(value) { prefs.edit().putBoolean("showNetworkSpeed", value).apply() }

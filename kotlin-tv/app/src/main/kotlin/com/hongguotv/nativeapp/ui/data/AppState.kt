@@ -227,6 +227,8 @@ data class SettingsSnapshot(
     val autoDowngradeNonAligned: Boolean = false,
     val seekStepSeconds: Int = 10,
     // ---- 画面 ----
+    /** 界面整体缩放百分比，100 为原尺寸；驱动字体、圆角与布局尺寸（见 Theme.kt）。 */
+    val uiScale: Int = 100,
     val posterColumns: Int = 0,
     /** 首页大海报的取数来源，见 [com.hongguotv.nativeapp.HeroSource]，默认综合。 */
     val heroSource: String = "mixed",
@@ -380,6 +382,8 @@ data class AppState(
     val toast: String? = null,
     /** 设置项被改写时自增，让设置页快照重新计算。 */
     val settingsRevision: Int = 0,
+    /** 界面整体缩放百分比，100 为原尺寸。主题层订阅它以即时重组整棵视图树。 */
+    val uiScale: Int = 100,
 )
 
 /**
