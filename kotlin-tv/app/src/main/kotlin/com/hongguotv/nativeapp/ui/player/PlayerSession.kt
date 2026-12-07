@@ -155,11 +155,21 @@ class PlayerSession(
         private set
 
     /**
-     * 会话内每集观看进度（集号 → 0..1）。历史库按剧只存一条（当前集），没有每集独立记录，
-     * 所以选集抽屉的进度环只能显示「本次进入播放页后看过的集」。切集/离开时由 [save] 记录。
-     * 不写盘、不上云，纯会话内 UI 状态。
+     * 每集观看进度（集号 → 0..1），供选集抽屉的进度环显示。
+     * 由 [save]/切集时写入并落到本地持久化（[Library.saveEpisodeProgress]）；进入本剧时
+     * 通过 [reloadEpisodeProgress] 从本地读回，因此从详情页/播放页任何入口进来，
+     * 之前看过的集数都能显示进度，而不只是「本次进入后看过的集」。
      */
     val episodeProgress = mutableStateMapOf<Int, Float>()
+
+    /**
+     * 从本地持久化加载当前剧的每集进度到会话表。先清空，避免换剧/换季时把上一部剧的进度串进来。
+     * 纯本地读取（[Library.episodeProgress] 走同步 prefs），不阻塞首帧；失败时保留空表即可。
+     */
+    private fun reloadEpisodeProgress() {
+        episodeProgress.clear()
+        runCatching { episodeProgress.putAll(library.episodeProgress(series.id)) }
+    }
 
     var error by mutableStateOf<String?>(null)
         private set
@@ -959,6 +969,8 @@ class PlayerSession(
     }
 
     init {
+        // 选集抽屉的进度环要显示「之前看过的集」，进入时先从本地读回每集进度。
+        reloadEpisodeProgress()
         PlaybackDiagnostics.beginSession(series.id, currentEpisodeId, index, extras.seamlessPlayback)
         PlaybackDiagnostics.event("PLAYER_SESSION_INIT", "session initialized", mapOf(
             "episodeCount" to episodes.size, "quality" to library.maxQuality,
@@ -3041,6 +3053,8 @@ class PlayerSession(
             nonAlignedDowngraded = false
             series = next.series
             episodes = next.episodes
+            // 换季后选集抽屉要显示新一季看过的集：清掉旧季进度并从本地读回。
+            reloadEpisodeProgress()
             seasonNotice = "《${next.series.title}》已上线，继续播放"
             prepare(0, 0L, allowStandbyWait = false)
             crossSeasonJob = null
@@ -3076,6 +3090,8 @@ class PlayerSession(
         error = null
         series = next
         episodes = nextEpisodes
+        // 换剧后选集抽屉显示新剧看过的集：清掉旧剧进度并从本地读回。
+        reloadEpisodeProgress()
         // 先把 index 归零到新剧首集：这样 prepare 内 saveLeavingEpisode 的守卫
         // (index != 0 || duration > 0 || position > 0) 全为 false，不会用新剧身份重复保存旧进度。
         index = 0

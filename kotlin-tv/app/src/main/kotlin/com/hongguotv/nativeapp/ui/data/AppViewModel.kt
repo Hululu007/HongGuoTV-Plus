@@ -626,13 +626,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 综合模式三类各取 2 部共 6 部；单选模式只取该类 6 部。
      */
     private suspend fun fetchHeroSeed(source: HeroSource): List<Series> = coroutineScope {
-        val types = when (source) {
+        // 「接着看」直接用本地观影记录，不走网络分类取数。记录按更新时间倒序（library.history()），
+        // 取最多 6 部且过滤已看完的剧；无记录时回退到「综合」，保证首次安装/未观看时主视觉不空白。
+        // 设置值仍是 RESUME，等产生观影记录后由 syncWatchHistory 触发重算，自动切回真实接着看数据。
+        if (source == HeroSource.RESUME) {
+            val resume = library.history()
+                .filterNot { library.watched(it.series.id) }
+                .map { it.series }
+                .filter { it.cover.isNotBlank() }
+                .distinctBy { it.id }
+                .take(HERO_TAKE)
+            if (resume.isNotEmpty()) return@coroutineScope resume
+            // 无观影记录：回退综合取数，下面按 MIXED 继续。
+        }
+        val effective = if (source == HeroSource.RESUME) HeroSource.MIXED else source
+        val types = when (effective) {
             HeroSource.MIXED -> listOf(ContentType.SHORT, ContentType.COMIC, ContentType.AI)
             HeroSource.SHORT -> listOf(ContentType.SHORT)
             HeroSource.COMIC -> listOf(ContentType.COMIC)
             HeroSource.AI -> listOf(ContentType.AI)
+            HeroSource.RESUME -> listOf(ContentType.SHORT, ContentType.COMIC, ContentType.AI) // 不可达，兜底
         }
-        val perType = if (source == HeroSource.MIXED) HERO_MIXED_PER_TYPE else HERO_TAKE
+        val perType = if (effective == HeroSource.MIXED) HERO_MIXED_PER_TYPE else HERO_TAKE
         val groups = types.map { type ->
             async {
                 runCatching { repository.home(HERO_PAGE, type) }.getOrNull()
@@ -642,7 +657,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .orEmpty()
             }
         }.awaitAll()
-        if (source != HeroSource.MIXED) {
+        if (effective != HeroSource.MIXED) {
             groups.flatten()
         } else {
             // 综合模式按「真人、漫剧、AI、真人、漫剧、AI」轮转交错，而不是同类排在一起，
@@ -741,8 +756,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val history = library.history().filterNot { library.watched(it.series.id) }
         val updates = library.favorites().filter { library.favoriteUpdate(it.id)?.hasUpdate == true }
         val later = library.later()
+        // 首页大海报已设为「接着看」时，下方「接着看」片单不再重复展示同一批剧。
+        val resumeShownAsHero = HeroSource.fromStored(extras.heroSource) == HeroSource.RESUME
         val shelves = buildList {
-            if (history.isNotEmpty()) {
+            if (history.isNotEmpty() && !resumeShownAsHero) {
                 add(
                     Shelf(
                         key = "resume",
@@ -1489,6 +1506,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!library.isLoaded) return
         refreshLibraryState()
         republishHome()
+        // 首页大海报设为「接着看」时，观影记录会改变 hero 内容：
+        // 首次观看前是综合兜底，产生记录后要自动切成真实接着看。这里重取一次种子。
+        // 只重取 hero，不动货架/网络推荐，避免退出播放页时整页重拉。
+        if (HeroSource.fromStored(extras.heroSource) == HeroSource.RESUME) {
+            heroJob?.cancel()
+            heroJob = viewModelScope.launch {
+                val seed = withContext(Dispatchers.IO) {
+                    runCatching { fetchHeroSeed(HeroSource.RESUME) }.getOrDefault(emptyList())
+                }
+                if (seed.isEmpty()) return@launch
+                homeHeroSeed = seed
+                homeHeroSeedSource = HeroSource.RESUME
+                publishHome(loading = _state.value.home.loading)
+            }
+        }
     }
 
     /**

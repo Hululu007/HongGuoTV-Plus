@@ -203,7 +203,7 @@ fun LibraryScreen(
                             Text("追剧", style = MaterialTheme.typography.displaySmall, color = Paper.Pure, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.height(d(6)))
                             Text(
-                                "收藏 ${favorites.size} · 看过 ${history.size} · 预约 ${reservations.size}",
+                                "看过 ${history.size} · 收藏 ${favorites.size} · 预约 ${reservations.size}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Paper.Tertiary,
                             )

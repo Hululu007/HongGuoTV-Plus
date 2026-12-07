@@ -113,12 +113,25 @@ class HongguoJsContent(
                 ?.takeIf { it.isNotBlank() }
         }
         if (episodes.isEmpty()) throw IOException("详情没有返回分集")
+        // JS 的 detail 已在 drama 里下发 score / heat / views，但旧版 bridge 只读了 tags，
+        // 把 social 写死成空对象，导致详情页评分/热度 chip 永远不显示。这里补上：
+        // 评分可能是 "9.2" 或 "9.2分" 这类文本，先取数字再校验 0..10，异常值当无评分；
+        // 热度是官方 secondary_info 文本（如 "12.3万热度"），过长截断避免撑破标题行。
+        val rawScore = drama.optString("score")
+        val parsedScore = rawScore.toDoubleOrNull()
+            ?: Regex("""\d+(?:\.\d+)?""").find(rawScore)?.value?.toDoubleOrNull()
+            ?: 0.0
+        val rating = if (parsedScore in 0.0..10.0) parsedScore else 0.0
+        val heatText = drama.optString("heat").take(16)
         return Detail(
             series = series,
             episodes = episodes,
             related = emptyList(),
             sameName = emptyList(),
-            social = SeriesSocial(),
+            social = SeriesSocial(
+                rating = rating,
+                heatText = heatText,
+            ),
             // 脚本 2026.11.26 起在 detail 里下发 actors；旧脚本没有该字段，
             // 解析成空列表即可，UI 会自动隐藏演员栏。
             actors = data.optJSONArray("actors").mapActors(),

@@ -34,6 +34,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowBackIosNew
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
@@ -75,6 +77,7 @@ import com.hongguotv.nativeapp.ui.components.RoundIconButton
 import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.ThinProgress
 import com.hongguotv.nativeapp.ui.components.TvButton
+import com.hongguotv.nativeapp.ui.components.focusDownTo
 import com.hongguotv.nativeapp.ui.components.focusUpTo
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.data.ActorState
@@ -654,10 +657,20 @@ private fun EpisodeSection(
     onSeason: (Series) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    // 展开标签存在时才建立焦点链；剧集 ≤24 时没有展开按钮，不能把 focus 指向悬空 requester。
+    val hasToggle = episodes.size > 24
+    // 网格第 0 格：展开标签 down 落到它、它 up 回到展开标签，形成顺路的焦点闭环。
+    val firstCellFocus = remember { FocusRequester() }
     Column(Modifier.padding(horizontal = ui.gutter)) {
         // 多季才显示切换条：三五个季签一行排开，比整排海报省一大块高度。
         if (seasons.size > 1) {
-            SeasonStrip(seasons = seasons, currentId = currentId, foci = seasonFoci, onSelect = onSeason)
+            SeasonStrip(
+                seasons = seasons,
+                currentId = currentId,
+                foci = seasonFoci,
+                onSelect = onSeason,
+                currentDownFocus = toggleFocus.takeIf { hasToggle },
+            )
             Spacer(Modifier.height(d(18)))
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -665,13 +678,15 @@ private fun EpisodeSection(
                 title = "选集",
                 subtitle = listOfNotNull(seasonLabel, "共 ${episodes.size} 集").joinToString(" · "),
             )
-            Spacer(Modifier.weight(1f))
-            if (episodes.size > 24) {
-                TvButton(
-                    text = if (expanded) "收起" else "展开全部",
+            // 「展开全部」做成标题内联小标签：平时灰字融入排版，聚焦才点亮；
+            // 去掉 weight 占位，标签紧跟副标题，读起来是一句话，且正落在第 1 格上方。
+            if (hasToggle) {
+                ExpandToggleInline(
+                    expanded = expanded,
                     onClick = onToggleExpand,
-                    tone = ButtonTone.Quiet,
                     focusRequester = toggleFocus,
+                    downFocus = firstCellFocus,
+                    upFocus = seasonFoci[currentId],
                 )
             }
         }
@@ -690,6 +705,8 @@ private fun EpisodeSection(
                                 current = index == resumeIndex,
                                 progress = episodeProgress[index] ?: 0f,
                                 modifier = Modifier.weight(1f),
+                                focusRequester = if (index == 0 && hasToggle) firstCellFocus else null,
+                                upFocus = if (index == 0 && hasToggle) toggleFocus else null,
                                 onClick = {
                                     val start = if (index == resumeIndex) resumePosition else 0L
                                     onPlay(index, start)
@@ -731,6 +748,8 @@ private fun SeasonStrip(
     currentId: String,
     foci: Map<String, FocusRequester>,
     onSelect: (Series) -> Unit,
+    /** 当前季签按「下」要落到的目标（展开标签）；多季且有展开按钮时才传。 */
+    currentDownFocus: FocusRequester? = null,
 ) {
     Row(
         Modifier
@@ -743,6 +762,7 @@ private fun SeasonStrip(
                 entry = entry,
                 current = entry.series.id == currentId,
                 focusRequester = foci[entry.series.id],
+                downFocus = if (entry.series.id == currentId) currentDownFocus else null,
                 onClick = { if (entry.series.id != currentId) onSelect(entry.series) },
             )
         }
@@ -755,12 +775,14 @@ private fun SeasonChip(
     current: Boolean,
     focusRequester: FocusRequester?,
     onClick: () -> Unit,
+    downFocus: FocusRequester? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     Row(
         Modifier
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .focusDownTo(downFocus)
             .clip(RoundedCornerShape(d(999)))
             .background(
                 when {
@@ -835,12 +857,73 @@ internal fun SectionTitle(title: String, subtitle: String? = null) {
     }
 }
 
+/**
+ * 「展开全部 / 收起」内联标签：作为标题副标题的一部分，而不是独立按钮。
+ * 平时是灰色小字，融进「选集 · 共 N 集」这一行；聚焦时点亮成淡红底 + 红描边 + 白字，
+ * 并带一个下拉箭头，让遥控器用户一眼看出这里能按、按了会展开。
+ * 焦点链：当前季签 ↓ 本标签 ↓ 第 1 格；第 1 格 ↑ 回本标签（由调用方用 focusProperties 串起）。
+ */
 @Composable
-private fun EpisodeCell(index: Int, current: Boolean, progress: Float = 0f, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun ExpandToggleInline(
+    expanded: Boolean,
+    onClick: () -> Unit,
+    focusRequester: FocusRequester,
+    downFocus: FocusRequester,
+    upFocus: FocusRequester?,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    // 轻微放大即可：这是内联文字标签，放大过头会挤到旁边的副标题。
+    val scale by animateFloatAsState(if (focused) 1.05f else 1f, tween(150), label = "expandToggle")
+    Row(
+        modifier = Modifier
+            .focusRequester(focusRequester)
+            .focusUpTo(upFocus)
+            .focusDownTo(downFocus)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(d(8)))
+            .background(if (focused) Color(0x33F2415A) else Color.Transparent)
+            .border(
+                d(1.2f),
+                if (focused) Rouge.Bright else Color.Transparent,
+                RoundedCornerShape(d(8)),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = d(9), vertical = d(4)),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            if (expanded) "收起" else "展开全部",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (focused) Paper.Pure else Paper.Secondary,
+            fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
+        )
+        Spacer(Modifier.width(d(2)))
+        Icon(
+            imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+            contentDescription = null,
+            tint = if (focused) Paper.Pure else Paper.Tertiary,
+            modifier = Modifier.size(d(12)),
+        )
+    }
+}
+
+@Composable
+private fun EpisodeCell(
+    index: Int,
+    current: Boolean,
+    progress: Float = 0f,
+    modifier: Modifier = Modifier,
+    focusRequester: FocusRequester? = null,
+    upFocus: FocusRequester? = null,
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     Box(
         modifier
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .focusUpTo(upFocus)
             .height(d(46))
             .clip(RoundedCornerShape(d(9)))
             .background(

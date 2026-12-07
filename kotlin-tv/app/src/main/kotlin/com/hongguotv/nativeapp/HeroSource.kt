@@ -8,13 +8,16 @@ package com.hongguotv.nativeapp
  * 的重复感，也不占用货架的推荐位。
  *
  * - [MIXED]：三类各取 2 部，共 6 部，兼顾内容广度；
- * - [SHORT] / [COMIC] / [AI]：只取对应分类的第 2 页 6 部，适合只想主推某一类的场景。
+ * - [SHORT] / [COMIC] / [AI]：只取对应分类的第 2 页 6 部，适合只想主推某一类的场景；
+ * - [RESUME]：直接用本地「接着看」（最多 6 部）。无观影记录时回退到 [MIXED]，
+ *   避免首次安装/未观看时主视觉空白；产生记录后自动切回真实接着看数据。
  */
 enum class HeroSource(val storedValue: String, val label: String) {
     MIXED("mixed", "综合"),
     SHORT("short", "真人剧"),
     COMIC("comic", "漫剧"),
     AI("ai", "AI 剧"),
+    RESUME("resume", "接着看"),
     ;
 
     companion object {
