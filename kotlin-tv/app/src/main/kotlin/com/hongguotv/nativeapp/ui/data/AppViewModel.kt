@@ -731,13 +731,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 首屏不会出现「大图 + 正下方就是同一部」的重复，也不占用货架的推荐位。
         // 候选未就绪（冷启动命中缓存）或该分类内容不足时，退回货架第 4 部之后兜底，
         // 保证主视觉永不空窗。
+        val heroSource = HeroSource.fromStored(extras.heroSource)
         val heroSeed = homeHeroSeed
-            .takeIf { homeHeroSeedSource == HeroSource.fromStored(extras.heroSource) }
+            .takeIf { homeHeroSeedSource == heroSource }
             .orEmpty()
             .filterNot { it.id in hidden }
+        // 「接着看」模式：只要 seed 有数据（哪怕只有 1 条），就只展示这些观影记录本身，
+        // 不再用货架里别的剧补足到 6 部——补足进来的推荐剧是「其它数据」，会冲淡接着看的语义。
+        // 只有 seed 完全为空（既无观影记录、综合兜底也没取到）时才用货架补足，避免主视觉空窗。
+        val resumeShownAsHero = heroSource == HeroSource.RESUME
         val hero = buildList {
             addAll(heroSeed)
-            if (size < HERO_TAKE) {
+            if (size < HERO_TAKE && !(resumeShownAsHero && heroSeed.isNotEmpty())) {
                 addAll(short.drop(3))
                 addAll(comic.drop(3))
                 addAll(ai.drop(3))
@@ -757,7 +762,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val updates = library.favorites().filter { library.favoriteUpdate(it.id)?.hasUpdate == true }
         val later = library.later()
         // 首页大海报已设为「接着看」时，下方「接着看」片单不再重复展示同一批剧。
-        val resumeShownAsHero = HeroSource.fromStored(extras.heroSource) == HeroSource.RESUME
+        // resumeShownAsHero 在上方 hero 组装时已算好，这里直接复用。
         val shelves = buildList {
             if (history.isNotEmpty() && !resumeShownAsHero) {
                 add(
