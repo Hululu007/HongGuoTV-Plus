@@ -80,10 +80,17 @@ class JsScriptRunner(
                 try {
                     val waitStarted = SystemClock.elapsedRealtime()
                     // 首次调用触发全局池预热（串行 create）；之后运行期只借还，不再 create/close。
-                    val runtime = JsRuntimeThreads.borrow()
+                    // 优先级从协程上下文读：取流路径会包 JsPriority.INTERACTIVE，可占预留位，
+                    // 不用排在前面的后台预热之后；其余调用默认走后台队列。
+                    val interactive = JsPriority.isInteractive(currentCoroutineContext())
+                    val runtime = JsRuntimeThreads.borrow(interactive)
                     JsRuntimeDiagnostics.event(
                         "JS_RUNTIME_ACQUIRED",
-                        mapOf("function" to function, "waitMs" to (SystemClock.elapsedRealtime() - waitStarted)),
+                        mapOf(
+                            "function" to function,
+                            "waitMs" to (SystemClock.elapsedRealtime() - waitStarted),
+                            "interactive" to interactive,
+                        ),
                     )
                     try {
                         withContext(jobDispatcher) {

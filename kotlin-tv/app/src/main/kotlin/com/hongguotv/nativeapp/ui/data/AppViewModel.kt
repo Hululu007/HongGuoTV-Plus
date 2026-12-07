@@ -118,6 +118,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val accountPrefs = app.getSharedPreferences("compose-account-v1", Context.MODE_PRIVATE)
     /** 云同步状态仓库：按账号隔离开关、墓碑与同步游标。 */
     private val syncStore = SyncStore(app)
+    /** 划过剧去重：3 天内不再出现在启动推荐 feed 池。 */
+    private val swipedStore = com.hongguotv.nativeapp.SwipedStore(app)
+    /**
+     * 推荐 feed 的分页游标（跨进程）。对齐官方「游标只前进」的做法：
+     * 冷启动不再固定从第 1 页重来，否则脚本会重置分页会话，每次开机都给同一批。
+     */
+    private val feedCursor = com.hongguotv.nativeapp.FeedCursorStore(app)
+    /**
+     * 下一次冷启动的首屏预取：游标之后、尚未进池的一页。
+     * 冷启动优先用它起播，保证「每次开机的第一屏是上次没看过的那一页」。
+     */
+    private val nextScreenStore = com.hongguotv.nativeapp.NextScreenStore(app)
 
     /** 脚本热更新器：走共享连接池与统一 DNS，检查结果持久化在独立 prefs。 */
     private val scriptUpdater = JsScriptUpdater(app, repository.http)
@@ -164,6 +176,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _startupCandidates = MutableStateFlow<List<Series>>(emptyList())
     val startupCandidates: StateFlow<List<Series>> = _startupCandidates.asStateFlow()
     private var startupFillJob: Job? = null
+    /**
+     * 起播后的「整池地址预热」独立任务。
+     *
+     * 从 [startupFillJob] 拆出来的原因：用户一进来就按上下键切剧时，要把这批排在
+     * JS 闸门里的预热任务整体作废，让这一次切剧的 resolveMedia 先拿到 runtime；
+     * 若和补池共用一个 Job，取消预热就会连翻页补池一起取消。
+     */
+    private var startupWarmJob: Job? = null
+    /**
+     * 每次切剧触发的「下一部预热」任务。同一时刻只保留最新一份：
+     * 连按上下键时旧任务的目标已经过时，继续跑只会白占闸门和流量。
+     */
+    private var neighborWarmJob: Job? = null
+    /**
+     * 信标「开启推荐放映」的单飞任务：连点多次复用同一结果。
+     * 旧实现每次点击都新起一个协程各拉一遍 feed，慢的时候会依次提交 route，
+     * 表现为「点了没反应、过一会儿连开好几个」。
+     */
+    private var indicatorEntryJob: kotlinx.coroutines.Deferred<List<Series>>? = null
 
     /** 顶栏布局（次序/显隐/直达）：独立持久化，改动即时反映到顶栏。 */
     private val navLayoutStore = com.hongguotv.nativeapp.ui.nav.NavLayoutStore(app)
@@ -182,6 +213,50 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 拿剧单后用 [playbackDetail] 补分集，缓存起来，来回切标签不再重复拉 detail。
      */
     private val categoryPools = ConcurrentHashMap<StartupCategory, List<Series>>()
+
+    /**
+     * 「首部加载」单飞任务：同一剧种的 home+detail 只跑一次。
+     *
+     * 冷启动时预热（warmStartupCategories）和用户首次切标签会**同时**想要同一个剧种的首部。
+     * 之前两边各发一次 catalogPage + detail，4 路 JS 闸门被同一批重复请求占满，互相拖到超时，
+     * 于是「切过去没内容 / 视频不切」。现在两边都 join 同一个 Deferred，只发一次请求：
+     * 预热先到就预热的结果给用户用，用户先到就同一个结果给预热用，不可能一个成功一个失败。
+     */
+    private val categoryFirstJobs = ConcurrentHashMap<StartupCategory, kotlinx.coroutines.Deferred<List<Series>>>()
+
+    /**
+     * 已补齐「整池」（[STARTUP_CATEGORY_POOL_SIZE] 部）的剧种。
+     *
+     * 与 categoryPools 的区别：首部加载只放 2 部占位，不能用「池里有几部」判断是否补全——
+     * 那样 2 部就满足 size>1 直接返回，用户上下滑永远只有 2 部可切（现象：栏目刷不动）。
+     */
+    private val categoryPoolsComplete = java.util.Collections.synchronizedSet(mutableSetOf<StartupCategory>())
+
+    /**
+     * 第一层无限滑：每个剧种的分页游标。page 是「下一页要拉的页码」，hasMore 为 false 时到底。
+     * 与 categoryPools 分工：后者仍是"已就绪可切"的池快照；这里额外记录翻页进度，
+     * 让上下键滑到池尾能继续拉下一页，而不是被 STARTUP_CATEGORY_POOL_SIZE 卡死。
+     */
+    private data class FeedPager(
+        var nextPage: Int = 2,
+        var hasMore: Boolean = true,
+        var loading: Boolean = false,
+        /** 连续「整页都是重复 ID」的次数。feed 分页常有重叠，不能因一页全重复就判到底。 */
+        var emptyStreak: Int = 0,
+    )
+    private val categoryPagers = ConcurrentHashMap<StartupCategory, FeedPager>()
+    private val categoryLoadJobs = ConcurrentHashMap<StartupCategory, Job>()
+    // 无限滑池对外：UI 订阅它拿到「可切剧列表」，随翻页实时变长。推荐池复用 startupCandidates，
+    // 这三个是真人/漫剧/AI 各自的可切列表。
+    private val _shortPool = MutableStateFlow<List<Series>>(emptyList())
+    val shortPool: StateFlow<List<Series>> = _shortPool.asStateFlow()
+    private val _comicPool = MutableStateFlow<List<Series>>(emptyList())
+    val comicPool: StateFlow<List<Series>> = _comicPool.asStateFlow()
+    private val _aiPool = MutableStateFlow<List<Series>>(emptyList())
+    val aiPool: StateFlow<List<Series>> = _aiPool.asStateFlow()
+
+    /** 已预热过的首集 vid，避免翻页/切剧时对同一部剧重复 resolveMedia。 */
+    private val warmedVids = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
 
     /**
      * 播放页是否可见。热更新在播放中不切换脚本：
@@ -425,6 +500,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         DnsSettings.update(prefs.getString("dnsProvider", DnsProvider.TENCENT.key), servers.joinToString(", "))
         touchSettings()
         toast(if (servers.isEmpty()) "自定义 DNS 已清空" else "DNS · ${servers.joinToString(", ")}")
+    }
+
+    /**
+     * 推荐放映的闸门预留开关（由播放器进入/退出时上报）。
+     *
+     * 置 1 后，后台任务（预热、翻页、补分集）最多用掉 `许可 − 1` 个，剩下一个位专门留给
+     * 播放取流——弱网下起播后台一次推十二部预热时，按一下切剧不必排在它们后面。
+     * 离开播放器立刻归零，首页/搜索不受影响。
+     */
+    /**
+     * 推荐放映期间的 VIP 闸门开关：只表达「请求预留」，是否真预留由档位裁决——
+     * 保守档（2 路）不预留，均衡及以上留 1 个专属位给取流。
+     */
+    fun setStartupGateReserve(active: Boolean) {
+        JsConcurrencySettings.setInteractiveReserve(active)
     }
 
     fun setJsConcurrency(key: String) {
@@ -1845,14 +1935,98 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 切剧时滚动预热「附近剧」的首集（TV 遥控器连切深度浅，取 6 部）。
-     * 由播放器切剧回调触发、fire-and-forget，不阻塞切剧本身；失败静默。
+     * 切剧后滚动预热「附近剧」：批量 model 预热 + 最近两部的**完整播放地址**预取。
+     *
+     * 为什么必须做完整预取：脚本的 `preloadVideos` 只把 video_model 灌进模型缓存，
+     * `stream()` 仍然要走一次完整的 `resolveMedia`（借 runtime、重新 evaluate 500KB
+     * 字节码、再签名），切过去照样有几百毫秒的「解析」。这里直接把 StreamInfo 也落进
+     * `HongguoJsStreamSource` 的 90 秒缓存，下一次切过去 `stream()` 直接命中，零脚本调用。
+     *
+     * 三条顺序约束（都是实测踩出来的）：
+     *  ① 先作废起播时那批整池预热：它们可能正排在同一把 JS 闸门里，不撤掉就挡在
+     *     本次取流前面（现象：刚进播放器就切剧，反而要等好几秒）；
+     *  ② 延后几百毫秒再预热：让这一次切剧的 resolveMedia 先拿到 runtime 与连接，
+     *     预热是「给下一次用」，绝不能和这一次抢；
+     *  ③ 只保留最新一份预热任务：连按切剧时旧目标已过时。
      */
     fun preloadNeighborSeries(series: List<com.hongguotv.core.Series>) {
         if (series.isEmpty()) return
-        val vids = series.mapNotNull { it.episodes.firstOrNull()?.takeIf { v -> v.isNotBlank() } }.distinct()
-        if (vids.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) { runCatching { batchPreloadVideos(vids) } }
+        startupWarmJob?.cancel()
+        neighborWarmJob?.cancel()
+        val modelVids = series.asSequence()
+            .mapNotNull { it.episodes.firstOrNull()?.takeIf { v -> v.isNotBlank() } }
+            .distinct()
+            .take(NEIGHBOR_MODEL_WARM)
+            .toList()
+        val fullTargets = com.hongguotv.core.SwitchWarmPolicy.fullWarm(series)
+        neighborWarmJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(NEIGHBOR_WARM_DELAY_MS)
+            if (!isActive) return@launch
+            // 一批 model 覆盖 4~6 部：一次请求，比逐部 resolveMedia 便宜得多。
+            if (modelVids.isNotEmpty()) runCatching { batchPreloadVideos(modelVids) }
+            if (!isActive) return@launch
+            // 最近两部做完整地址预取（各自一次 resolveMedia + 签名），并行两路：
+            // 再多就会和前台取流抢闸门，收益也被 90 秒的地址有效期吃掉。
+            coroutineScope {
+                fullTargets.map { target ->
+                    async(Dispatchers.IO) {
+                        if (isActive) prefetchPlayback(target.id, target.episodes.firstOrNull())
+                    }
+                }.awaitAll()
+            }
+        }
+    }
+
+    /**
+     * 用户在第一层划走某剧：记入去重，3 天内不再出现在推荐 feed 池。
+     *
+     * 只记录「划过」的历史，**当前不参与任何过滤**（黑名单已按对齐官方的需求移除）。
+     * 保留写入是为了将来排查「为什么用户反复看到同一部」时能对得上时间线，
+     * 不再影响 feed 池、序号重定位或入口候选。
+     */
+    fun markSeriesSwiped(seriesId: String) {
+        if (seriesId.isNotBlank()) swipedStore.mark(seriesId)
+    }
+
+    /**
+     * 推荐 feed 的「新鲜度」过滤点。
+     *
+     * **黑名单已移除**：不再按「3 天内划过」过滤。原因是这套过滤和官方 feed 的语义打架——
+     * 官方靠游标一直往前走保证不重复，不需要也不应该再叠一层用户级黑名单；
+     * 叠上去反而会把池子滤空，逼出「原池兜底」，看起来像去重失效。
+     *
+     * 现在重复的防线交给两件事：脚本会话内的 `state.seen`，以及 [feedCursor] 让游标
+     * 跨进程只前进、不回到第 1 页。此函数保留为唯一入口，便于将来需要时只改一处。
+     */
+    private fun freshForFeed(items: List<com.hongguotv.core.Series>): List<com.hongguotv.core.Series> = items
+
+    /**
+     * 从首页信标「再进放映」时把池旋转到「第一部没看过的剧」打头，看过的整体挪到队尾。
+     *
+     * 为什么需要它：退到首页不会杀进程，[_startupCandidates] 还是上一轮那一池。若入口直接
+     * 从池首返回，用户看到的就是「同一批、同一顺序、同一个第一集」——这正是「退首页再进还是
+     * 老样子」的直接原因。开机路径 [consumeStartupRecommendations] 早就用 `swipedStore` 做了
+     * 续播定位，只有信标入口漏了这段，两条路径行为不一致。
+     *
+     * 语义边界：**只调整起点，不删剧**（不是黑名单）。看过的仍留在队尾，滑到底还能回看；
+     * 全部看过时返回空列表，交给调用方顺着游标拉新页，而不是把同一批再推一遍。
+     */
+    private fun resumeOrdered(items: List<com.hongguotv.core.Series>): List<com.hongguotv.core.Series> {
+        if (items.size <= 1) return items
+        val at = items.indexOfFirst { !swipedStore.isSwiped(it.id) }
+        if (at < 0) return emptyList()
+        if (at == 0) return items
+        return items.drop(at) + items.take(at)
+    }
+
+    /** 两份剧单是否同序同内容（按 id 逐个比），用于避免无谓地重写池与缓存。 */
+    private fun List<com.hongguotv.core.Series>.sameOrderAs(
+        other: List<com.hongguotv.core.Series>,
+    ): Boolean {
+        if (this === other) return true
+        if (size != other.size) return false
+        for (i in indices) if (this[i].id != other[i].id) return false
+        return true
     }
 
     /** 预取首集播放地址 + 预热播放域名的 TLS；失败静默，真正播放时会再取一次。 */
@@ -3554,29 +3728,71 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         // 任务并发完全走用户设置档位（默认均衡 4 路）：不再为冷启动临时提到 8 路。
 
-        // ① 缓存命中：带分集的剧单直接起播，零网络零等待。
-        val cached = library.cachedStartupFeed()
-        if (cached.isNotEmpty()) {
+        // ① 首屏来源按「续播优先」三段：
+        //   a) 缓存里**上次没滑到**的那一段——不重复，也不跳过中间内容；
+        //   b) 整段都滑过（上次看完了）→ 用后台预取的下一页，保证是新的；
+        //   c) 都没有 → 走 ② 从游标拉。
+        // 为什么不是无脑用「下一页」：当前池里可能还有用户没滑到的剧，
+        // 直接拿下一页当首屏会把它们整段跳过，用户再想看就没有入口了。
+        val cachedAll = library.cachedStartupFeed()
+            .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+        val resumeAt = cachedAll.indexOfFirst { !swipedStore.isSwiped(it.id) }
+        val resumePool = if (resumeAt >= 0) cachedAll.drop(resumeAt) else emptyList()
+        val nextScreen = if (resumePool.isEmpty()) {
+            nextScreenStore.load().filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+        } else emptyList()
+        val firstScreenPool = resumePool.ifEmpty { nextScreen }
+        if (firstScreenPool.isNotEmpty()) {
+            if (nextScreen.isNotEmpty()) nextScreenStore.clear()
             startupConsumed = true
-            _startupCandidates.value = cached
-            val firstPage = cached.take(STARTUP_FIRST_PAGE_TAKE)
+            _startupCandidates.value = firstScreenPool
+            library.cacheStartupFeed(firstScreenPool)
+            val firstPage = firstScreenPool.take(STARTUP_FIRST_PAGE_TAKE)
             // 先同步预取首集取流地址：把「解析播放地址」的 runtime/签名网络开销
             // 提到跳播放器之前，播放器起播时直接命中缓存。必须在后台补齐之前做，
             // 否则补齐的 5 页 feed 会先占住串行 runtime，首集解析反而排队。
             prefetchStartupFirstEpisode(firstPage, onlyFirst = true)
             // 后台拉最新覆盖缓存与切剧池，推迟到首集起播后再启动（见 notifyStartupPlaybackReady）。
-            startupBackfillSeed = cached
+            startupBackfillSeed = firstScreenPool
             return@withContext firstPage
         }
 
-        // ② 缓存未命中：同步拉第 1 页（1 次运行时 + 1 次网络）就放行起播。
-        val firstPage: List<Series> = runCatching { repository.feed(1, "startup").items }
-            .getOrDefault(emptyList())
-        val usable = firstPage.filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }.distinctBy { it.id }
+        // ② 缓存未命中：从**落盘游标**继续翻，不固定从第 1 页起。
+        // 脚本里 page===1 会重置整段分页会话，每次开机都回第 1 页 = 每次都给同一批。
+        // 这里顺着上次的位置往下走，拉完把游标推进并落盘。
+        val collected = LinkedHashMap<String, Series>()
+        var page = feedCursor.load()
+        val startPage = page
+        var emptyPages = 0
+        var reachedEnd = false
+        while (
+            collected.size < STARTUP_FIRST_PAGE_TAKE &&
+            page < startPage + CONSUME_FEED_MAX_PAGES
+        ) {
+            val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
+            val items = pageData?.items ?: emptyList()
+            freshForFeed(items)
+                .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+                .forEach { collected.putIfAbsent(it.id, it) }
+            emptyPages = if (items.isEmpty()) emptyPages + 1 else 0
+            reachedEnd = pageData?.hasMore == false
+            page++
+            if (emptyPages >= 2 || reachedEnd) break
+        }
+        if (reachedEnd) feedCursor.save(1) else feedCursor.save(page)
+        val usable = collected.values.toList()
         // 首屏只取 STARTUP_FIRST_PAGE_TAKE 部：一拿到能播的剧就立即起播，不让解析/去重拖慢门控。
-        val firstCandidates = usable.take(STARTUP_FIRST_PAGE_TAKE)
+        var firstCandidates = usable.take(STARTUP_FIRST_PAGE_TAKE)
         if (firstCandidates.isEmpty()) {
-            // 第一页没有能播的剧：放行到首页，后台也不必再补。
+            // 连续空页：游标可能停在脚本已不存在的深页。重置回第 1 页，下次重开会话。
+            feedCursor.save(1)
+            // 开机场景宁可先播缓存里的剧，也不能卡在启动态或直接跳首页——那会让用户以为「自动播放坏了」。
+            firstCandidates = library.cachedStartupFeed()
+                .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+                .take(STARTUP_FIRST_PAGE_TAKE)
+        }
+        if (firstCandidates.isEmpty()) {
+            // 真正无内容（全新安装且网络失败）：放行到首页，重进时由 recommendForIndicator 再拉。
             return@withContext emptyList()
         }
         startupConsumed = true
@@ -3591,28 +3807,113 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 首页信标「开启推荐放映」用：取当前 feed 候选池，可反复调用，不受开机一次性消费约束。
-     * 池里已有（开机预热过）直接复用；没有则按需拉一页 feed 并落盘，保证关掉开机播放时
-     * 点信标仍能进入推荐流。
+     *
+     * 两条硬约束（对应实测「点击后没反应/隔一会儿打开几个」）：
+     *  1) **单飞**：连点多次只跑一个任务，其余调用 join 同一结果。否则每次点击一个协程，
+     *     各自等待几十秒后依次提交 route，看起来就是「隔一会儿打开几个」。
+     *  2) **入口不长时间阻塞**：池命中直接返回；只有内存池为空（首次安装）才从游标翻页，
+     *     且最多 [INDICATOR_FEED_MAX_PAGES] 页。不重复由「游标跨进程只前进」保证，
+     *     不靠进入时过滤——过滤会把池子滤空，反而逼出「原池兜底」，看起来像去重失效。
      */
     suspend fun recommendForIndicator(): List<Series> = withContext(Dispatchers.IO) {
-        val ready = _startupCandidates.value.filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
-        if (ready.isNotEmpty()) return@withContext ready
-        val cached = library.cachedStartupFeed().filter { it.episodes.isNotEmpty() }
+        val running = indicatorEntryJob?.takeIf { it.isActive }
+        if (running != null) {
+            return@withContext runCatching { running.await() }.getOrDefault(emptyList())
+        }
+        val job = viewModelScope.async(Dispatchers.IO) { loadIndicatorCandidates() }
+        indicatorEntryJob = job
+        val result = runCatching { job.await() }.getOrDefault(emptyList())
+        if (indicatorEntryJob === job) indicatorEntryJob = null
+        result
+    }
+
+    private suspend fun loadIndicatorCandidates(): List<Series> {
+        val rawPool = _startupCandidates.value
+            .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+        // ① 池命中：**从第一部没看过的剧起播**，而不是从池首原样再来一遍。
+        // 退到首页不杀进程，池一直在；入口若不看「看过记录」，就永远同一批同一顺序。
+        // resumeOrdered 只旋转起點、不删剧，看过的仍在队尾可回看。
+        val ready = resumeOrdered(rawPool)
+        if (ready.isNotEmpty()) {
+            if (!ready.sameOrderAs(_startupCandidates.value)) {
+                _startupCandidates.value = ready
+                library.cacheStartupFeed(ready)
+            }
+            // 只同步预取第一部：入口的可感知等待就是这一部取流的时间。
+            // 之前把首屏 6 部全串行预取，弱网下点一下要等十几秒才提交 route，
+            // 看起来就是「点了没反应」。其余邻剧由起播后的后台任务补。
+            prefetchStartupFirstEpisode(ready, onlyFirst = true)
+            return ready
+        }
+        val cached = resumeOrdered(
+            library.cachedStartupFeed().filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+        )
         if (cached.isNotEmpty()) {
             _startupCandidates.value = cached
-            return@withContext cached
+            prefetchStartupFirstEpisode(cached, onlyFirst = true)
+            return cached
         }
-        val fresh = runCatching { repository.feed(1, "indicator").items }
-            .getOrDefault(emptyList())
-            .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
-            .distinctBy { it.id }
-            .take(STARTUP_TARGET_CANDIDATES)
+        // ② 池与缓存都被滤空（近期内容基本看完了）：**顺着已有游标往后翻，不回第 1 页**。
+        // 官方 feed 的「不重复」不靠黑名单，靠游标只前进（cell_id + offset + session_id + seen）；
+        // 每次从 page 1 发起会重置分页会话，服务端从流头重新给，拿回来还是最早那批。
+        // 也必须与 refreshStartupFeedInBackground 共用 "startup" 这个 scope：
+        // 早前用 "indicator" 另起一个会话，等于把同一条信息流从头再拉一遍，内容天然重叠。
+        val pager = categoryPagers.getOrPut(StartupCategory.RECOMMEND) {
+            // 冷启动时内存里没有 pager，用落盘游标接着上次的位置；没有记录或已过期（>2h）才回 1。
+            // 绝不能无条件从 1 开始——脚本里 page===1 会重置整个分页会话，等于每次开机都从流头重来。
+            FeedPager(nextPage = feedCursor.load())
+        }
+        // 后台补齐与信标可能并发：补齐推进的是落盘游标，内存 pager 可能是旧的。
+        // 游标只前进，这里对齐到两者较大值，避免用旧 pager 把已消费的页再拉一遍（内容重复）。
+        pager.nextPage = maxOf(pager.nextPage, feedCursor.load())
+        val collected = LinkedHashMap<String, Series>()
+        var page = pager.nextPage.coerceAtLeast(1)
+        val startPage = page
+        var emptyPages = 0
+        var reachedEnd = false
+        while (
+            collected.size < STARTUP_TARGET_CANDIDATES &&
+            page < startPage + INDICATOR_FEED_MAX_PAGES
+        ) {
+            val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
+            val items = pageData?.items ?: emptyList()
+            freshForFeed(items)
+                .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+                .forEach { collected.putIfAbsent(it.id, it) }
+            page++
+            // 空页不立即判死：偶发空页不代表到底，连续两页真空才停。
+            emptyPages = if (items.isEmpty()) emptyPages + 1 else 0
+            reachedEnd = pageData?.hasMore == false
+            if (emptyPages >= 2 || reachedEnd) break
+        }
+        if (reachedEnd) {
+            // 流到底：下次必须重新开一个会话（脚本此时会换一批内容），游标回到 1。
+            pager.nextPage = 1
+            feedCursor.save(1)
+        } else {
+            // 游标只前进，并落盘：下次冷启动接着这一段，而不是回第 1 页重置会话。
+            pager.nextPage = page
+            feedCursor.save(page)
+        }
+        pager.emptyStreak = 0
+        val fresh = collected.values.take(STARTUP_TARGET_CANDIDATES)
         if (fresh.isNotEmpty()) {
             _startupCandidates.value = fresh
             library.cacheStartupFeed(fresh)
-            prefetchStartupFirstEpisode(fresh.take(STARTUP_FIRST_PAGE_TAKE))
+            prefetchStartupFirstEpisode(fresh, onlyFirst = true)
+            return fresh
         }
-        fresh
+        // ③ 首次安装、内存池为空：这是唯一允许从流头发起的场景；拉完把游标推到第 2 页，
+        // 下次进来就接着往下走，不会再从头重置会话。
+        val firstPage = runCatching { repository.feed(1, "startup").items }
+            .getOrDefault(emptyList())
+            .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
+            .distinctBy { it.id }
+        if (firstPage.isNotEmpty()) {
+            pager.nextPage = 2
+            feedCursor.save(2)
+        }
+        return firstPage
     }
 
     /**
@@ -3657,27 +3958,111 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // join 可取消，不会死锁；预热失败/被取消也照常继续补池。
             if (warmJob != null && warmJob.isActive) runCatching { warmJob.join() }
             if (!isActive) return@launch
+            // 从落盘游标继续拉，不回到第 1 页：第 1 页会重置脚本的分页会话，
+            // 每次开机都拿回流头那批。这里的 out 同时负责把游标推进到本次消费之后。
             val fresh = LinkedHashMap<String, Series>()
-            for (page in 1..STARTUP_FEED_PAGES) {
-                if (!isActive) break
-                val items: List<Series> = runCatching { repository.feed(page, "startup").items }
-                    .getOrDefault(emptyList())
+            var nextPage = feedCursor.load()
+            val startPage = nextPage
+            var emptyPages = 0
+            var reachedEnd = false
+            while (
+                fresh.size < STARTUP_TARGET_CANDIDATES &&
+                nextPage < startPage + STARTUP_FEED_PAGES
+            ) {
+                if (!isActive) return@launch
+                val pageData = runCatching { repository.feed(nextPage, "startup") }.getOrNull()
+                val items: List<Series> = freshForFeed(pageData?.items ?: emptyList())
                 items.forEach { if (it.id.isNotBlank() && it.episodes.isNotEmpty()) fresh.putIfAbsent(it.id, it) }
-                if (fresh.size >= STARTUP_TARGET_CANDIDATES) break
+                emptyPages = if (items.isEmpty()) emptyPages + 1 else 0
+                reachedEnd = pageData?.hasMore == false
+                nextPage++
+                if (emptyPages >= 2 || reachedEnd) break
             }
-            if (fresh.isEmpty()) return@launch
+            // 预取「下一页」供**下次冷启动**做首屏。
+            // 关键：这一页不进当前池（池里只有上面拉的 2 页），用户本轮滑不到它，
+            // 所以下次开机看到的第一屏一定是他没见过的。代价是 1 次 feed + 最多 6 次 detail，
+            // 全部在后台跑，不影响当前播放，也不占起播门控。
+            if (!reachedEnd && isActive) {
+                val peekData = runCatching { repository.feed(nextPage, "startup") }.getOrNull()
+                val peekRaw = peekData?.items ?: emptyList()
+                if (peekRaw.isNotEmpty()) {
+                    val targets = peekRaw
+                        .filter { it.id.isNotBlank() }
+                        .distinctBy { it.id }
+                        .take(STARTUP_FIRST_PAGE_TAKE)
+                    val filled = coroutineScope {
+                        targets.map { s ->
+                            async(Dispatchers.IO) {
+                                val eps = if (s.episodes.isNotEmpty()) s.episodes
+                                else runCatching { repository.detail(s.id).episodes }.getOrDefault(emptyList())
+                                if (eps.isEmpty()) null else s.copy(episodes = eps)
+                            }
+                        }.awaitAll().filterNotNull()
+                    }
+                    if (filled.isNotEmpty() && isActive) {
+                        nextScreenStore.save(filled)
+                        // 游标**不推进**：这一页还没真正消费（没进池），下次起播会从它开始拉，
+                        // 脚本侧命中 state.pages 缓存，零网络；推进了就等于把它跳过。
+                    }
+                }
+            }
+            if (reachedEnd) feedCursor.save(1) else feedCursor.save(nextPage)
+            // 信标/无限滑可能已经建好内存 pager：落盘游标推到哪，内存 pager 就跟到哪（只前进不后退），
+            // 否则下一次从信标进入会用旧页码把刚消费的几页重拉一遍。
+            if (!reachedEnd) {
+                categoryPagers[StartupCategory.RECOMMEND]?.let { existing ->
+                    if (existing.nextPage < nextPage) existing.nextPage = nextPage
+                }
+            }
+            if (fresh.isEmpty()) {
+                // 连续空页：多半是脚本会话已丢（清缓存 / 热更新）而游标还停在深处。
+                // 把游标重置回第 1 页，下次重新建立会话；否则会一直在深页拉空。
+                feedCursor.save(1)
+                return@launch
+            }
             // 候选池：最新在前、seed 补位；落盘只用最新剧单，保证下次启动是最新一批。
             val pool = LinkedHashMap<String, Series>()
             fresh.values.forEach { pool.putIfAbsent(it.id, it) }
-            seed.forEach { pool.putIfAbsent(it.id, it) }
+            // seed 只补位、不过滤：重复的防线是游标只前进与脚本侧 seen，不再有用户级黑名单。
+            // 若整池为空（本轮没拉到新剧、seed 也为空），保持现状直接结束。
+            freshForFeed(seed).forEach { pool.putIfAbsent(it.id, it) }
+            if (pool.isEmpty()) return@launch
             // 均衡候选池：推荐/真人/漫剧/AI 各取 STARTUP_PER_CATEGORY_TAKE 部。
             // feed 是混合信息流、不保证每个剧种都出现，因此三个剧种走各自 catalogPage + detail
             // 补齐（复用 loadStartupCategory 的缓存池）；首屏 2 部推荐已在 consume 起播，
             // 这里在后台补整池，不占起播门控。
             val ranked = buildBalancedCandidates(pool.values.toList())
                 .take(STARTUP_TARGET_CANDIDATES)
-            _startupCandidates.value = ranked
-            library.cacheStartupFeed(fresh.values.take(STARTUP_TARGET_CANDIDATES).toList())
+            // **只追加、不重排**：用户此刻可能已经在第一层上下滑了若干部，
+            // 直接 `_startupCandidates.value = ranked` 会整体换序，当前剧的序号瞬间跳到
+            // 新池里的位置（实测「5/5 一加载成功就变成 17/24」）。
+            // 保留现有池的顺序，新拉到的剧追加在后面，总数只增长、光标不动。
+            // 下次从信标/开机进入放映时，由 recommendForIndicator / consume 从「没看过的那部」起播。
+            val existingPool = _startupCandidates.value
+            _startupCandidates.value =
+                com.hongguotv.core.StartupPoolPolicy.mergeKeepingOrder(existingPool, ranked)
+            // 各剧种的初始可切池：直接用 loadStartupCategory 已发布的「精确 catalogPage 池」，
+            // 不再从 ranked 按 contentType 过滤——ranked 含推荐段（feed 剧 contentType 一律
+            // fallback 成 SHORT），过滤会把推荐剧塞进真人剧池（现象：真人剧第一部真、
+            // 后面却跟推荐页一样）。catalog 池在 buildBalancedCandidates 里已按精确分类拉取。
+            for (category in listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)) {
+                val subset = categoryPools[category]
+                if (!subset.isNullOrEmpty()) publishCategoryPool(category, subset)
+                categoryPagers.putIfAbsent(category, FeedPager())
+            }
+            // 推荐翻页从**本次实际消费到的下一页**起，避免重复拉刚才那几页。
+            categoryPagers.putIfAbsent(
+                StartupCategory.RECOMMEND,
+                FeedPager(nextPage = if (reachedEnd) 1 else nextPage, hasMore = !reachedEnd),
+            )
+            // 落盘缓存 = 「用户还没滑到的尾部」，而不是只存本次新拉的 12 部。
+            // 只存 fresh 会把上次没看完的那几部丢掉，下次冷启动接不上，只能从头给一遍。
+            // 用户把整池都滑过时尾部为空，cacheStartupFeed 会早退保留旧快照，
+            // 下次启动走「预取下一页」分支。
+            val unconsumedTail = _startupCandidates.value.dropWhile { swipedStore.isSwiped(it.id) }
+            if (unconsumedTail.isNotEmpty()) {
+                library.cacheStartupFeed(unconsumedTail.take(30))
+            }
 
             // 切剧无解析：候选池就绪后，把前 N 部的首集播放地址并行预取进
             // HongguoJsStreamSource 的静态缓存。此刻首集已进播放器（本方法由
@@ -3696,19 +4081,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // ① 首部剧前 N 集（下一集预热）
                 ranked.firstOrNull()?.episodes?.take(STARTUP_SAME_SERIES_PRELOAD)
                     ?.filter { it.isNotBlank() }?.let { batchVids.addAll(it) }
-                // ② 邻剧首集，凑到缓存上限
+                // ② 邻剧首集，凑到缓存上限；warmedVids 去重，避免与无限滑翻页预热重复请求。
                 for (series in neighbors) {
                     if (batchVids.size >= STARTUP_MODEL_CACHE_LIMIT) break
-                    series.episodes.firstOrNull()?.takeIf { it.isNotBlank() }?.let { batchVids.add(it) }
+                    series.episodes.firstOrNull()?.takeIf { it.isNotBlank() && warmedVids.add(it) }
+                        ?.let { batchVids.add(it) }
                 }
                 batchPreloadVideos(batchVids.toList())
             }
-            coroutineScope {
-                neighbors.map { series ->
-                    async(Dispatchers.IO) {
-                        if (isActive) prefetchPlayback(series.id, series.episodes.firstOrNull())
-                    }
-                }.awaitAll()
+            // 完整地址预取放到**独立 Job**、且并发限 2：早前这里是 12 部一次性
+            // `async` 全铺开，4 个 JS 许可瞬间被占满并排队，用户一进来按上下键切剧，
+            // 自己的 resolveMedia 排在十几条预热后面，表现就是「切剧要解析好几秒」。
+            // 现在只预取最近 4 部、每次 2 路，且切剧时会被 [preloadNeighborSeries] 取消。
+            startupWarmJob?.cancel()
+            startupWarmJob = viewModelScope.launch(Dispatchers.IO) {
+                val targets = neighbors.take(STARTUP_FULL_PREFETCH)
+                targets.chunked(STARTUP_WARM_PARALLEL).forEach { chunk ->
+                    if (!isActive) return@launch
+                    chunk.map { series ->
+                        async(Dispatchers.IO) {
+                            if (isActive) prefetchPlayback(series.id, series.episodes.firstOrNull())
+                        }
+                    }.awaitAll()
+                }
             }
         }
     }
@@ -3723,25 +4118,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun buildBalancedCandidates(feedPool: List<Series>): List<Series> {
         val out = LinkedHashMap<String, Series>()
-        // 按 contentType 分组 feed，供「同剧种补位」和推荐段使用。
-        val byType = feedPool.groupBy { it.contentType }
         // ① 推荐段：feed 前 STARTUP_PER_CATEGORY_TAKE 部。
         feedPool.take(STARTUP_PER_CATEGORY_TAKE).forEach { out.putIfAbsent(it.id, it) }
-        // ② 真剧/漫剧/AI：各自目录页取前 N 部，复用 loadStartupCategory 的分集补齐与缓存。
+        // ② 真剧/漫剧/AI：各自目录页取前 N 部。
+        // 不再用 feed 补位：官方 discovery/feed 响应普遍不带 contentType（客户端读到 0，
+        // 一律 fallback 成 SHORT），用 feed 按类型补位会把漫剧/AI 混进真人剧池——
+        // 这正是「真人剧里还有漫剧」的根因。每个栏目只用自己精确分类页的剧，宁可少几部也保持纯净。
+        //
+        // 这里**不能复用 loadStartupCategory**：它会拉满 8 部并逐部补 detail，
+        // 而均衡池每类只用 2 部——等于白烧 6 次 detail，还抢前台切剧/翻页的 JS 闸门
+        // （用户实测「现在拉取数据这么慢」）。改成只取 2 部、只补这 2 部的分集。
         for (category in listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)) {
-            val type = category.contentType ?: continue
-            val fromCatalog = runCatching { loadStartupCategory(category) }.getOrDefault(emptyList())
+            // 已有带分集的剧就直接用：每次起播都重拉 3 个 catalog + 最多 6 次 detail，
+            // 会长时间占住 JS 串行闸门，用户这时切栏目/翻页就是在排队等它。
+            // 池里已经够 2 部时零网络复用，起播后台只补真正缺的那一类。
+            val ready = categoryPools[category].orEmpty()
                 .filter { it.episodes.isNotEmpty() }
-            val picked = ArrayList<Series>()
-            fromCatalog.take(STARTUP_PER_CATEGORY_TAKE).forEach { picked.add(it) }
-            // 目录页拉不到时，用 feed 里同剧种的剧补位。
-            if (picked.size < STARTUP_PER_CATEGORY_TAKE) {
-                byType[type].orEmpty().forEach {
-                    if (picked.size >= STARTUP_PER_CATEGORY_TAKE) return@forEach
-                    if (picked.none { p -> p.id == it.id }) picked.add(it)
-                }
+                .take(STARTUP_PER_CATEGORY_TAKE)
+            if (ready.size >= STARTUP_PER_CATEGORY_TAKE) {
+                ready.forEach { out.putIfAbsent(it.id, it) }
+                continue
             }
-            picked.forEach { out.putIfAbsent(it.id, it) }
+            val picked = freshForFeed(
+                runCatching { collectFreshCategory(category, STARTUP_PER_CATEGORY_TAKE, 2) }
+                    .getOrDefault(CategoryFetch(emptyList(), 0)).items
+            ).take(STARTUP_PER_CATEGORY_TAKE)
+            if (picked.isEmpty()) continue
+            val filled = coroutineScope {
+                picked.map { series ->
+                    async(Dispatchers.IO) {
+                        val episodes = if (series.episodes.isNotEmpty()) {
+                            series.episodes
+                        } else {
+                            runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
+                        }
+                        if (episodes.isEmpty()) null else series.copy(episodes = episodes)
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            filled.forEach { out.putIfAbsent(it.id, it) }
         }
         return out.values.toList()
     }
@@ -3762,20 +4177,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         categoryWarmJob?.cancel()
         categoryWarmJob = viewModelScope.launch(Dispatchers.IO) {
             val targets = listOf(StartupCategory.SHORT, StartupCategory.COMIC, StartupCategory.AI)
-            // ① 三剧种首部并发拉（每个最多 home + detail 两次调用），命中即缓存进 categoryPools。
+            // ① 三剧种首部并发拉。单飞任务保证：即便用户此刻正在切标签，预热与首切也只发
+            // 一次 home+detail，不会重复请求互相挤占 4 路 JS 闸门（那是「切过去无内容」的根因）。
+            // 这里只 await 独立 async 任务、不 join 本 job，因此不存在父等子的自等死锁。
             val firsts = coroutineScope {
                 targets.map { category ->
-                    async(Dispatchers.IO) { category to runCatching { loadCategoryFirst(category) }.getOrNull() }
+                    async(Dispatchers.IO) {
+                        category to runCatching { loadCategoryFirst(category) }.getOrNull()
+                    }
                 }.awaitAll()
             }
             if (!isActive) return@launch
             val valid = firsts.mapNotNull { (_, first) -> first }
             val categoryFirstVids = valid.mapNotNull { it.episodes.firstOrNull()?.takeIf { vid -> vid.isNotBlank() } }
             // ③ 首集地址并发灌进静态缓存：切标签 stream() 直接命中，零现场解析。
+            // 单个失败不能拖垮整段预热（否则后面 batchPreload 也跑不到）。
             coroutineScope {
                 valid.forEach { first ->
                     val firstVid = first.episodes.firstOrNull()?.takeIf { it.isNotBlank() }
-                    if (firstVid != null) launch(Dispatchers.IO) { prefetchPlayback(first.id, firstVid) }
+                    if (firstVid != null) launch(Dispatchers.IO) {
+                        runCatching { prefetchPlayback(first.id, firstVid) }
+                    }
                 }
             }
             // ② 首集 vid 批量预解析，供连播/切集命中。
@@ -3785,32 +4207,150 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 第一层左右键切剧种：只取目标类型的**第一部**（最多 2 次调用：home + 1 detail），
-     * 让切标签按下后能尽快起播，不等整池。命中缓存则零等待。
+     * 第一层左右键切剧种：取目标类型**第一部可播的剧**（避开 [excludeId]，即当前正在播的那部）。
      *
-     * 与 [loadStartupCategory] 的分工：本方法负责「首部立即可播」，后者负责后台把整池补齐。
-     * 电视 CPU 弱、JS 默认 4 路并发，一次拉 9 个调用会排队成 3 批、按下后几秒无反应；
-     * 拆成首部 2 个调用后反馈从秒级降到一次 detail 的时间。
+     * 关键设计（此前两版都错在这里）：
+     *  - 不再「轮询等预热 8 秒」。预热和首切各自发 home+detail，等于用两次重复请求去抢同一把
+     *    4 路 JS 闸门，谁都没跑完，于是「切过去无内容、视频不切」。改为**单飞**：两边 join
+     *    同一个 [categoryFirstJobs] 任务，只发一次请求，结果共享。
+     *  - 首部返回**前 2 部**（各带分集），撞上当前正在播的剧时能顺延到第 2 部，而不是
+     *    switchSeries 因同 ID 直接忽略、画面不动、序号却变成 1/1。
+     *  - 失败重试一轮（换新任务，重新发请求）。仍失败才返回 null，由 UI 显示可重试提示。
      */
-    suspend fun loadCategoryFirst(category: StartupCategory): Series? = withContext(Dispatchers.IO) {
+    suspend fun loadCategoryFirst(category: StartupCategory, excludeId: String? = null): Series? = withContext(Dispatchers.IO) {
+        fun pick(pool: List<Series>): Series? =
+            pool.firstOrNull { it.episodes.isNotEmpty() && it.id != excludeId }
+                ?: pool.firstOrNull { it.episodes.isNotEmpty() }
+
         if (category == StartupCategory.RECOMMEND) {
-            return@withContext _startupCandidates.value.firstOrNull()
+            return@withContext pick(_startupCandidates.value)
         }
-        categoryPools[category]?.firstOrNull()?.let { return@withContext it }
-        val type = category.contentType ?: return@withContext null
-        val first = runCatching { repository.home(1, type).items }
-            .getOrDefault(emptyList())
-            .firstOrNull { it.id.isNotBlank() } ?: return@withContext null
-        val episodes = if (first.episodes.isNotEmpty()) {
-            first.episodes
-        } else {
-            runCatching { repository.detail(first.id).episodes }.getOrDefault(emptyList())
+        // ① 已有池（预热先完成 / 上次切过）：直接命中并发布。
+        // 会话内**绝不能过滤**这个池：当前正在播的剧通常刚被记成「看过」，
+        // 一过滤就会从池里消失——序号重定位到别的剧、画面与序号对不上，
+        // 极端时整池被滤空还会误报「无内容」。重复由 feed 游标只前进保证，会话期间池稳定。
+        categoryPools[category]?.takeIf { it.isNotEmpty() }?.let { pool ->
+            publishCategoryPool(category, pool)
+            pick(pool)?.let { return@withContext it }
         }
-        if (episodes.isEmpty()) return@withContext null
-        val filled = first.copy(episodes = episodes)
-        // 先放 1 部占位：既让首部立即可播，又让随后补整池时首部命中 detail 缓存不重复取。
-        categoryPools[category] = listOf(filled)
-        filled
+        // ② 单飞：预热与首切共享同一次 home+detail，杜绝重复请求互相挤闸门。
+        var pool = awaitCategoryFirst(category)
+        // ③ 失败重试一轮：不缓存空页后这里大概率能拿到（上一版空结果会被缓存 90 秒）。
+        if (pool.isEmpty()) {
+            delay(250)
+            pool = awaitCategoryFirst(category)
+        }
+        if (pool.isEmpty()) return@withContext null
+        pick(pool)
+    }
+
+    /**
+     * 取（或复用）某剧种的首部单飞任务并等结果。
+     *
+     * avoidWarm 只在预热 job 内部使用——预热自己调用时若去等「自己所在 job 派生的旧任务」
+     * 会形成自等；不过在单飞模型下不再需要这个开关，这里保留统一入口便于扩展。
+     */
+    private suspend fun awaitCategoryFirst(
+        category: StartupCategory,
+    ): List<Series> {
+        var job = categoryFirstJobs[category]
+        if (job == null || !job.isActive) {
+            val created = viewModelScope.async(Dispatchers.IO) { fetchCategoryFirst(category) }
+            val existing = categoryFirstJobs.putIfAbsent(category, created)
+            job = when {
+                existing == null -> created
+                // 竞态：别的协程先插入了，丢掉自己多建的任务，别让它在后台白跑一次请求。
+                existing.isActive -> { created.cancel(); existing }
+                else -> { categoryFirstJobs[category] = created; created }
+            }
+        }
+        val target = job
+        val result = runCatching { target.await() }.getOrDefault(emptyList())
+        // 无论成功失败都移除：失败了下一次调用会重新发起，成功了下一次走池命中。
+        categoryFirstJobs.remove(category, target)
+        return result
+    }
+
+    /**
+     * 真正的首部加载：catalogPage 第 1 页 → 前 2 部各补 detail。
+     *
+     * 只取 2 部：既保证「撞当前剧能顺延」，又把切标签的等待压在一次 home + 两次 detail 内。
+     * 整池补全仍由 [loadStartupCategory] 负责（9 部），不受这里影响。
+     */
+    /** 分类页一次多页拉取的结果：items 为剧单，lastPage 为**实际消费到的页码**。 */
+    private data class CategoryFetch(
+        val items: List<Series>,
+        val lastPage: Int,
+    )
+
+    /**
+     * 按剧种分类页拉多页，凑够 [target] 部或翻满 [maxPages]。
+     *
+     * **这里不过滤看过的剧**（会话内不删池）：分类页是固定排序，一旦把「看过」的整页
+     * 滤空，调用方会把它当成「接口没数据」，翻页游标就会把 hasMore 判死——
+     * 表现正是「一直等不到新的加载」。App 侧已不按观看记录过滤，重复靠游标只前进控制。
+     *
+     * 返回值带上 [CategoryFetch.lastPage]：调用方据此把翻页游标推到「已拉过的页之后」，
+     * 否则整池补全拉了 1~3 页、翻页游标却从默认第 2 页开始，会重复拉 2/3 页
+     * 并因整页重复而累计空页，再次把无限滑卡死。
+     */
+    private suspend fun collectFreshCategory(
+        category: StartupCategory,
+        target: Int,
+        maxPages: Int,
+    ): CategoryFetch {
+        val type = category.contentType ?: return CategoryFetch(emptyList(), 0)
+        val out = LinkedHashMap<String, Series>()
+        var consumedPage = 0
+        for (page in 1..maxPages) {
+            if (out.size >= target) break
+            var items = runCatching { repository.home(page, type).items }.getOrDefault(emptyList())
+            if (items.isEmpty() && page == 1) {
+                delay(220)
+                items = runCatching { repository.home(page, type).items }.getOrDefault(emptyList())
+            }
+            if (items.isEmpty()) {
+                if (page > 1) break else continue
+            }
+            consumedPage = page
+            items.filter { it.id.isNotBlank() }
+                .forEach { out.putIfAbsent(it.id, it) }
+        }
+        return CategoryFetch(out.values.take(target), consumedPage)
+    }
+
+    private suspend fun fetchCategoryFirst(category: StartupCategory): List<Series> {
+        // 多页：前 CATEGORY_FIRST_FETCH_COUNT 部不够时继续往后拿（首部要保证能切得动）。
+        val fetched = collectFreshCategory(
+            category = category,
+            target = CATEGORY_FIRST_FETCH_COUNT,
+            maxPages = CATEGORY_FETCH_MAX_PAGES,
+        )
+        val picked = fetched.items
+        if (picked.isEmpty()) return emptyList()
+        val filled = coroutineScope {
+            picked.map { series ->
+                async(Dispatchers.IO) {
+                    val episodes = if (series.episodes.isNotEmpty()) {
+                        series.episodes
+                    } else {
+                        runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
+                    }
+                    if (episodes.isEmpty()) null else series.copy(episodes = episodes)
+                }
+            }.awaitAll().filterNotNull()
+        }
+        if (filled.isEmpty()) return emptyList()
+        // 只写「首部池」，不标记 complete：整池仍由 loadStartupCategory 补全。
+        // 并发保护：若整池已在此刻补全（池更大），绝不能用这 2 部把它覆盖回去（池会缩水）。
+        // 未补全时也只允许「追加」，不能覆盖用户已经滑出来的页。
+        if (category !in categoryPoolsComplete) {
+            val existing = categoryPools[category].orEmpty()
+            val merged = com.hongguotv.core.StartupPoolPolicy.mergeKeepingOrder(existing, filled)
+            categoryPools[category] = merged
+            publishCategoryPool(category, merged)
+        }
+        return filled
     }
 
     /**
@@ -3826,37 +4366,191 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (category == StartupCategory.RECOMMEND) {
             return@withContext _startupCandidates.value
         }
-        // 已有完整池（>1 部）直接命中；只有 1 部首部占位时继续补全，不能把它当完整池。
-        categoryPools[category]?.let { if (it.size > 1) return@withContext it }
-        val type = category.contentType ?: return@withContext emptyList()
-        val raw = runCatching { repository.home(1, type).items }
-            .getOrDefault(emptyList())
-            .filter { it.id.isNotBlank() }
-            .distinctBy { it.id }
-            .take(STARTUP_CATEGORY_POOL_SIZE)
-        if (raw.isEmpty()) return@withContext emptyList()
-        // 复用首部优先阶段已填好的分集，避免对第一部重复拉 detail。
-        val cachedFirst = categoryPools[category]?.firstOrNull()
-        // 分类页不带分集：并发补 detail（与「接着看」同源），只保留拿到分集的剧。
-        val filled = coroutineScope {
-            raw.map { series ->
-                async(Dispatchers.IO) {
-                    val episodes = when {
-                        cachedFirst != null && series.id == cachedFirst.id -> cachedFirst.episodes
-                        series.episodes.isNotEmpty() -> series.episodes
-                        else -> runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
-                    }
-                    if (episodes.isNotEmpty()) series.copy(episodes = episodes) else null
-                }
-            }.awaitAll().filterNotNull()
+        // 只有「已补齐整池」才直接命中。首部池只有 2 部占位，用 size>1 判断会让
+        // 上下滑永远停在 2 部（现象：切过去能播，但往下刷不动）。
+        if (category in categoryPoolsComplete) {
+            categoryPools[category]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
         }
-        if (filled.isNotEmpty()) categoryPools[category] = filled
-        filled
+        // 分类页固定排序且不含分集：多页拉取 + 去重 + 并发补 detail。
+        // 拉取本身不去重（见 collectFreshCategory 注释），避免整页被滤空后被误判到底。
+        val fetched = collectFreshCategory(category, STARTUP_CATEGORY_POOL_SIZE, CATEGORY_FETCH_MAX_PAGES)
+        val raw = fetched.items
+        // 拉取失败 / 一页都没拿到时，用已有旧池兜底，别让已能播的池被一次抖动清空。
+        if (raw.isEmpty()) return@withContext categoryPools[category].orEmpty()
+        // 首部阶段已经补过分集的剧直接复用，避免对同一部重复拉 detail（首部池有 2 部）。
+        val known = categoryPools[category].orEmpty().associateBy { it.id }
+        // 分类页不带分集：分批并发补 detail（与「接着看」同源），**每批完成即发布**。
+        // 8 部一次性 await 可能要好几秒，用户切过来只看到 2 部、以为「没有新内容」；
+        // 按 4 部一批发布，池变长的反馈能提前一半时间，滑动的感觉是连续的。
+        val added = ArrayList<Series>()
+        for (chunk in raw.chunked(CATEGORY_DETAIL_BATCH)) {
+            if (!isActive) break
+            val part = coroutineScope {
+                chunk.map { series ->
+                    async(Dispatchers.IO) {
+                        val cached = known[series.id]
+                        val episodes = when {
+                            cached != null && cached.episodes.isNotEmpty() -> cached.episodes
+                            series.episodes.isNotEmpty() -> series.episodes
+                            else -> runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
+                        }
+                        if (episodes.isNotEmpty()) series.copy(episodes = episodes) else null
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            if (part.isEmpty()) continue
+            added += part
+            // 已有池在前、新剧追加在后：只增长、不重排。分母变大，光标位置不动
+            // （5/5 → 5/24，而不是 17/24）。
+            val existing = categoryPools[category].orEmpty()
+            val merged = com.hongguotv.core.StartupPoolPolicy.mergeKeepingOrder(existing, added)
+            categoryPools[category] = merged
+            publishCategoryPool(category, merged)
+        }
+        val finalPool = categoryPools[category].orEmpty()
+        if (finalPool.isEmpty()) return@withContext finalPool
+        categoryPoolsComplete.add(category)
+        // 翻页游标必须推到「本次已拉过的页之后」。否则默认从第 2 页开始，
+        // 会重复拉 2/3 页 → 整页都在池里 → 连续空页 → hasMore 被判死，
+        // 表现就是「滑到某处后再也等不到新的加载」。
+        val pager = categoryPagers.getOrPut(category) { FeedPager() }
+        pager.nextPage = com.hongguotv.core.StartupPoolPolicy
+            .nextPageAfterConsumed(pager.nextPage, fetched.lastPage)
+        pager.emptyStreak = 0
+        pager.hasMore = true
+        finalPool
+    }
+
+    /** 把剧种池写进对应 StateFlow，供第一层无限滑订阅。 */
+    private fun publishCategoryPool(category: StartupCategory, list: List<Series>) {
+        when (category) {
+            StartupCategory.SHORT -> _shortPool.value = list
+            StartupCategory.COMIC -> _comicPool.value = list
+            StartupCategory.AI -> _aiPool.value = list
+            StartupCategory.RECOMMEND -> Unit // 推荐池复用 startupCandidates
+        }
+    }
+
+    /**
+     * 完成一次推荐页消费后落盘游标：还有下一页就记页码，到底了就回 1（下次重开新会话）。
+     * 只对推荐（feed）有意义，分类页走的是固定排序的 home 接口，不需要跨进程续页。
+     */
+    private fun saveRecommendCursor(pager: FeedPager) {
+        if (pager.hasMore) {
+            feedCursor.save(pager.nextPage)
+        } else {
+            pager.nextPage = 1
+            feedCursor.save(1)
+        }
+    }
+
+    /**
+     * 第一层无限滑：滑到池尾时拉下一页，追加去重后更新剧种池。
+     * 未开始加载/已到底/正在加载时直接返回，UI 侧可安全高频调用。
+     * 真人/漫剧/AI 走 home(page,type)；推荐走 feed(page,"startup")。
+     * 翻页拉取的剧没有分集，逐部并发补 detail（命中 warmedVids 的跳过预热去重）。
+     */
+    fun loadMoreStartupCategory(category: StartupCategory) {
+        val pager = categoryPagers.getOrPut(category) {
+            // 推荐走 feed，必须接着落盘游标走；分类页是固定排序，从第 2 页起即可。
+            if (category == StartupCategory.RECOMMEND) FeedPager(nextPage = feedCursor.load())
+            else FeedPager()
+        }
+        if (!pager.hasMore || pager.loading) return
+        // 同一剧种同时只允许一个翻页 job，避免连按滑到底重复拉同一页。
+        val prior = categoryLoadJobs[category]
+        if (prior?.isActive == true) return
+        pager.loading = true
+        val page = pager.nextPage
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                // 翻页**不做去重过滤**：无限滑是「继续往下」的语义，把看过的页滤空会让
+                // hasMore 被误判到底（用户实测「一直等不到新的加载」）。
+                // 去重只在进入放映时统一做，会话内保持翻页顺畅。
+                val (raw, hasMore) = if (category == StartupCategory.RECOMMEND) {
+                    val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
+                    (pageData?.items ?: emptyList()) to (pageData?.hasMore ?: false)
+                } else {
+                    val type = category.contentType ?: return@launch
+                    val pageData = runCatching { repository.home(page, type) }.getOrNull()
+                    (pageData?.items ?: emptyList()) to (pageData?.hasMore ?: false)
+                }
+                if (!isActive) return@launch
+                if (raw.isEmpty()) {
+                    // 空页不直接判死：计入连续空页，官方 hasMore 仍为真时继续翻，
+                    // 避免官方偶发返回空页就把无限滑卡在半路。
+                    pager.nextPage = page + 1
+                    pager.emptyStreak += 1
+                    pager.hasMore = hasMore && pager.emptyStreak < 3
+                    if (category == StartupCategory.RECOMMEND) saveRecommendCursor(pager)
+                    return@launch
+                }
+                // 并发补分集，按 id 去重（含已有池）。
+                val existing = if (category == StartupCategory.RECOMMEND) {
+                    _startupCandidates.value
+                } else categoryPools[category].orEmpty()
+                val seen = HashSet(existing.map { it.id })
+                val fresh = coroutineScope {
+                    // 分块补分集：整页 10 部一起并发会把 JS 串行闸门塞满，
+                    // 正在播的取流、切栏目的首部都在后面排队（用户感知就是「一滑就卡」）。
+                    // 4 路一组既能压住总耗时，又给前台留出闸门。
+                    raw.chunked(DETAIL_FILL_CONCURRENCY).flatMap { chunk ->
+                        chunk.mapNotNull { series ->
+                            if (series.id.isBlank() || !seen.add(series.id)) return@mapNotNull null
+                            async(Dispatchers.IO) {
+                                val episodes = if (series.episodes.isNotEmpty()) series.episodes
+                                else runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
+                                if (episodes.isNotEmpty()) series.copy(episodes = episodes) else null
+                            }
+                        }.awaitAll().filterNotNull()
+                    }
+                }
+                if (!isActive) return@launch
+                val merged = existing + fresh
+                if (category == StartupCategory.RECOMMEND) {
+                    _startupCandidates.value = merged
+                } else {
+                    categoryPools[category] = merged
+                    publishCategoryPool(category, merged)
+                }
+                pager.nextPage = page + 1
+                // 关键：fresh 为空只说明「这一页的剧都见过了」，不代表官方没下一页。
+                // feed 分页大量重叠，若据此置 hasMore=false，就会在池中途（如 42/60）永久卡死。
+                // 改为累计空页：官方明确 hasMore=false 才停；连续 6 页无新剧才判到底。
+                // 阈值取 6 是因为 JS feed 跳页会重放中间页（最多重放数页重复数据），
+                // 太小的阈值会在跨过重放区之前就误判到底。
+                pager.emptyStreak = if (fresh.isEmpty()) pager.emptyStreak + 1 else 0
+                pager.hasMore = hasMore && pager.emptyStreak < 6
+                if (category == StartupCategory.RECOMMEND) saveRecommendCursor(pager)
+                // 新拉到的剧首集预热：按距离无关（都是更靠后的剧），批量灌缓存。
+                val newVids = fresh.mapNotNull { it.episodes.firstOrNull() }
+                    .distinct().filter { warmedVids.add(it) }.take(STARTUP_MODEL_CACHE_LIMIT)
+                if (newVids.isNotEmpty()) batchPreloadVideos(newVids)
+            } finally {
+                pager.loading = false
+                // 同一剧种同时只允许一个翻页 job，按 key 移除即可，无需自引用 job 变量。
+                categoryLoadJobs.remove(category)
+            }
+        }
+        categoryLoadJobs[category] = job
     }
 
     /** 清空剧种候选池缓存：脚本热更新后剧 ID / 分集可能变，避免用到旧数据。 */
     fun clearStartupCategoryPools() {
         categoryPools.clear()
+        categoryPoolsComplete.clear()
+        categoryFirstJobs.values.forEach { it.cancel() }
+        categoryFirstJobs.clear()
+        categoryPagers.clear()
+        // 预热任务一起停：池都换了，预热旧池的目标没有意义，还会白占 JS 闸门。
+        startupWarmJob?.cancel()
+        neighborWarmJob?.cancel()
+        // 脚本热更新后分页会话也会失效，落盘游标必须一起清，否则会请求一个脚本里不存在的页码。
+        feedCursor.clear()
+        warmedVids.clear()
+        _shortPool.value = emptyList()
+        _comicPool.value = emptyList()
+        _aiPool.value = emptyList()
     }
 
     // ---- 画面 ----
@@ -4754,22 +5448,70 @@ private const val SCRIPT_SWITCH_EPISODE_DELAY_MS = 800L
  * 启动播放候选：第 1 页只等 1 次运行时 + 网络即起播（约 2 部、都带分集）；
  * 第 2..N 页由 VM 后台补齐切剧池。单页常只有 2 条带分集的剧，故凑前几页到一屏。
  */
-private const val STARTUP_FEED_PAGES = 5
+/**
+ * 起播后后台补 feed 的页数。
+ * 取 2（不是 5）：feed 一页就有 10+ 部，2 页足够凑满 12 部候选池。
+ * 旧值 5 页会在首帧后长时间占满 4 路 JS 闸门，把前台的切剧/翻页/解析全挤到后面，
+ * 用户体感就是「拉取数据特别慢、一直等不到新的加载」。
+ */
+private const val STARTUP_FEED_PAGES = 2
 private const val STARTUP_TARGET_CANDIDATES = 12
 /**
- * 首屏起播快照取 2 部（feed 一页通常就带 2 部，零额外网络）：拿到即起播，
+ * 首屏起播快照取 6 部：feed 一页自带分集，多留几部让第一层一进来就有得滑，
+ * 不必等后台补池（旧值 2 部时首屏太单薄、滑两下就到头）。预取仍只做第一部
+ * （onlyFirst=true），起播开销不变；episodes 已在 feed 里带出，切剧可立即播。
  * 后台再补成「推荐/真人/漫剧/AI 各 2 部」的均衡池，不占门控时间。
  */
-private const val STARTUP_FIRST_PAGE_TAKE = 2
+private const val STARTUP_FIRST_PAGE_TAKE = 6
 /** 首屏均衡候选池：每个剧种取几部（推荐/真人/漫剧/AI 各 2 部，共 8 部）。 */
 private const val STARTUP_PER_CATEGORY_TAKE = 2
 /**
- * 启动候选池就绪后，后台预取首集地址的数量。
- * 把前 N 部的首集播放地址提前灌进 HongguoJsStreamSource 的静态缓存，
- * 用户上下切剧时 stream() 直接命中缓存，不必现走「签名网络取 model + 地址」。
- * 取 12：覆盖整个候选池（STARTUP_TARGET_CANDIDATES），均衡池里每个剧种的首集都预解析，
- * 切到任意一部都命中缓存、零现场解析。
+ * 切栏目时首部优先拉的剧数。
+ *
+ * 取 2 部（不是 1 部）：该剧种第一部很可能正是当前正在播的那部热剧，只拉 1 部时
+ * switchSeries 会因同 ID 直接忽略，用户看到的是「切了标签画面没变」。拉 2 部就能顺延。
+ * 再多会显著拉长切标签等待（每部一次 detail），2 部是「一定切得动」与「切得快」的折中。
  */
+private const val CATEGORY_FIRST_FETCH_COUNT = 2
+/**
+ * 分类页被去重滤空时，最多向后翻几页补位。
+ * 分类页是固定排序，用户看过的前几页会被整页滤掉，必须能继续往后翻，
+ * 否则真人/漫剧/AI 栏目会显示「暂无内容」或只剩一两部。
+ */
+private const val CATEGORY_FETCH_MAX_PAGES = 3
+/**
+ * 栏目整池补 detail 的批大小：每批完成即发布一次池。
+ * 取 4：与 JS 4 路并发对齐，一批刚好一轮闸门；用户能看到池从 2 部 →
+ * 6 部 → 8 部持续变长，而不是干等所有 detail 完成后一次性跳出来。
+ */
+private const val CATEGORY_DETAIL_BATCH = 4
+/** 推荐入口池被去重滤空时，最多向后翻几页凑「没看过的」剧（一页通常 6~12 部）。 */
+/**
+ * 推荐入口池被去重滤空时，最多快速翻几页凑「没看过的」剧。
+ * 取 3（不是 6）：入口要的是「马上能进」，翻页越多越像「点了没反应」；
+ * 拉不到就直接放旧池进去，下一次进入再试。
+ */
+private const val INDICATOR_FEED_MAX_PAGES = 2
+
+/** 翻页补分集时的并发档位：整页并发会塞满 JS 串行闸门，挤压正在播的取流。 */
+private const val DETAIL_FILL_CONCURRENCY = 4
+
+/** 开机自动播放缓存被去重滤空时，最多翻几页凑首屏。 */
+private const val CONSUME_FEED_MAX_PAGES = 2
+/**
+ * 启动候选池就绪后，后台预取完整播放地址的部数。
+ *
+ * 早前是 12 部（= 整池）一次性 `async` 全铺开：4 个 JS 许可瞬间占满，用户一进播放器
+ * 就切剧时，自己的 resolveMedia 排在十几条预热后面，看起来就是「切剧要解析好几秒」。
+ * 现在只预取最近 4 部、每次 2 路，其余交给每次切剧后的滚动预热补上。
+ */
+private const val STARTUP_FULL_PREFETCH = 4
+/** 启动整池预热的并发：与前台的 4 路许可错开，留足余量给真正要播的那一路。 */
+private const val STARTUP_WARM_PARALLEL = 2
+/** 切剧后批量 model 预热的部数：一次 preload/v1 请求即可覆盖，再多会挤掉模型缓存（上限 16）。 */
+private const val NEIGHBOR_MODEL_WARM = 6
+/** 切剧后延迟多久开始预热：先让这一次切剧的 resolveMedia 拿到 runtime 与连接。 */
+private const val NEIGHBOR_WARM_DELAY_MS = 350L
 private const val STARTUP_PREFETCH_NEIGHBORS = STARTUP_TARGET_CANDIDATES
 /**
  * 当前播放剧「前 N 集」的批量预热数量，解决「下一集也要加载好久」。

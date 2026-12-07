@@ -4,6 +4,19 @@ package com.hongguotv.core
 import org.json.JSONObject
 import java.io.IOException
 
+/**
+ * 官方运营角标（爆剧/爆款新剧/新剧等），来自脚本透传的 tag_info。
+ * 颜色存原始 hex 字符串（core 不依赖 Compose，由 UI 层解析成 Color）：
+ * [bgColors] 可能有 1~2 个（渐变），[textColor] 是文字色，空串表示让 UI 用主题兜底色。
+ */
+data class DramaBadge(
+    val text: String = "",
+    val bgColors: List<String> = emptyList(),
+    val textColor: String = "",
+) {
+    val isUsable: Boolean get() = text.isNotBlank()
+}
+
 data class Series(
     val id: String,
     val title: String,
@@ -19,16 +32,36 @@ data class Series(
      * 需要播放时仍走 detail。默认空集保持所有旧构造点兼容。
      */
     val episodes: List<String> = emptyList(),
+    /** 官方运营角标（爆剧/上新等），脚本已下发，启动选剧层剧名下方展示。空表示无角标。 */
+    val badgeInfo: DramaBadge = DramaBadge(),
+    /** 榜单名次（>0 有效），用于拼「榜 No.N」角标；非榜单来源为 0。 */
+    val rank: Int = 0,
+    /** 热度文本（如「红果热度值7368万」），非空时展示为热度标签。 */
+    val heat: String = "",
 ) {
     fun toJson() = JSONObject()
         .put("id", id).put("title", title).put("cover", cover)
         .put("description", description).put("badge", badge).put("tags", tags)
         .put("contentType", contentType.storedValue)
+        .put("rank", rank).put("heat", heat)
+        .put("badgeInfo", JSONObject()
+            .put("text", badgeInfo.text)
+            .put("textColor", badgeInfo.textColor)
+            .put("bgColors", org.json.JSONArray(badgeInfo.bgColors)))
     companion object {
         fun fromJson(o: JSONObject) = Series(
             o.str("id"), o.str("title"), o.str("cover"), o.str("description"),
             o.str("badge"), o.str("tags"),
             ContentType.fromStored(o.optString("contentType")),
+            rank = o.optInt("rank"), heat = o.str("heat"),
+            badgeInfo = o.optJSONObject("badgeInfo")?.let { b ->
+                val arr = b.optJSONArray("bgColors")
+                DramaBadge(
+                    text = b.str("text"), textColor = b.str("textColor"),
+                    bgColors = if (arr == null) emptyList() else
+                        (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() },
+                )
+            } ?: DramaBadge(),
         )
     }
 }

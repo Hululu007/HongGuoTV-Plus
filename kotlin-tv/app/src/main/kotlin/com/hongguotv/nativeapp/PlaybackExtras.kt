@@ -19,10 +19,13 @@ class PlaybackExtras(context: Context) {
 
     /**
      * 启动落地目标：五个内置 tab（存 Tab.name）／推荐放映／搜索／投播／外部应用快捷方式（shortcut:<id>）。
-     * 存字符串而非枚举，兼容外部应用这种动态目标，老值也不会错位。默认首页。
+     * 存字符串而非枚举，兼容外部应用这种动态目标，老值也不会错位。
+     *
+     * 默认「推荐放映」：开机直接进选剧画面，不再先闪一下首页。只对**没改过**这一项的用户生效
+     * （改过的人 prefs 里已落盘，保持自己的选择）。
      */
     var startupTarget: String
-        get() = prefs.getString(KEY_STARTUP_TARGET, STARTUP_HOME) ?: STARTUP_HOME
+        get() = prefs.getString(KEY_STARTUP_TARGET, STARTUP_DEFAULT) ?: STARTUP_DEFAULT
         set(value) { prefs.edit().putString(KEY_STARTUP_TARGET, value).apply() }
 
     /** 无感连播：开启时第二个播放器预渲染下一集首帧并接管；关闭时同一播放器用 playlist 预载下一集。 */
@@ -103,6 +106,8 @@ class PlaybackExtras(context: Context) {
         const val STARTUP_CAST = "CAST"
         const val STARTUP_SHORTCUT_PREFIX = "shortcut:"
         const val STARTUP_HOME = "HOME"
+        /** 未设置过启动页时的落地目标。 */
+        const val STARTUP_DEFAULT = STARTUP_RECOMMEND
 
         const val REMOTE_PREVIOUS = "previous"
         const val REMOTE_NEXT = "next"

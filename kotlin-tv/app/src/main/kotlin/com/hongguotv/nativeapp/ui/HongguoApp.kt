@@ -15,9 +15,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -64,6 +66,7 @@ import java.io.File
 import com.hongguotv.nativeapp.ui.theme.Ink
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -134,21 +137,44 @@ fun HongguoApp(vm: AppViewModel) {
 
     // 首页信标点按：按用户配置分流——默认看链路状态，或即刻进入推荐放映。
     // 推荐放映走 recommendForIndicator（复用候选池、池空才按需拉一页），可反复进入，不等开机门控。
+    // 进入防重：连点多次只处理第一次（route 提交后其余点击自然失效），
+    // 否则慢网络下会排队多次提交，看起来像「隔一会儿连开好几个」。
+    var indicatorOpening by remember { mutableStateOf(false) }
+    // 失败冷却：池空/网络抖动时点一次已经打过几页请求，立刻再点只会再打一轮。
+    // 1.5 秒内忽略点击，配合 indicatorOpening 既防并发也防连点刷网络。
+    var indicatorCooldownUntil by remember { mutableLongStateOf(0L) }
+    val routeNow by rememberUpdatedState(route)
     val onHomeIndicatorClick: () -> Unit = {
         if (snapshot?.homeIndicatorAction == PlaybackExtras.INDICATOR_RECOMMEND) {
-            appScope.launch {
-                val candidates = vm.recommendForIndicator()
-                if (candidates.isEmpty()) {
-                    vm.toast("推荐暂未就绪，请稍后再试")
-                } else {
-                    val first = candidates.first()
-                    route = Route.Player(
-                        series = first,
-                        episodes = first.episodes,
-                        episodeIndex = 0,
-                        startupCandidates = candidates,
-                        startupIndex = 0,
-                    )
+            if (!indicatorOpening && System.currentTimeMillis() >= indicatorCooldownUntil) {
+                indicatorOpening = true
+                appScope.launch {
+                    // 慢路径（近期内容都看过、需要翻页找新剧）才弹提示：
+                    // 700ms 内打开完不成才提示，正常命中池时不打扰。
+                    val slowHint = launch {
+                        delay(700)
+                        vm.toast("正在获取推荐，请稍候…")
+                    }
+                    try {
+                        val candidates = vm.recommendForIndicator()
+                        slowHint.cancel()
+                        if (candidates.isEmpty()) {
+                            indicatorCooldownUntil = System.currentTimeMillis() + 1500L
+                            vm.toast("推荐暂未就绪，请稍后再试")
+                        } else if (routeNow == Route.Main) {
+                            val first = candidates.first()
+                            route = Route.Player(
+                                series = first,
+                                episodes = first.episodes,
+                                episodeIndex = 0,
+                                startupCandidates = candidates,
+                                startupIndex = 0,
+                            )
+                        }
+                    } finally {
+                        slowHint.cancel()
+                        indicatorOpening = false
+                    }
                 }
             }
         } else {
@@ -283,7 +309,14 @@ fun HongguoApp(vm: AppViewModel) {
             return@LaunchedEffect
         }
 
-        val candidates = vm.consumeStartupRecommendations()
+        // 门控超时：启动页改默认为推荐放映后，网络烂/断网时 feed 的最坏耗时是
+        // callTimeout 30s × 重试，用户会一直盯着「正在准备推荐…」。缓存命中是瞬时的，
+        // 未命中正常 1~2 秒，所以 6 秒还没有结果就放行到首页，不让开机卡死。
+        val candidates = withTimeoutOrNull(6_000) { vm.consumeStartupRecommendations() }
+        if (candidates == null) {
+            startupGate = false
+            return@LaunchedEffect
+        }
         if (candidates.isEmpty()) {
             // feed 不可用：放行到首页，不让用户卡在启动态。
             startupGate = false
@@ -744,6 +777,10 @@ private fun PlayerRoute(
     // 启动选剧池：首屏是第 1 页快照（已够起播），后续页在 VM 后台补齐后这里会跟着变长。
     // 这样冷启动不必等 5 页 feed 拉齐才放行，切剧列表稍后自动丰富。
     val filledCandidates by vm.startupCandidates.collectAsStateWithLifecycle()
+    // 无限滑：三个非推荐剧种各自的可切池，翻页时实时变长；推荐复用 startupCandidates。
+    val shortPool by vm.shortPool.collectAsStateWithLifecycle()
+    val comicPool by vm.comicPool.collectAsStateWithLifecycle()
+    val aiPool by vm.aiPool.collectAsStateWithLifecycle()
     val effectiveCandidates = if (route.startupCandidates.isNotEmpty()) {
         filledCandidates.ifEmpty { route.startupCandidates }
     } else route.startupCandidates
@@ -803,14 +840,28 @@ private fun PlayerRoute(
         onSwitchSeries = onSwitchSeries,
         // 切剧后滚动预热附近剧首集：每次播放预解析附近一批，越切越有缓存。
         onPreloadNeighbors = vm::preloadNeighborSeries,
+        // 第一层划到某剧：记入去重，3 天内不再出现在推荐 feed 池。
+        onSeriesSwiped = { id -> vm.markSeriesSwiped(id) },
         // 第一层左右键切剧种：首部优先立即播，其余后台补全（VM 内缓存，来回切零网络）。
         onLoadCategory = { cat -> vm.loadStartupCategory(cat) },
-        onLoadCategoryFirst = { cat -> vm.loadCategoryFirst(cat) },
+        onLoadCategoryFirst = { cat, excludeId -> vm.loadCategoryFirst(cat, excludeId) },
+        // 无限滑：按剧种取实时池 + 池尾翻页。推荐用已补齐的候选池，其余用各自 StateFlow 池。
+        poolForCategory = { cat ->
+            when (cat) {
+                com.hongguotv.nativeapp.ui.data.StartupCategory.RECOMMEND -> effectiveCandidates
+                com.hongguotv.nativeapp.ui.data.StartupCategory.SHORT -> shortPool
+                com.hongguotv.nativeapp.ui.data.StartupCategory.COMIC -> comicPool
+                com.hongguotv.nativeapp.ui.data.StartupCategory.AI -> aiPool
+            }
+        },
+        onLoadMoreCategory = { cat -> vm.loadMoreStartupCategory(cat) },
         sleepState = sleepState,
         onSetSleep = { mode, value, action -> vm.setSleep(mode, value, action) },
         onSleepAction = { action -> vm.setSleepAction(action) },
         onCancelSleep = { vm.cancelSleep() },
         onEpisodeAdvanced = { vm.onEpisodeEnded() },
+        // 进入推荐放映时开 VIP 预留位：取流优先于后台预热，切剧不再排在十几条预热后面。
+        onStartupReserve = { active -> vm.setStartupGateReserve(active) },
     )
 }
 

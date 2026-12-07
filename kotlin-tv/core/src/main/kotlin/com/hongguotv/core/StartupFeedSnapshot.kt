@@ -35,7 +35,12 @@ object StartupFeedSnapshot {
                 .put("description", s.description.take(MAX_DESCRIPTION))
                 .put("tags", s.tags)
                 .put("contentType", s.contentType.storedValue)
-                .put("episodes", eps))
+                .put("episodes", eps)
+                .put("rank", s.rank)
+                .put("heat", s.heat.take(24))
+                .put("badgeText", s.badgeInfo.text)
+                .put("badgeTextColor", s.badgeInfo.textColor)
+                .put("badgeBgColors", JSONArray(s.badgeInfo.bgColors)))
         }
         return JSONObject().put("savedAt", now).put("items", rows).toString()
     }
@@ -52,6 +57,7 @@ object StartupFeedSnapshot {
             val eps = r.optJSONArray("episodes")
             val episodes = if (eps == null) emptyList() else
                 (0 until eps.length()).mapNotNull { j -> eps.optString(j).takeIf { it.isNotBlank() } }
+            val badgeColors = r.optJSONArray("badgeBgColors")
             Series(
                 id = r.str("id"),
                 title = r.str("title"),
@@ -60,6 +66,14 @@ object StartupFeedSnapshot {
                 tags = r.str("tags"),
                 contentType = ContentType.fromStored(r.optString("contentType")),
                 episodes = episodes,
+                rank = r.optInt("rank"),
+                heat = r.str("heat"),
+                badgeInfo = DramaBadge(
+                    text = r.str("badgeText"),
+                    textColor = r.str("badgeTextColor"),
+                    bgColors = if (badgeColors == null) emptyList() else
+                        (0 until badgeColors.length()).map { badgeColors.optString(it) }.filter { it.isNotBlank() },
+                ),
             )
         }
         // 只留带分集的剧：没分集的缓存项无法起播，留着只会拖慢命中判断。

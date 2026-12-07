@@ -139,4 +139,133 @@ class DynamicGateTest {
         probe.await()
         assertTrue("取消的 waiter 不得泄漏许可导致后续永久挂起", acquired)
     }
+
+    // ---------------------------------------------------------------- 交互预留（VIP 通道）
+
+    @Test
+    fun reserveCapsBackgroundConcurrency() = runBlocking {
+        // 许可 4、预留 1：后台最多 3 个进场，空出来的那个位留给交互。
+        val gate = JsRuntimeThreads.DynamicGate(4, 1)
+        val counter = Counter()
+        val jobs = (1..6).map {
+            async(Dispatchers.Default) {
+                gate.acquire(interactive = false)
+                counter.enter()
+                delay(30)
+                counter.leave()
+                gate.release()
+            }
+        }
+        jobs.awaitAll()
+        assertEquals("预留 1 时后台并发应被限制在 3", 3, counter.maxValue())
+    }
+
+    @Test
+    fun interactiveCanUseFullPermits() = runBlocking {
+        // 交互不受预留限制：许可 4 时能同时进 4 个。
+        val gate = JsRuntimeThreads.DynamicGate(4, 1)
+        val counter = Counter()
+        val jobs = (1..6).map {
+            async(Dispatchers.Default) {
+                gate.acquire(interactive = true)
+                counter.enter()
+                delay(30)
+                counter.leave()
+                gate.release()
+            }
+        }
+        jobs.awaitAll()
+        assertEquals("交互任务应可用满 4 个许可", 4, counter.maxValue())
+    }
+
+    @Test
+    fun interactiveJumpsAheadOfQueuedBackground() = runBlocking {
+        // 许可占满后，后台先排队、交互后到场：释放一个位时应先放交互。
+        // 这是「切剧不等预热」的核心——后台即便先到，也不能把位抢光。
+        val single = Dispatchers.Default.limitedParallelism(1)
+        val gate = JsRuntimeThreads.DynamicGate(2, 0)
+        gate.acquire(false)
+        gate.acquire(false) // 许可占满
+
+        val order = mutableListOf<String>()
+        val bg = (1..2).map { i ->
+            async(single) {
+                gate.acquire(false)
+                synchronized(order) { order.add("bg$i") }
+                gate.release()
+            }
+        }
+        delay(100)
+        val interactive = async(single) {
+            gate.acquire(true)
+            synchronized(order) { order.add("interactive") }
+            gate.release()
+        }
+        delay(100)
+
+        gate.release() // 腾出一个位
+        delay(100)
+        assertEquals("先放行的必须是交互任务", "interactive", order.first())
+
+        gate.release()
+        gate.release()
+        withTimeout(2000) { (bg + interactive).awaitAll() }
+        Unit
+    }
+
+    @Test
+    fun reserveAbovePermitsKeepsOneBackgroundSlot() = runBlocking {
+        // 预留 5 > 许可 2 时钳制为 1，否则后台永远进不来（预热、翻页全停）。
+        val gate = JsRuntimeThreads.DynamicGate(2, 5)
+        var entered = false
+        val job = async(Dispatchers.Default) {
+            gate.acquire(false)
+            entered = true
+            gate.release()
+        }
+        withTimeout(1000) { job.await() }
+        assertTrue("预留不得把后台饿死，至少要能进 1 个", entered)
+    }
+
+    @Test
+    fun clearingReserveRestoresBackgroundCapacity() = runBlocking {
+        // 离开推荐放映后 reserve 归零，后台恢复到满额并发。
+        val gate = JsRuntimeThreads.DynamicGate(3, 2)
+        gate.setLimits(3, 0)
+        val counter = Counter()
+        val jobs = (1..5).map {
+            async(Dispatchers.Default) {
+                gate.acquire(false)
+                counter.enter()
+                delay(30)
+                counter.leave()
+                gate.release()
+            }
+        }
+        jobs.awaitAll()
+        assertEquals("预留归零后后台应恢复到 3 路", 3, counter.maxValue())
+    }
+
+    @Test
+    fun raisingReserveSqueezesNewBackgroundTasks() = runBlocking {
+        // 运行中开预留：已在跑的 3 个后台不受影响，但新的后台要等到降到上限以内。
+        val gate = JsRuntimeThreads.DynamicGate(3, 0)
+        repeat(3) { gate.acquire(false) }
+        gate.setLimits(3, 1) // 后台上限变成 2，当前已有 3 个在途
+
+        val late = async(Dispatchers.Default) {
+            gate.acquire(false)
+            gate.release()
+        }
+        delay(100)
+        assertTrue("超额时新后台请求必须等待", !late.isCompleted)
+
+        gate.release() // inUse=2，仍在上限上
+        delay(80)
+        assertTrue("仍在上限时不得放行", !late.isCompleted)
+
+        gate.release() // inUse=1 < 2，放行
+        withTimeout(1000) { late.await() }
+        gate.release()
+    }
 }

@@ -286,11 +286,29 @@ object NetworkTuning {
         API_HOSTS.forEach { host -> runCatching { dns.lookup(host) } }
     }
 
+    /** 上一次真正打 HEAD 的时间：预热是「让连接池热起来」，不是业务请求，没必要每次都做。 */
+    private val lastWarmAt = java.util.concurrent.atomic.AtomicLong(0L)
+
     /**
-     * 打开详情页时预热播放域名：一次 HEAD 把 TLS 握手留在共享连接池里，
-     * 用户看完简介点播放时少一次 1~2 个 RTT。必须在 IO 线程调用。
+     * HEAD 的间隔下限。连接池的 keepAlive 是 5 分钟，10 分钟内连接一定还活着；
+     * 更密的预热除了多打两轮 RTT 没有任何收益。
+     */
+    private const val WARM_INTERVAL_MS = 10 * 60 * 1000L
+
+    /**
+     * 打开详情页 / 切剧前预热播放域名：一次 HEAD 把 TLS 握手留在共享连接池里，
+     * 用户点播放时少一次 1~2 个 RTT。必须在 IO 线程调用。
+     *
+     * **10 分钟内只做一次**：早前每部邻剧预取都调这个函数，一次切剧就要往外打
+     * 2 个 HEAD（每个 3 秒超时），十几部邻剧就是几十个请求，和真正取流抢连接池。
+     * 预热只是「顺手让连接热一下」，不需要随预取次数线性放大。
      */
     fun warmPlayback(client: OkHttpClient) {
+        val now = System.currentTimeMillis()
+        val last = lastWarmAt.get()
+        if (now - last < WARM_INTERVAL_MS) return
+        // 抢不到就说明别的线程刚做过，直接跳过，不阻塞调用方。
+        if (!lastWarmAt.compareAndSet(last, now)) return
         val quick = client.newBuilder().callTimeout(3, TimeUnit.SECONDS).build()
         PLAY_HOSTS.forEach { host ->
             runCatching { dns.lookup(host) }

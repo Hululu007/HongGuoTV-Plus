@@ -109,33 +109,63 @@ internal object JsRuntimeThreads {
     private val initGate = Mutex()
     @Volatile private var poolReady = false
 
-    /** 当前生效的并发档位 key，仅在变化时同步给闸门并打日志。 */
+    /** 当前生效的并发档位 key 与交互预留数，仅在变化时同步给闸门并打日志。 */
     @Volatile private var appliedConcurrencyKey: String? = null
+    @Volatile private var appliedReserve: Int = 0
 
     /**
-     * 把设置页的档位同步到闸门。每次借 runtime 前调用，因此设置页改档后下一次调用即生效，
-     * 无需重建 runtime 或重启 App。
+     * 把设置页的档位、以及「是否处于推荐放映」的交互预留同步到闸门。
+     * 每次借 runtime 前调用，因此设置页改档、进出推荐放映都在下一次调用即生效。
      */
     private fun applyConcurrency() {
         val desired = JsConcurrencySettings.get()
-        if (desired.key == appliedConcurrencyKey) return
+        val reserve = JsConcurrencySettings.interactiveReserve()
+        val levelChanged = desired.key != appliedConcurrencyKey
+        val reserveChanged = reserve != appliedReserve
+        if (!levelChanged && !reserveChanged) return
         appliedConcurrencyKey = desired.key
-        gate.setPermits(desired.permits)
+        appliedReserve = reserve
+        gate.setLimits(desired.permits, reserve)
+        // 档位/预留都是低频状态（预留只在进出播放器时变），每次变化各打一条便于对时间线。
         JsRuntimeDiagnostics.event(
             "JS_CONCURRENCY_APPLIED",
-            mapOf("level" to desired.key, "permits" to desired.permits),
+            mapOf("level" to desired.key, "permits" to desired.permits, "reserve" to reserve),
         )
     }
 
     /**
-     * 许可上限可变的挂起式闸门，语义等同 [kotlinx.coroutines.sync.Semaphore]，但 permits
-     * 可在运行期增减。挂起等待而非阻塞线程（线程池要留给 QuickJs 的微任务回调）。
+     * 许可上限可变、且支持「交互优先」的挂起式闸门，语义接近
+     * [kotlinx.coroutines.sync.Semaphore]，但 permits 与预留数都可在运行期增减。
+     * 挂起等待而非阻塞线程（线程池要留给 QuickJs 的微任务回调）。
+     *
+     * 两类调用走两条队列：
+     *  - **交互**（播放取流）：可用满全部许可，永远排在后台之前；
+     *  - **后台**（预热、翻页、补分集）：最多用到 `permits - reserve`。
+     * 推荐放映期间把 reserve 置 1，等于给取流留了一个专属位：后台再忙，按一下切剧也不用
+     * 排在十几条预热后面。reserve = 0 时退化成普通的 FIFO 闸门，行为和以前完全一致。
+     *
+     * 为什么需要两条队列而不是一个优先级队列：后台任务在 `await` 网络期间仍占着 runtime，
+     * 只要它已经进场，高优先级也插不进去。真正有用的是「进场门槛」，所以后台的准入上界
+     * 必须比交互低一档，而不是排在队首先后。
      */
-    internal class DynamicGate(initial: Int) {
+    internal class DynamicGate(initial: Int, initialReserve: Int = 0) {
         private val lock = Any()
         private var permits = initial.coerceAtLeast(1)
+        private var reserve = 0
         private var inUse = 0
-        private val waiters = ArrayDeque<CancellableContinuation<Unit>>()
+        private val interactiveWaiters = ArrayDeque<CancellableContinuation<Unit>>()
+        private val backgroundWaiters = ArrayDeque<CancellableContinuation<Unit>>()
+
+        init {
+            reserve = clampReserve(initialReserve)
+        }
+
+        fun permits(): Int = synchronized(lock) { permits }
+
+        /** 后台可用的上界：至少留 1 个，避免预留把后台彻底饿死。 */
+        private fun backgroundLimitLocked(): Int = (permits - reserve).coerceAtLeast(1)
+
+        private fun clampReserve(value: Int): Int = value.coerceIn(0, (permits - 1).coerceAtLeast(0))
 
         /**
          * 申请许可；满额时挂起排队。必须用可取消原语：脚本调用有 withTimeout，
@@ -144,28 +174,42 @@ internal object JsRuntimeThreads {
          * 最终 inUse 永久占满导致闸门死锁。suspendCancellableCoroutine 在取消时回调
          * 里把 cont 摘出队列，避免幽灵授权。
          */
-        suspend fun acquire() = suspendCancellableCoroutine<Unit> { cont ->
+        suspend fun acquire(interactive: Boolean = false) = suspendCancellableCoroutine<Unit> { cont ->
             val granted = synchronized(lock) {
-                if (inUse < permits && waiters.isEmpty()) {
+                if (canEnterLocked(interactive)) {
                     inUse++
                     true
                 } else {
-                    waiters.addLast(cont)
+                    val queue = if (interactive) interactiveWaiters else backgroundWaiters
+                    queue.addLast(cont)
                     false
                 }
             }
             if (granted) cont.resume(Unit)
             cont.invokeOnCancellation {
-                // 取消可能发生在入队后：从队列摘除自己；若已被 drain 授权(resume)则不在队列中，
-                // 这种情况下 release 责任在调用方的 finally，这里不能重复扣减。
-                synchronized(lock) { waiters.remove(cont) }
+                // 取消可能发生在入队后：从两条队列里摘除自己；若已被 drain 授权(resume)
+                // 则不在队列中，这种情况下 release 责任在调用方的 finally，不能重复扣减。
+                synchronized(lock) {
+                    interactiveWaiters.remove(cont)
+                    backgroundWaiters.remove(cont)
+                }
             }
+        }
+
+        /**
+         * 能否立即进场。交互只看总许可；后台还要受预留上界限制，且不能越过正在等待的交互
+         * 任务抢位——否则后台一批任务同时到达时，交互仍要等它们跑完。
+         */
+        private fun canEnterLocked(interactive: Boolean): Boolean = if (interactive) {
+            inUse < permits && interactiveWaiters.isEmpty()
+        } else {
+            inUse < backgroundLimitLocked() && interactiveWaiters.isEmpty() && backgroundWaiters.isEmpty()
         }
 
         fun release() {
             synchronized(lock) {
                 // 先冲减持有数；降档后 inUse 可能短暂超过 permits，这里逐次收敛。
-                // 再统一放行等待者：仅当 inUse < permits（放行后不超上限）时唤醒。
+                // 再统一放行等待者：仅当未超对应上界时才唤醒。
                 inUse = (inUse - 1).coerceAtLeast(0)
                 drainWaitersLocked()
             }
@@ -174,15 +218,38 @@ internal object JsRuntimeThreads {
         fun setPermits(value: Int) {
             synchronized(lock) {
                 permits = value.coerceAtLeast(1)
+                reserve = clampReserve(reserve)
                 drainWaitersLocked()
             }
         }
 
-        /** 许可变宽时唤醒等待者，直到用满许可或无人等待。 */
+        /** 同时更新总许可与交互预留。预留变大时后台会被挤出，已在跑的调用不受影响。 */
+        fun setLimits(newPermits: Int, newReserve: Int) {
+            synchronized(lock) {
+                permits = newPermits.coerceAtLeast(1)
+                reserve = clampReserve(newReserve)
+                drainWaitersLocked()
+            }
+        }
+
+        /**
+         * 放行等待者：先交互（可用满 total），再后台（受预留上界约束）。
+         *
+         * 顺序不能反：后台先放会让它把刚腾出来的位占掉，交互又得等下一轮。
+         * 后台队列里排在前面的任务优先，保持 FIFO 不插队。
+         */
         private fun drainWaitersLocked() {
-            while (inUse < permits && waiters.isNotEmpty()) {
+            while (inUse < permits) {
+                // pollFirst 是平台可空类型：队列非空时才取，取不到直接结束（不预扣 inUse）。
+                val waiter = interactiveWaiters.pollFirst() ?: break
                 inUse++
-                waiters.pollFirst().resume(Unit)
+                waiter.resume(Unit)
+            }
+            val bgLimit = backgroundLimitLocked()
+            while (inUse < bgLimit) {
+                val waiter = backgroundWaiters.pollFirst() ?: break
+                inUse++
+                waiter.resume(Unit)
             }
         }
     }
@@ -215,10 +282,16 @@ internal object JsRuntimeThreads {
     }
 
     /** 借一个 runtime；借用者对它有独占使用权，用完必须 [recycle]。 */
-    suspend fun borrow(): QuickJs {
+    /**
+     * 借一个 runtime。
+     *
+     * [interactive] = true 表示「用户按下就要出结果」的调用（播放取流），可占用闸门的
+     * 交互预留位，不用排在后台预热后面。其余调用一律走后台队列。
+     */
+    suspend fun borrow(interactive: Boolean = false): QuickJs {
         ensurePool()
         applyConcurrency()
-        gate.acquire()
+        gate.acquire(interactive)
         return pool.receive()
     }
 

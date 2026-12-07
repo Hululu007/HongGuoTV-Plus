@@ -27,7 +27,19 @@ class HongguoJsStreamSource(
 ) : StreamSource {
     override val name: String = "hongguo-js"
 
-    override fun stream(id: String, maxQuality: Int, avoidUrl: String?): StreamInfo {
+    /**
+     * 用户按下播放/切集/切剧时的取流：标记为交互优先级，可占用闸门的预留位。
+     * 推荐放映期间后台预热再多，这一路也不用排队等它们跑完。
+     */
+    override fun stream(id: String, maxQuality: Int, avoidUrl: String?): StreamInfo =
+        resolve(id, maxQuality, avoidUrl, interactive = true)
+
+    /** 详情页/邻剧预热：走后台队列，不能抢占交互预留位，否则「预热」就变成了「抢播」。 */
+    fun prefetch(id: String, maxQuality: Int) {
+        runCatching { resolve(id, maxQuality, null, interactive = false) }
+    }
+
+    private fun resolve(id: String, maxQuality: Int, avoidUrl: String?, interactive: Boolean): StreamInfo {
         // 带 avoidUrl 的重取必须绕过旧缓存：否则命中同一条过期签名，重试原地打转。
         // 也不把结果写回普通 key，避免把"换新签名"的结果污染下一次正常取流。
         val fresh = !avoidUrl.isNullOrBlank()
@@ -44,7 +56,11 @@ class HongguoJsStreamSource(
             .put("chapter", JSONObject().put("id", "hongguo:$seriesId:$videoId"))
             .put("maxQuality", PlaybackQuality.streamRequest(maxQuality))
         if (fresh) task.put("avoidUrl", avoidUrl)
-        val result = runBlocking { js.call("resolveMedia", task) }
+        val result = if (interactive) {
+            runBlocking(JsPriority.INTERACTIVE) { js.call("resolveMedia", task) }
+        } else {
+            runBlocking(JsPriority.BACKGROUND) { js.call("resolveMedia", task) }
+        }
         if (!result.ok) throw mapScriptError(result)
         val data = JSONObject(result.data ?: "{}")
         val url = data.optString("url").trim()
@@ -69,11 +85,6 @@ class HongguoJsStreamSource(
             cache[cacheKey] = Cached(info, now)
         }
         return info
-    }
-
-    /** 详情页打开时预取首集地址：用户点播放时直接命中缓存，省掉一次完整取流。 */
-    fun prefetch(id: String, maxQuality: Int) {
-        runCatching { stream(id, maxQuality) }
     }
 
     private class Cached(val info: StreamInfo, val at: Long)

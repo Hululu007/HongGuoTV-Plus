@@ -5,6 +5,7 @@ import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -35,6 +37,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -70,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -104,6 +108,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.hongguotv.core.DanmakuPrefs
+import com.hongguotv.core.Series
 import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.PlaybackQuality
@@ -164,10 +169,20 @@ fun PlayerScreen(
     onSwitchSeries: (Int) -> Unit = {},
     /** 切剧后滚动预热附近剧首集（每次播放预解析附近一批，越切越有缓存）。 */
     onPreloadNeighbors: (List<com.hongguotv.core.Series>) -> Unit = {},
+    /** 第一层划到某剧：记入去重，3 天内不再出现在推荐 feed 池。 */
+    onSeriesSwiped: (String) -> Unit = {},
     /** 第一层左右键切剧种：按类型加载带分集的候选池；返回空表示该类暂无内容。 */
     onLoadCategory: suspend (StartupCategory) -> List<com.hongguotv.core.Series> = { emptyList() },
-    /** 切剧种时优先取首部（最多 2 次调用），命中即播，避免等整池导致按下几秒无反应。 */
-    onLoadCategoryFirst: suspend (StartupCategory) -> com.hongguotv.core.Series? = { null },
+    /**
+     * 切剧种时优先取首部（home + 至多 2 次 detail），命中即播。
+     * 第二个参数是「当前正在播的剧 id」：VM 会跳过它返回该剧种下一部可播的剧，
+     * 避免 switchSeries 因同 ID 忽略、画面不动。
+     */
+    onLoadCategoryFirst: suspend (StartupCategory, String?) -> com.hongguotv.core.Series? = { _, _ -> null },
+    /** 第一层无限滑：取某剧种当前可切池（随翻页实时变长）；推荐类返回 startupCandidates。 */
+    poolForCategory: (StartupCategory) -> List<com.hongguotv.core.Series> = { emptyList() },
+    /** 第一层无限滑：滑到池尾时拉下一页，追加到对应剧种池。 */
+    onLoadMoreCategory: (StartupCategory) -> Unit = {},
     /** 定时关闭：应用级状态与操作，面板在本页内联弹出。 */
     sleepState: com.hongguotv.nativeapp.ui.data.SleepTimerUiState = com.hongguotv.nativeapp.ui.data.SleepTimerUiState(),
     onSetSleep: (com.hongguotv.nativeapp.ui.data.SleepMode, Int, com.hongguotv.nativeapp.ui.data.SleepAction) -> Unit = { _, _, _ -> },
@@ -175,12 +190,27 @@ fun PlayerScreen(
     onCancelSleep: () -> Unit = {},
     /** 一集播完推进到下一集时回调（含跨季），驱动「再播 N 集」定时递减。 */
     onEpisodeAdvanced: () -> Unit = {},
+    /**
+     * 是否处于「启动推荐放映」：进入时由外层给取流开一条闸门预留位，
+     * 离开（或手动点剧进来）时归零。只有开关语义，具体预留几个由 VM 决定。
+     */
+    onStartupReserve: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     // 第一层：启动选剧模式。进入即自动播放当前剧，画面上只显示简洁的切剧提示 + 操作说明；
     // 停留在本剧、本集播完自动连播下一集，不再定时退出。确定键进入第二层（完整控制层），
     // 不打断播放。手动点剧进来时直接是第二层，行为不变。
     var introLayer by remember { mutableStateOf(startupCandidates.isNotEmpty()) }
+    // 推荐放映期间给取流留一个闸门预留位：后台预热再多，按一下切剧也不用排队。
+    // 手动点剧进来（候选池为空）不开，避免影响普通播放路径的并发。
+    // 用 remember 锁定「进入时」的判断：切栏目/翻页时池可能瞬间为空，
+    // 那恰好是最需要预留位的时刻，不能跟着池的空闲状态来回开关。
+    val startupMode = remember { startupCandidates.isNotEmpty() }
+    DisposableEffect(startupMode) {
+        onStartupReserve(startupMode)
+        onDispose { onStartupReserve(false) }
+    }
+
     // 当前选中的候选序号：切剧不再重建 route，改在本会话内更新这个本地状态，
     // 导览进度条与集数显示随之变化（原来是从 route.startupIndex 传入、靠重建刷新）。
     var currentStartupIndex by remember { mutableIntStateOf(startupIndex) }
@@ -188,8 +218,40 @@ fun PlayerScreen(
     var startupCategory by remember { mutableStateOf(StartupCategory.RECOMMEND) }
     // 非推荐类的候选池；「推荐」标签下不适用（直接用外面的 startupCandidates）。
     var categoryCandidates by remember { mutableStateOf<List<com.hongguotv.core.Series>>(emptyList()) }
-    // 当前生效的候选池：推荐跟随外层后台补齐的 startupCandidates，其余用现拉池。
-    val activeCandidates = if (startupCategory == StartupCategory.RECOMMEND) startupCandidates else categoryCandidates
+    // 当前生效的候选池：推荐跟随外层后台补齐的 startupCandidates；其余剧种优先用
+    // 无限滑 StateFlow 池（翻页会实时变长），池还没就绪时回退到首部优先的 categoryCandidates。
+    val categoryPoolFlow = poolForCategory(startupCategory)
+    val activeCandidates = if (startupCategory == StartupCategory.RECOMMEND) {
+        startupCandidates
+    } else if (categoryPoolFlow.isNotEmpty()) {
+        categoryPoolFlow
+    } else categoryCandidates
+    // 显示/切剧一律用钳制后的索引：任何栏目（推荐/真人/漫剧/AI）在任何时序下，
+    // index 都不会超过池大小——从根上杜绝「9/5」这类「当前序号 > 总数」的越界显示。
+    // 切类时 index 会重置 0、池会异步从 1 部补齐到 N 部；切换瞬间若 index 还停在旧栏目的
+    // 大序号（如 8），而新池只有 5 部，coerceIn 会当场把它压到 4，显示 5/5 而非 9/5。
+    val safeStartupIndex = currentStartupIndex.coerceIn(0, (activeCandidates.size - 1).coerceAtLeast(0))
+    // 池内容 / 剧种 / 当前播放剧变化时，让导览序号跟着「正在播的剧」走。
+    // 为什么必须重定位：切栏目时 VM 会跳过当前剧、顺延到该剧种第 2 部；若序号还停在 0，
+    // 就会显示 1/N 而画面是第 2 部（用户看到的「序号与画面对不上」）。
+    // 这次重定位是安全的：去重只在「重新进入推荐放映」时生效，绝不即时剔除正在滑的池，
+    // 因此不会像早前那版那样把当前剧反复顶到池首、序号恒为 1。
+    val candidateKey = activeCandidates.joinToString("|") { it.id }
+    val playingId = session.series.id
+    LaunchedEffect(candidateKey, startupCategory, playingId) {
+        val playing = activeCandidates.indexOfFirst { it.id == playingId }
+        val target = if (playing >= 0) playing else safeStartupIndex
+        if (currentStartupIndex != target) currentStartupIndex = target
+    }
+    // 「看过」即去重：第一层里停留过 / 切换过的剧，实时记入 3 天去重窗口。
+    // 只写持久化记录（markSeriesSwiped 不动会话池），所以不影响当前滑动与导览序号；
+    // 生效点是「重新进入」——推荐流与真人/漫剧/AI 栏目池都会按记录过滤。
+    // 注意不能只在推荐栏目标记：用户在真人剧栏看到的剧同样要记，否则下次切过去还是它。
+    LaunchedEffect(playingId, introLayer) {
+        if (introLayer && playingId.isNotBlank()) {
+            onSeriesSwiped(playingId)
+        }
+    }
     // 切标签代次：每次按键 ++，首部加载与整池补全都按代次作废旧结果。
     // 取代原先的 categorySwitching 锁——那把锁在首部加载期间直接 return 掉后续按键，
     // 连按时标签根本不跟手。现在每次按键都立即切标签，旧协程结果作废而非吞键。
@@ -245,25 +307,38 @@ fun PlayerScreen(
         interaction++
     }
 
-    /** 第一层上下键切剧：在当前剧种候选池内循环，越过首尾回到另一端。 */
+    /** 第一层上下键切剧：在当前剧种候选池内前进/后退，到头停住（不回绕），靠无限滑翻页续上。 */
     fun switchStartupSeries(delta: Int) {
         if (activeCandidates.isEmpty()) return
-        val next = (currentStartupIndex + delta + activeCandidates.size) % activeCandidates.size
-        if (next == currentStartupIndex) return
+        val size = activeCandidates.size
+        val base = currentStartupIndex.coerceIn(0, size - 1)
+        // 边界钳制而非取模回绕：滑到池尾停住，等翻页把下一批追加进来再继续，
+        // 避免连续下滑时 `% size` 突然把序号算回 0（现象：滑一会儿就回到第一部）。
+        val next = (base + delta).coerceIn(0, size - 1)
+        if (next == base) {
+            // 已停在边界：任意方向都兜底翻页（首屏池短、翻页还在路上时尤其需要），
+            // 避免某一方向滑到头就再也拉不到更多。
+            onLoadMoreCategory(startupCategory)
+            return
+        }
         val target = activeCandidates[next]
         if (target.episodes.isEmpty()) return
         // 会话内换剧：复用当前播放器与画面层，不重建 route/session，避免切换时黑屏闪一下。
         // 同时更新本地候选序号，导览进度条与「全 N 集」随之刷新。
         session.switchSeries(target, target.episodes)
         currentStartupIndex = next
-        // 滚动预热附近剧首集：TV 遥控器连切深度浅，取 6 部，够覆盖连切又不拖慢启动。
-        // fire-and-forget 不阻塞切剧，
-        // 已在 JS 缓存里的 vid 由脚本侧 h() 等价逻辑跳过，重复调用零网络。
-        val window = 6
-        val neighbors = (1..window).mapNotNull { off ->
-            activeCandidates.getOrNull((next + off) % activeCandidates.size)
-        }
+        // 去过重不在这里做：由上面的 LaunchedEffect(playingId, ...) 统一按「当前播放剧」标记，
+        // 覆盖「守着第一部没划走就退出」的场景（只记 leftId 会漏掉它）。
+        // 滚动预热附近剧首集：顺序按「下一部 → 上一部 → 再往后」，VM 会对最近两部
+        // 做完整地址预取（切过去零解析），其余只做 model 批量预热。
+        // fire-and-forget，不阻塞切剧；已在缓存里的由脚本侧等价逻辑跳过，重复调用零网络。
+        val neighbors = com.hongguotv.core.SwitchWarmPolicy.candidates(activeCandidates, next)
         onPreloadNeighbors(neighbors)
+        // 无限滑：滑到「倒数第 3 部」就提前拉下一页（等同 HGhub 提前 120px 预加载），
+        // 让用户连续下切时下一批已经在路上，不会在池尾撞空。翻页由 VM 去重 + 追加。
+        if (delta > 0 && next >= size - 3) {
+            onLoadMoreCategory(startupCategory)
+        }
     }
 
     /**
@@ -285,36 +360,50 @@ fun PlayerScreen(
         if (next == currentIdx) return
         val target = categories[next]
 
-        // ① 立即反馈：标签高亮 + 提示先切，绝不等待网络。
+        // ① 立即反馈：标签高亮 + 「加载中」提示先切，绝不等待网络。
+        // 提示改成「加载中」而不是干等：此前首部加载常要 1~3 秒，期间界面毫无反应，
+        // 用户会以为按键没生效、连按几下把标签切乱。
         startupCategory = target
         currentStartupIndex = 0
-        seekHint = target.label
+        seekHint = "${target.label} · 加载中…"
+        hintDuration = 1400L
         hintToken++
         // 新一次切标签：作废之前所有在途的首部加载与补池结果。
         val fillToken = ++categoryFillToken
 
         if (target == StartupCategory.RECOMMEND) {
-            // 回到推荐：feed 池第一部就在内存里，零等待。
-            startupCandidates.firstOrNull()?.let { first ->
-                if (first.episodes.isNotEmpty()) {
-                    categoryCandidates = listOf(first)
-                    session.switchSeries(first, first.episodes)
-                }
+            // 回到推荐：feed 池第一部就在内存里，零等待。撞当前剧时同样顺延一部再切。
+            val pool = startupCandidates
+            val first = pool.firstOrNull { it.episodes.isNotEmpty() }
+            if (first == null) {
+                seekHint = "推荐 · 加载中…"
+                hintToken++
+                return
+            }
+            var toPlay: com.hongguotv.core.Series = first
+            if (first.id == session.series.id) {
+                pool.firstOrNull { it.id != session.series.id && it.episodes.isNotEmpty() }
+                    ?.let { toPlay = it }
+            }
+            categoryCandidates = listOf(toPlay)
+            if (toPlay.id != session.series.id) {
+                session.switchSeries(toPlay, toPlay.episodes)
             }
             return
         }
         categoryScope.launch {
-            // ② 首部优先：命中缓存或只拉一次 detail，拿到即播。
-            val first = onLoadCategoryFirst(target)
+            // ② 首部优先：单飞任务（预热/首切共享同一次 home+detail），并跳过当前正在播的剧。
+            // 传入 session.series.id 后，VM 直接返回该剧种「下一部可播的剧」，
+            // 不会出现 switchSeries 因同 ID 忽略、画面不动却显示 1/1 的情况。
+            val first = onLoadCategoryFirst(target, session.series.id)
             // 代次过期＝用户已切到别的标签，旧结果丢弃，不把画面切回旧剧种。
             if (fillToken != categoryFillToken) return@launch
             if (first != null && first.episodes.isNotEmpty()) {
                 categoryCandidates = listOf(first)
-                // 首部若正是当前剧（switchSeries 会忽略同 ID），提示仍给出，避免用户以为没生效。
-                session.switchSeries(first, first.episodes)
-            }
-            if (first == null) {
-                seekHint = "${target.label}暂无内容"
+                if (first.id != session.series.id) {
+                    session.switchSeries(first, first.episodes)
+                }
+                seekHint = target.label
                 hintToken++
             }
 
@@ -325,9 +414,36 @@ fun PlayerScreen(
             val pool = onLoadCategory(target)
             if (pool.isNotEmpty() && fillToken == categoryFillToken) {
                 categoryCandidates = pool
+                // 首部加载失败（接口抖动 / detail 超时）时，整池就是第二次机会：
+                // 池里挑一部可播且不同于当前的剧切过去，而不是让用户停在「无内容」上。
+                val playing = session.series.id
+                if (first == null) {
+                    val fallback = pool.firstOrNull { it.episodes.isNotEmpty() && it.id != playing }
+                    if (fallback != null) {
+                        session.switchSeries(fallback, fallback.episodes)
+                        currentStartupIndex = pool.indexOfFirst { it.id == fallback.id }.coerceAtLeast(0)
+                        seekHint = target.label
+                        hintToken++
+                    } else {
+                        seekHint = "${target.label}暂无内容"
+                        hintToken++
+                    }
+                }
+            } else if (fillToken == categoryFillToken && first == null) {
+                // 首部与整池都失败：给出明确、可重试的提示（再按一下左右键就会重新发起）。
+                seekHint = "${target.label}加载失败，请再按一次"
+                hintToken++
             }
         }
     }
+
+    // 关键修复：手势 pointerInput 以「导览层可见条件」为 key，池变长 / 切栏目时 key 不变、
+    // lambda 不会重注册；若手势里直接调用 switchStartupSeries / switchCategory，就会一直
+    // 捕获注册那一刻的旧函数和旧池——表现为「推荐补到 6 部仍卡在第 2 部」「真人剧后面
+    // 跟着推荐剧（切栏目后手势仍在翻推荐池）」「栏目刷到 6/6 不增长」。
+    // 用 rememberUpdatedState 包一层：每次执行都取当前重组的最新函数，读到最新池/剧种。
+    val switchSeriesNow by rememberUpdatedState { delta: Int -> switchStartupSeries(delta) }
+    val switchCategoryNow by rememberUpdatedState { delta: Int -> switchCategory(delta) }
 
     /** 按用户配置分派遥控器动作。 */
     fun dispatch(action: String) {
@@ -464,8 +580,8 @@ fun PlayerScreen(
         }
     }
 
-    // 返回键分层：先关浮层，再收控制层，最后才退出播放。
-    // 之前控制层可见时直接 onBack()，用户只是想收起进度条，结果一脚踹回详情页。
+    // 返回键分层：先关浮层，再收控制层；启动选剧模式下收完控制层后「先回到第一层导览」，
+    // 第一层再按返回才真正退出。之前收完控制层直接 onBack()，用户想回选剧界面却一脚踹回首页。
     BackHandler {
         when {
             sleepOpen -> sleepOpen = false
@@ -475,6 +591,11 @@ fun PlayerScreen(
             speedDialog -> speedDialog = false
             frameDialog -> frameDialog = false
             controlsVisible -> controlsVisible = false
+            // 第二层（纯播放/控制层已收起）按返回：先回到第一层选剧导览，不退出播放。
+            !introLayer && startupCandidates.isNotEmpty() -> {
+                introLayer = true
+                controlsVisible = false
+            }
             else -> onBack()
         }
     }
@@ -518,7 +639,7 @@ fun PlayerScreen(
                             // 否则会被这里当成快进消费，面板里左右调档就失灵了。
                             if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
                             // 第一层：左右键切剧种标签；第二层：沿用快退。
-                            if (introLayer && startupCandidates.isNotEmpty()) switchCategory(-1)
+                            if (introLayer && startupCandidates.isNotEmpty()) switchCategoryNow(-1)
                             else seek(-session.seekStepMillis, "快退 ${session.seekStepMillis / 1000} 秒")
                             true
                         } else {
@@ -530,7 +651,7 @@ fun PlayerScreen(
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         if (!controlsVisible) {
                             if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
-                            if (introLayer && startupCandidates.isNotEmpty()) switchCategory(1)
+                            if (introLayer && startupCandidates.isNotEmpty()) switchCategoryNow(1)
                             else seek(session.seekStepMillis, "快进 ${session.seekStepMillis / 1000} 秒")
                             true
                         } else {
@@ -542,7 +663,7 @@ fun PlayerScreen(
                         if (!controlsVisible) {
                             if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
                             // 第一层：上下键切剧；第二层：沿用原来的遥控动作映射。
-                            if (introLayer) switchStartupSeries(-1)
+                            if (introLayer) switchSeriesNow(-1)
                             else dispatch(session.remoteAction(RemoteKey.UP))
                             true
                         } else {
@@ -553,7 +674,7 @@ fun PlayerScreen(
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         if (!controlsVisible) {
                             if (sleepOpen || danmakuOpen || session.error != null) return@onPreviewKeyEvent false
-                            if (introLayer) switchStartupSeries(1)
+                            if (introLayer) switchSeriesNow(1)
                             else dispatch(session.remoteAction(RemoteKey.DOWN))
                             true
                         } else {
@@ -682,14 +803,27 @@ fun PlayerScreen(
                 )
             }
         }
+        // 第一层触摸滑动阈值（Composable 上下文里换算成 px，pointerInput lambda 内不能调 d()/LocalDensity）。
+        val firstLayerSwipeThresholdPx = with(LocalDensity.current) { d(56).toPx() }
         // 手势覆盖层：放在两层视频之上，切集换层时点击/双击行为保持稳定。
         Box(
             Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
                     detectTapGestures(
-                        onTap = { poke() },
+                        onTap = {
+                            // 第一层导览可见时：轻点等同确定键，收起导览层进入纯播放；不弹出控制层。
+                            // 与遥控器 KEYCODE_DPAD_CENTER 在第一层的行为保持一致。
+                            // 控制层/错误弹窗已让导览隐藏时走 poke()，避免误关 introLayer。
+                            if (introLayer && !controlsVisible && session.error == null) {
+                                introLayer = false
+                                interaction++
+                            } else {
+                                poke()
+                            }
+                        },
                         onDoubleTap = {
+                            if (introLayer && !controlsVisible && session.error == null) return@detectTapGestures
                             if (session.playing) {
                                 session.pause()
                                 seekHint = "暂停"
@@ -700,6 +834,35 @@ fun PlayerScreen(
                             hintToken++
                         },
                     )
+                }
+                // 第一层触摸滑动：手机/触屏上下滑切剧、左右滑切剧种。
+                // 与遥控器方向语义一致：下滑=下一部、上滑=上一部、右滑=下个剧种、左滑=上个剧种。
+                // key 绑定导览层可见条件（与 AnimatedVisibility 完全一致）：控制层弹出、错误弹窗、
+                // 自动进第二层等任何让导览层隐藏的情况，滑动都会自动失效，绝不穿透到播放手势。
+                .pointerInput(introLayer && !controlsVisible && session.error == null, startupCategory, activeCandidates.size) {
+                    if (!introLayer || controlsVisible || session.error != null) return@pointerInput
+                    var totalX = 0f
+                    var totalY = 0f
+                    val threshold = firstLayerSwipeThresholdPx
+                    detectDragGestures(
+                        onDragStart = { totalX = 0f; totalY = 0f },
+                        onDragCancel = { totalX = 0f; totalY = 0f },
+                        onDragEnd = {
+                            when {
+                                kotlin.math.abs(totalY) > kotlin.math.abs(totalX) &&
+                                    kotlin.math.abs(totalY) >= threshold -> {
+                                    switchSeriesNow(if (totalY > 0) 1 else -1)
+                                }
+                                kotlin.math.abs(totalX) >= threshold -> {
+                                    switchCategoryNow(if (totalX > 0) 1 else -1)
+                                }
+                            }
+                        },
+                    ) { _change, dragAmount ->
+                        // 只在第一层且候选池非空时消费；累积位移，松手时统一判定方向。
+                        totalX += dragAmount.x
+                        totalY += dragAmount.y
+                    }
                 },
         )
 
@@ -727,19 +890,24 @@ fun PlayerScreen(
         } else {
             Modifier.fillMaxSize()
         }
-        key(needsTexture) {
-            val danmakuView: android.view.View = remember { DanmakuView(context) }
-            val danmakuRenderer = danmakuView as DanmakuRenderer
-            AndroidView(
-                factory = { danmakuView },
-                modifier = danmakuModifier,
-                update = { view ->
-                    view.rotation = if (danmakuFollowsRotation) rotation.degree.toFloat() else 0f
-                },
-            )
-            DisposableEffect(danmakuRenderer) {
-                session.attachDanmaku(danmakuRenderer)
-                onDispose { session.detachDanmaku(danmakuRenderer) }
+        // 第一层（启动选剧导览）不挂弹幕宿主：不创建 DanmakuView、不 attach，
+        // startDanmaku() 在 danmakuView == null 时直接返回，既不拉弹幕数据也不逐帧绘制，
+        // 把这部分开销完全留给第二层。按确定键进入第二层（introLayer=false）时才创建起播。
+        if (!introLayer) {
+            key(needsTexture) {
+                val danmakuView: android.view.View = remember { DanmakuView(context) }
+                val danmakuRenderer = danmakuView as DanmakuRenderer
+                AndroidView(
+                    factory = { danmakuView },
+                    modifier = danmakuModifier,
+                    update = { view ->
+                        view.rotation = if (danmakuFollowsRotation) rotation.degree.toFloat() else 0f
+                    },
+                )
+                DisposableEffect(danmakuRenderer) {
+                    session.attachDanmaku(danmakuRenderer)
+                    onDispose { session.detachDanmaku(danmakuRenderer) }
+                }
             }
         }
 
@@ -910,11 +1078,17 @@ fun PlayerScreen(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(d(14)))
-                    // 元信息：全 N 集胭脂红胶囊 + 标签，缺项自动隐去，不留空档。
+                    Spacer(Modifier.height(d(12)))
+                    // 元信息：运营角标（爆剧/上新）+ 榜单 No.N + 热度值 + 全 N 集 + 题材标签。
+                    // 顺序按用户要求：标签在剧名下方、集数前方；缺项自动隐去，不留空档。
+                    // 角标数据来自 JS 下发的 tagInfo/rank/heat，颜色用官方渐变，缺色兜底主题色。
+                    val currentItem = activeCandidates.getOrNull(safeStartupIndex) ?: session.series
+                    val episodeCount = currentItem.episodes.size
+                    val badgesShown = currentItem.hasStartupBadges
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        val episodeCount = activeCandidates.getOrNull(currentStartupIndex)?.episodes?.size ?: 0
+                        StartupBadgeRow(currentItem)
                         if (episodeCount > 0) {
+                            if (badgesShown) Spacer(Modifier.width(d(10)))
                             Text(
                                 "全 $episodeCount 集",
                                 style = MaterialTheme.typography.labelSmall,
@@ -928,7 +1102,7 @@ fun PlayerScreen(
                         }
                         val tags = session.series.tags.trim()
                         if (tags.isNotBlank()) {
-                            if (episodeCount > 0) Spacer(Modifier.width(d(12)))
+                            if (episodeCount > 0 || badgesShown) Spacer(Modifier.width(d(12)))
                             Text(
                                 tags,
                                 style = MaterialTheme.typography.bodySmall,
@@ -950,11 +1124,11 @@ fun PlayerScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    // 候选导览：金色进度轨道 + 序号，比纯文字更直观。
-                    if (activeCandidates.size > 1) {
-                        Spacer(Modifier.height(d(26)))
-                        StartupProgressRail(activeCandidates.size, currentStartupIndex)
-                    }
+                    // 候选导览：金色进度轨道 + 序号。
+                    // 池为空 / 只有 1 部时也要画：切栏目的一两秒里如果整条消失，
+                    // 底部会空一片（「切过去下面什么都没有」），改用呼吸槽表达「正在加载」。
+                    Spacer(Modifier.height(d(26)))
+                    StartupProgressRail(activeCandidates.size, safeStartupIndex)
                 }
 
                 // 底部操作说明：玻璃质感按键条，确定键用金色强调。
@@ -2659,37 +2833,107 @@ private fun StartupKeyHint(key: String, label: String, accent: Boolean = false) 
     }
 }
 
-/** 第一层候选导览：以当前剧为窗口展示最多 9 个刻度，居中项金色高亮并放大。 */
+/**
+ * 第一层候选导览：固定 9 槽的滑动窗口，用「短横」表达整池的加载状态。
+ *
+ * 四种槽位：
+ *  - 光标：当前剧，金色加宽（22dp × 5dp）；
+ *  - 已加载：池里已有的剧，金色半透明短横；
+ *  - 加载中：空格中最靠前的 3 个，白色呼吸闪烁 = 后面正在拉下一批；
+ *  - 空位：更远的暗格，表示还没开始拉。
+ *
+ * 窗口位置：起点 = current - 4（让光标尽量居中第 5 格），但不超过 count - 9
+ * ——窗口不允许越过已加载内容的右边界。于是：
+ *  - 后面还有 ≥4 部已加载 → 光标居中第 5 格；
+ *  - 后面不足 4 部（没加载了）→ 光标右移，最多顶到第 9 格；
+ *  - 翻页把 count 补齐后窗口自动重新居中，光标「回到第 5 格」。
+ *
+ * 覆盖的状态：
+ *  - 0 部（刚切过去还没拉到）：左侧「加载中」，9 槽全部呼吸闪烁；
+ *  - 1/2 / 1/5（池未满）：实心段 + 3 槽加载态 + 暗格；
+ *  - 12/12（滑到已加载尽头）：光标顶到第 9 格；
+ *  - 12/18（补页完成后）：光标回到第 5 格，后面 4 个。
+ */
 @Composable
 private fun StartupProgressRail(count: Int, current: Int) {
-    if (count <= 0) return
-    val window = 9.coerceAtMost(count)
-    val start = (current - window / 2).coerceIn(0, count - window)
+    val slotCount = 9
+    // 扫光：一道暖白光带从左向右掠过所有「未加载」的槽。
+    // 关键用 Restart + LinearEasing（不是 Reverse 呼吸）：光只朝一个方向走，
+    // 相邻槽位自然有先后，看起来是「一道斜光扫过去」，而不是整排一起亮灭。
+    val sweep = rememberInfiniteTransition(label = "startupRailSweep")
+    val sweepPhase by sweep.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1900, easing = LinearEasing),
+        ),
+        label = "startupRailSweepPhase",
+    )
+    // 光带中心：从左侧外部进入、扫到右侧外部；多留 4 格余量，两端划入划出更完整。
+    val beamCenter = sweepPhase * (slotCount + 4f) - 2f
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            "${current + 1}",
-            style = MaterialTheme.typography.titleMedium,
-            color = Gold.Bright,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
-            " / $count",
-            style = MaterialTheme.typography.bodySmall,
-            color = Paper.Tertiary,
-        )
+        // 固定最小宽度：序号（"1 / 2"、"12 / 18"）与「加载中」宽度不同，
+        // 不锁宽会让右边 9 格在切栏目瞬间左右跳动。
+        Row(
+            Modifier.widthIn(min = d(56)),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (count <= 0) {
+                // 切到新栏目、首部还没回来：给出明确的加载反馈，而不是整条消失。
+                Text(
+                    "加载中",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Paper.Tertiary,
+                    maxLines = 1,
+                )
+            } else {
+                Text(
+                    "${current + 1}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Gold.Bright,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    " / $count",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Paper.Tertiary,
+                )
+            }
+        }
         Spacer(Modifier.width(d(18)))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            for (slot in 0 until window) {
+            // 空池时窗口无意义，整条参与扫光。
+            val start = if (count <= 0) {
+                0
+            } else {
+                (current - slotCount / 2).coerceIn(0, (count - slotCount).coerceAtLeast(0))
+            }
+            for (slot in 0 until slotCount) {
                 val index = start + slot
-                val active = index == current
+                val active = count > 0 && index == current
+                val loaded = count > 0 && index < count
+                // 已加载之后的**全部**槽都参与扫光，不再只给 3 个。
+                // 亮度按与光带的距离衰减（平方让光带边缘更利落），形成一道掠过的亮带。
+                val beam = if (loaded) {
+                    0f
+                } else {
+                    val distance = kotlin.math.abs(slot - beamCenter)
+                    (1f - distance / 2.2f).coerceIn(0f, 1f).let { it * it }
+                }
                 Box(
                     Modifier
                         .width(if (active) d(22) else d(10))
                         .height(if (active) d(5) else d(4))
                         .clip(RoundedCornerShape(d(3)))
-                        .background(if (active) Gold.Bright else Color(0x59FFFFFF)),
+                        .background(
+                            when {
+                                active -> Gold.Bright
+                                loaded -> Gold.Bright.copy(alpha = 0.66f)
+                                else -> Color(0xFFFFF4DE).copy(alpha = 0.07f + 0.58f * beam)
+                            }
+                        ),
                 )
-                if (slot < window - 1) Spacer(Modifier.width(d(6)))
+                if (slot < slotCount - 1) Spacer(Modifier.width(d(6)))
             }
         }
     }
@@ -2744,3 +2988,96 @@ private fun EpisodeButton(
 
 @Composable
 private fun EpisodeButtonPlaceholder() = Unit
+
+/** 剧卡是否带第一层角标（运营角标/榜单/热度任一非空）。 */
+private val Series.hasStartupBadges: Boolean
+    get() = badgeInfo.isUsable || rank > 0 || heat.isNotBlank()
+
+/**
+ * 解析官方下发的 hex 颜色为 Compose Color。
+ * 兼容 #RRGGBB / #AARRGGBB / 无 # 前缀；非法值返回 null 交给调用方兜底色。
+ */
+private fun parseBadgeColor(raw: String): Color? {
+    val hex = raw.trim().removePrefix("#")
+    if (hex.length != 6 && hex.length != 8) return null
+    if (hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) return null
+    return runCatching {
+        if (hex.length == 6) {
+            Color(0xFF000000L or hex.toLong(16))
+        } else {
+            Color(hex.toLong(16))
+        }
+    }.getOrNull()
+}
+
+/**
+ * 第一层剧名下方的角标行。
+ * - 运营角标（爆剧/上新）：官方 bgColor 渐变 + 官方 textColor（空则白字），无数据时整块隐藏。
+ * - 榜单角标（rank>0）：金色描边胶囊「榜 No.N」。
+ * - 热度角标（heat 非空）：半透明胶囊，文字截断到 12 字。
+ * 三者按是否有值依次排列，间距收紧，缺项不留空档。
+ */
+@Composable
+private fun StartupBadgeRow(series: Series) {
+    val badge = series.badgeInfo
+    val chipShape = RoundedCornerShape(d(5))
+    val chipTextStyle = MaterialTheme.typography.labelSmall
+    // 用 spacedBy 统一角标间距，避免尾部 Spacer 与元信息行的集数间距叠加。
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(d(8)),
+    ) {
+        // 运营角标：用官方 3 色渐变（#FF6868→#FF4C6DF7→#EFB662），文字色为空兜底白色。
+        if (badge.isUsable) {
+            val colors = badge.bgColors.mapNotNull(::parseBadgeColor)
+            val bgBrush = when {
+                colors.size >= 2 -> Brush.horizontalGradient(colors)
+                colors.size == 1 -> Brush.horizontalGradient(listOf(colors[0], colors[0]))
+                else -> null
+            }
+            val textColor = parseBadgeColor(badge.textColor) ?: Color.White
+            Text(
+                badge.text.take(8),
+                style = chipTextStyle,
+                color = textColor,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(chipShape)
+                    .then(if (bgBrush != null) Modifier.background(bgBrush) else Modifier.background(Rouge.Core))
+                    .padding(horizontal = d(8), vertical = d(3)),
+            )
+        }
+
+        // 榜单角标：金色描边，突出「No.1」。
+        if (series.rank > 0) {
+            Text(
+                "榜 No.${series.rank}",
+                style = chipTextStyle,
+                color = Gold.Bright,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(chipShape)
+                    .background(Color(0x1AF7DCA9))
+                    .border(d(1), Gold.Core.copy(0.7f), chipShape)
+                    .padding(horizontal = d(8), vertical = d(3)),
+            )
+        }
+
+        // 热度角标：半透明白底，主色文字。
+        val heat = series.heat.trim()
+        if (heat.isNotBlank()) {
+            Text(
+                heat.take(12),
+                style = chipTextStyle,
+                color = Rouge.Bright,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(chipShape)
+                    .background(Color(0x14FFFFFF))
+                    .padding(horizontal = d(8), vertical = d(3)),
+            )
+        }
+    }
+}

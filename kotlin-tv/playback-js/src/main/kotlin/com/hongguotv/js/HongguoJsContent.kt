@@ -12,6 +12,7 @@ import com.hongguotv.core.ContentType
 import com.hongguotv.core.Danmaku
 import com.hongguotv.core.DanmakuWindow
 import com.hongguotv.core.Detail
+import com.hongguotv.core.DramaBadge
 import com.hongguotv.core.ImageUrls
 import com.hongguotv.core.JsContentGateway
 import com.hongguotv.core.RankBoard
@@ -61,7 +62,22 @@ class HongguoJsContent(
             ContentType.COMIC -> "comic_series"
             ContentType.AI -> "ai_series"
         }
-        val data = call("catalogPage", page, key)
+        // 分类第 1 页短缓存（90s）：冷启动预热三剧种首部 与 用户首次切标签 会对同一
+        // catalogPage(1,key) 发两次请求，每次 call 都新建 QuickJS runtime 跑整份脚本，
+        // 并发挤串行引擎导致一方超时 → 首部拿不到 → 误报「无内容」且推荐剧不切。
+        // 缓存命中让第二次直接复用，既去掉重复开销也杜绝抢闸门；只缓存成功结果。
+        val cacheKey = "home|$page|$key"
+        val data = cache.get(cacheKey)?.let { JSONObject(it) } ?: call("catalogPage", page, key).also { fresh ->
+            // 关键：空页绝不入缓存。分类接口偶发返回 200 + 空列表（风控/抖动/分页越界），
+            // 一旦把 {"items":[]} 缓存 90 秒，这 90 秒内「预热」和「用户切标签」拿到的全是空，
+            // 表现就是首次切栏目「无内容」、过一阵再切又好了。只缓存真正有剧的单页。
+            val count = fresh.optJSONArray("items")?.length() ?: 0
+            if (count > 0) cache.put(cacheKey, fresh.toString(), HOME_TTL_MS)
+        }
+        // catalogPage 走官方精确分类（app:discover:playlet / motion_comic / ai_playlet），
+        // 入口已保证剧种纯净，这里用 typeOverride 归属即可。
+        // 不能用 contentType 过滤：官方 discovery/feed 响应普遍不带该字段（值为 0），
+        // 硬过滤会把整个栏目滤空。剧种纯度靠分类入口 + 补位不过期（见 buildBalancedCandidates）。
         return CatalogPage(
             data.optJSONArray("items").mapDramas(typeOverride = type),
             data.optBoolean("hasMore"),
@@ -264,6 +280,8 @@ class HongguoJsContent(
 
         /** 联想词几分钟内不会变，缓存后连续输入同一个前缀直接命中。 */
         private const val SUGGEST_TTL_MS = 5 * 60 * 1000L
+        /** 分类首页剧单短缓存：合并「预热三剧种」与「首次切标签」的重复调用，避免抢 JS 闸门。 */
+        private const val HOME_TTL_MS = 90 * 1000L
         /** 详情里的分集与剧集信息短时间稳定；2 分钟足够覆盖「详情 → 返回 → 再进」。 */
         private const val DETAIL_TTL_MS = 2 * 60 * 1000L
         private const val SEASONS_TTL_MS = 10 * 60 * 1000L
@@ -298,14 +316,33 @@ class HongguoJsContent(
                 .ifBlank { drama.optString("id").substringAfterLast(':') }
             if (!id.matches(Regex("[0-9]{1,30}"))) return null
             val tags = drama.optJSONArray("tags") ?: JSONArray()
-            val resolvedType = typeOverride ?: runCatching {
-                ContentType.entries.firstOrNull { it.searchTab == drama.optLong("contentType").toInt() }
-            }.getOrNull() ?: ContentType.SHORT
+            // 官方 contentType：1004=真人短剧，1=漫剧/AI（二者共用 1，靠调用方 typeOverride 区分）。
+            // 旧实现拿 searchTab(11/19/——) 去匹配官方 contentType(1004/1)，永远匹配不上，
+            // 于是 feed 混合流里所有剧都被 fallback 成 SHORT，补位时把 AI/漫剧塞进真人剧池。
+            // 这里按官方值直接映射：无 override 时 1004→SHORT、1→COMIC，未知才兜底 SHORT。
+            val resolvedType = typeOverride ?: when (drama.optLong("contentType")) {
+                CONTENT_TYPE_SHORT -> ContentType.SHORT
+                CONTENT_TYPE_COMIC -> ContentType.COMIC
+                else -> ContentType.SHORT
+            }
             // feed 直出的分集 vid（启动选剧层拿剧即可起播）。其他来源无此字段，得到空集。
             val episodesJson = drama.optJSONArray("episodes") ?: JSONArray()
             val episodes = (0 until episodesJson.length()).mapNotNull { i ->
                 episodesJson.optString(i).takeIf { it.isNotBlank() }
             }
+            // 官方运营角标（爆剧/上新等）+ 榜单名次 + 热度。脚本已下发，旧版脚本缺字段时得到空值，
+            // UI 自动隐藏对应标签，不影响其它来源（历史收藏/备份）的 Series。
+            val badgeInfo = drama.optJSONObject("tagInfo")?.let { t ->
+                val colors = t.optJSONArray("bgColor")
+                DramaBadge(
+                    text = t.optString("text"),
+                    textColor = t.optString("textColor"),
+                    bgColors = if (colors == null) emptyList() else
+                        (0 until colors.length()).map { colors.optString(it) }.filter { it.isNotBlank() },
+                )
+            } ?: DramaBadge()
+            val rank = drama.optInt("rank", 0).coerceAtLeast(0)
+            val heat = drama.optString("heat").take(24)
             return Series(
                 id = id,
                 title = drama.optString("title").ifBlank { drama.optString("name") },
@@ -316,6 +353,9 @@ class HongguoJsContent(
                     .joinToString(" · "),
                 contentType = resolvedType,
                 episodes = episodes,
+                badgeInfo = badgeInfo,
+                rank = rank,
+                heat = heat,
             )
         }
 
