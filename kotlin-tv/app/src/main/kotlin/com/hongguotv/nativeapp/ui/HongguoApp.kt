@@ -37,6 +37,7 @@ import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.ui.components.AmbientBackground
 import com.hongguotv.nativeapp.ui.components.ApiStatusDialog
 import com.hongguotv.nativeapp.ui.components.LoadingState
+import com.hongguotv.nativeapp.ui.components.LoginPromptDialog
 import com.hongguotv.nativeapp.ui.components.ToastHost
 import com.hongguotv.nativeapp.ui.components.UpdateDialog
 import com.hongguotv.nativeapp.ui.components.TopBar
@@ -230,8 +231,19 @@ fun HongguoApp(vm: AppViewModel) {
             (state.theater.error != null && !state.theater.loading)
         Tab.RANK -> state.ranking.items.isNotEmpty() ||
             (state.ranking.error != null && !state.ranking.loading)
-        // 新剧页始终有「新剧推荐 / 上新日历」两个子标签签，entryFocus 挂第一个子标签。
-        Tab.NEW_DRAMA -> true
+        // 新剧页首屏整页「正在获取新剧」时 header（子标签 chip）不在组合树，entryFocus 尚未 attach；
+        // 必须等任一标签加载完成（everLoaded / 有数据）标签出来后才放行焦点，否则按「下」会送空、
+        // 意图被清、焦点卡导航栏。错误态则放行——此时页面把 entryFocus 挂到重试按钮上。
+        Tab.NEW_DRAMA -> {
+            val pageReady = state.newDrama.everLoaded || state.newDrama.items.isNotEmpty() ||
+                state.calendar.items.isNotEmpty() || state.upcoming.items.isNotEmpty()
+            val currentErr = when (state.newDrama.subTab) {
+                0 -> state.newDrama.error
+                1 -> state.calendar.error
+                else -> state.upcoming.error
+            }
+            pageReady || (currentErr != null && !state.newDrama.loading && !state.calendar.loading && !state.upcoming.loading)
+        }
         // 追剧页即使历史/收藏为空，也始终显示「观看历史 / 我的收藏」标签，
         // entryFocus 就挂在「观看历史」标签上，不应依赖列表数据量。
         Tab.LIBRARY -> true
@@ -564,11 +576,17 @@ fun HongguoApp(vm: AppViewModel) {
                         onSearch = { vm.openSearch(); route = Route.Search },
                         onCollection = { kind -> route = Route.Collection(kind) },
                         onActorRank = { route = Route.ActorRank },
-                        // 上新日历统一收进「新剧」Tab 的子标签：切过去并强制刷新预约状态。
+                        // 「我的预约」分区入口 → 新剧 Tab 的「新剧预约」子标签（已并回新剧页）。
                         onCalendar = {
+                            // setNewDramaSubTab(2) 内部已按 subTab=2 拉面板，别再显式调 loadUpcomingPanel
+                            // （重复触发登录弹窗 / 重复 panel 请求）。
                             vm.setNewDramaSubTab(2)
                             tab = Tab.NEW_DRAMA
-                            vm.loadCalendar(force = true)
+                            route = Route.Main
+                            // 从追剧页快捷入口进来也必须走「内容落点」路径：把进入意图交给
+                            // pendingContent，待首屏到位、entryFocus attach 后精确送到「新剧预约」chip，
+                            // 绝不被 pendingFocus 钉回导航栏（那正是「焦点跑首页/顶部」的老毛病）。
+                            pendingContent = Tab.NEW_DRAMA
                         },
                         onApiStatus = { showApiStatus = true },
                         homeEntry = homeEntry,
@@ -664,7 +682,9 @@ fun HongguoApp(vm: AppViewModel) {
                         vm.openDetail(series)
                         route = Route.Detail(series.id, series)
                     },
-                    onReserve = { entry -> vm.reserveSeries(entry.series, entry.reservationId, entry.label) },
+                    onReserve = { entry -> vm.toggleSeasonReserve(entry) },
+                    reserved = state.detail.reserved,
+                    onReserveToggle = { vm.toggleDetailReserve() },
                     onActor = vm::openActor,
                     onActorClose = vm::closeActor,
                     onActorDetail = { series ->
@@ -739,6 +759,20 @@ fun HongguoApp(vm: AppViewModel) {
             state = apiStatus,
             onRefresh = { key -> vm.refreshApiStatus(key) },
             onDismiss = { showApiStatus = false },
+        )
+    }
+    // 全局统一的「需要登录」弹窗：任何需要登录的动作触发 loginRequired 后弹出去登录/返回。
+    if (state.loginRequired > 0) {
+        LoginPromptDialog(
+            message = state.loginMessage,
+            onGoLogin = {
+                vm.clearLoginRequired()
+                // 弹窗可能在详情页/播放器等非 Main 路由上触发；必须先回 Main 再切账号页，
+                // 否则账号页（属于 Route.Main 的 MainTabContent）不会渲染，点了「去登录」像没反应。
+                tab = Tab.ACCOUNT
+                route = Route.Main
+            },
+            onDismiss = { vm.clearLoginRequired() },
         )
     }
     UpdateDialog(
@@ -879,10 +913,11 @@ private fun PlayerRoute(
         onEpisodeAdvanced = { vm.onEpisodeEnded() },
         // 进入推荐放映时开 VIP 预留位：取流优先于后台预热，切剧不再排在十几条预热后面。
         onStartupReserve = { active -> vm.setStartupGateReserve(active) },
-        // 跨季连播到头、下一季待上线：一键预约（走与详情页/日历同一条预约链路）。
-        onReserveNextSeason = { series, reservationId, season ->
-            vm.reserveSeries(series, reservationId, season)
+        // 跨季连播到头、下一季待上线：按当前订阅态切换预约（与详情页/日历同一条链路）。
+        onToggleNextSeasonReserve = { series, reservationId, season ->
+            vm.toggleReserveWithId(series, reservationId, season)
         },
+        isSeriesReserved = { seriesId -> vm.isReservedFor(seriesId) },
     )
 }
 
@@ -927,9 +962,9 @@ private fun MainTabContent(
             Tab.RANK -> if (state.ranking.items.isEmpty() && !state.ranking.loading)
                 vm.loadRanking(state.ranking.board, state.ranking.kind)
             Tab.NEW_DRAMA -> {
-                if (state.newDrama.items.isEmpty() && !state.newDrama.loading) vm.loadNewSeries()
-                // 新剧预约面板只拉一次（VM 内按 rows 非空去重）。
-                vm.loadUpcomingPanel()
+                // 排行榜同款：进入页面只确保「当前子标签」加载，不预加载其它两个标签。
+                // 从追剧页入口进来时 subTab 已是 2，这里就只拉预约；默认进来则只拉新剧推荐。
+                vm.ensureNewDramaTabLoaded(state.newDrama.subTab)
             }
             Tab.LIBRARY -> {
                 vm.refreshLibraryState()
@@ -999,13 +1034,14 @@ private fun MainTabContent(
 
         Tab.NEW_DRAMA -> NewDramaScreen(
             state = state,
+            posterColumns = snapshot?.posterColumns ?: 0,
             entryFocus = newDramaEntry,
             upFocus = upFocus,
+            returnToTopTick = contentReturnTick,
             onSubTab = vm::setNewDramaSubTab,
-            onGender = vm::setNewSeriesGender,
             onDetail = onDetail,
             onLoadMore = vm::loadMoreNewSeries,
-            onRetry = { vm.loadNewSeries(reset = true) },
+            onRetry = { vm.retryCurrentNewDramaTab() },
             onSelectDate = { date -> vm.loadCalendar(date, force = true) },
             onOpenCalendarItem = { item -> onDetail(item.series) },
             onReserve = { item ->
@@ -1016,9 +1052,9 @@ private fun MainTabContent(
                 }
             },
             onLoadMoreCalendar = vm::loadMoreCalendar,
-            onGoLogin = { onTab(Tab.ACCOUNT) },
-            onCalendarContentType = vm::setCalendarContentType,
-            // 新剧预约（发现）
+            onRequireLogin = { msg -> vm.requireLogin(msg) },
+            onCancelCalendarReserve = { item -> vm.cancelCalendarReservation(item) },
+            // 新剧预约子标签
             onSelectUpcoming = { key, id -> vm.selectUpcoming(key, id) },
             onLoadUpcoming = { vm.loadUpcoming() },
             onLoadMoreUpcoming = vm::loadMoreUpcoming,
@@ -1030,10 +1066,12 @@ private fun MainTabContent(
                     vm.toast("这部剧暂不支持预约")
                 }
             },
+            onCancelUpcomingReserve = { item -> vm.cancelUpcomingReservation(item) },
         )
 
         Tab.LIBRARY -> LibraryScreen(
             state = state.library,
+            posterColumns = snapshot?.posterColumns ?: 0,
             onDetail = onDetail,
             // 片单页的「继续观看」与首页「接着看」同一行为：直接续播，不进详情页。
             onResume = { progress -> onResume(progress.series) },
@@ -1041,7 +1079,7 @@ private fun MainTabContent(
             onToggleFavorite = { vm.toggleFavorite(it) },
             onRemoveReservation = vm::removeReservation,
             onGoTheater = { onTab(Tab.THEATER) },
-            onGoCalendar = onCalendar,
+            onGoNewReservations = onCalendar,
             version = state.library.version,
             initialTab = libraryTarget,
             onInitialTabConsumed = { libraryTarget = null },

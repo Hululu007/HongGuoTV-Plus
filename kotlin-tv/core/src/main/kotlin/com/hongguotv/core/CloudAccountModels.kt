@@ -95,7 +95,7 @@ data class CalendarItem(
     /** 是否已预约（用于按钮状态）。 */
     val subscribed: Boolean = false,
     val note: String = "",
-    /** 官方 content_type：1004=真人短剧，1=漫剧/AI；0=未标注（归入「全部」）。 */
+    /** 官方日历类型编码（detail_schema.video_content_type）：1007=真人短剧，1002=漫剧；0=未标注（归入「全部」）。 */
     val contentType: Int = 0,
 )
 
@@ -122,6 +122,10 @@ data class UpcomingItem(
     val show: CalendarItem,
     val anticipation: String = "",
     val expectedRelease: String = "",
+    /** 题材（玄幻仙侠/都市/现代…），海报内嵌标签用。 */
+    val category: String = "",
+    /** 官方上线文案（「预计X月上线」），比时间戳文案更口语，海报内嵌标签备用。 */
+    val subInfo: String = "",
 )
 
 /** 新剧预约一页。 */

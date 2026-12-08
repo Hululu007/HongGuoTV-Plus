@@ -111,6 +111,10 @@ fun DetailScreen(
     onSeries: (Series) -> Unit,
     /** 点待上线季的「预约」：传整个季条目（含 reservationId），由外层提交预约。 */
     onReserve: (SeasonEntry) -> Unit = {},
+    /** 当前剧是否已预约：决定主按钮与季签显示「立即预约」还是「取消预约」。 */
+    reserved: Boolean = false,
+    /** 主按钮一次点击切换预约态（已约→取消，未约→预约）。 */
+    onReserveToggle: () -> Unit = {},
     /** 点演员卡打开其档案弹窗；没有作品 ID 的演员也会弹窗，只是作品区显示「暂无作品」。 */
     onActor: (Actor) -> Unit,
     onExpandSynopsis: () -> Unit,
@@ -171,6 +175,8 @@ fun DetailScreen(
                 onFavorite = onFavorite,
                 onSeries = onSeries,
                 onReserve = onReserve,
+                reserved = reserved,
+                onReserveToggle = onReserveToggle,
                 onActor = onActor,
                 actorSheetOpen = actor.actor != null,
                 onExpandSynopsis = onExpandSynopsis,
@@ -223,6 +229,8 @@ private fun DetailContent(
     onFavorite: () -> Unit,
     onSeries: (Series) -> Unit,
     onReserve: (SeasonEntry) -> Unit,
+    reserved: Boolean,
+    onReserveToggle: () -> Unit,
     onActor: (Actor) -> Unit,
     /** 演员弹窗是否正开着；关掉时把焦点还给刚才点的头像。 */
     actorSheetOpen: Boolean,
@@ -297,6 +305,8 @@ private fun DetailContent(
                 onBack = onBack,
                 onPlay = guardedOnPlay,
                 isTrailer = isTrailer,
+                reserved = reserved,
+                onReserveToggle = onReserveToggle,
                 onFavorite = onFavorite,
                 onExpandSynopsis = onExpandSynopsis,
                 showBack = showBack,
@@ -319,7 +329,26 @@ private fun DetailContent(
                 )
             }
         }
-        if (episodes.isNotEmpty()) {
+        // 季切换条（同系列的其他季）独立于选集区渲染：预约榜进来的待上线剧虽然选集区被隐藏，
+        // 但系列其他季仍要能看到、能切换/预约。只要多季就显示，不再受 isTrailer 影响。
+        if (state.seasons.size > 1) {
+            item {
+                Column(Modifier.padding(horizontal = ui.gutter)) {
+                    SeasonStrip(
+                        seasons = state.seasons,
+                        currentId = series.id,
+                        foci = seasonFoci,
+                        onSelect = onSeries,
+                        onReserve = onReserve,
+                        currentDownFocus = episodeToggleFocus.takeIf { episodes.size > 24 && !isTrailer },
+                    )
+                    Spacer(Modifier.height(d(18)))
+                }
+            }
+        }
+        // 待上线剧（1 集占位、取流拿不到地址）不渲染选集区：那"1集"点了只会黑屏，
+        // 隐藏后页面更干净，预约入口统一交给主按钮与季签。
+        if (episodes.isNotEmpty() && !isTrailer) {
             item {
                 EpisodeSection(
                     episodes = episodes,
@@ -329,14 +358,11 @@ private fun DetailContent(
                     resumePosition = state.resumePosition,
                     episodeProgress = state.episodeProgress,
                     seasonLabel = currentSeason?.label,
-                    seasons = state.seasons,
-                    currentId = series.id,
                     seasonFoci = seasonFoci,
+                    currentId = series.id,
                     toggleFocus = episodeToggleFocus,
                     onToggleExpand = { episodesExpanded = if (episodesExpanded == 1) 0 else 1 },
                     onPlay = guardedOnPlay,
-                    onSeason = onSeries,
-                    onReserve = onReserve,
                 )
             }
         }
@@ -356,8 +382,12 @@ private fun DetailHero(
     playFocus: FocusRequester,
     onBack: () -> Unit,
     onPlay: (Int, Long) -> Unit,
-    /** 预告片 / 未上线剧：播放入口禁用并给出明确文案。 */
+    /** 预告片 / 未上线剧（1 集占位、取流拿不到地址）：主按钮改成预约入口。 */
     isTrailer: Boolean,
+    /** 当前剧是否已预约：决定主按钮显示「立即预约」还是「取消预约」。 */
+    reserved: Boolean,
+    /** 主按钮一次点击切换预约态。 */
+    onReserveToggle: () -> Unit,
     onFavorite: () -> Unit,
     onExpandSynopsis: () -> Unit,
     showBack: Boolean = true,
@@ -501,17 +531,26 @@ private fun DetailHero(
                 Spacer(Modifier.height(d(16)))
                 Row(horizontalArrangement = Arrangement.spacedBy(d(12))) {
                     TvButton(
-                        text = if (isTrailer) "预告片 · 暂不可播"
-                               else if (state.resumeProgress != null) "继续第 ${state.resumeIndex + 1} 集"
-                               else "播放第 1 集",
-                        onClick = { onPlay(state.resumeIndex, state.resumePosition) },
-                        icon = if (isTrailer) null else Icons.Rounded.PlayArrow,
-                        tone = if (isTrailer) ButtonTone.Ghost else ButtonTone.Primary,
-                        // 保持可聚焦（guardedOnPlay 已把点击改成空操作）：TV 入场焦点要能落在它上面，
-                        // 用 enabled=false 会让它失去焦点能力，导致进入详情页光标悬空。
+                        // 待上线剧（那 1 集占位、取流拿不到地址）：主按钮改预约入口，一次点击切换。
+                        // 正常可播剧保持原来的播放/续播行为。
+                        text = when {
+                            isTrailer -> if (reserved) "取消预约" else "立即预约"
+                            state.resumeProgress != null -> "继续第 ${state.resumeIndex + 1} 集"
+                            else -> "播放第 1 集"
+                        },
+                        onClick = {
+                            if (isTrailer) onReserveToggle()
+                            else onPlay(state.resumeIndex, state.resumePosition)
+                        },
+                        icon = when {
+                            isTrailer -> if (reserved) Icons.Rounded.Check else Icons.Rounded.Add
+                            else -> Icons.Rounded.PlayArrow
+                        },
+                        // 待上线剧预约按钮同样高亮：它是本页唯一的主动作，不再灰成"暂不可播"。
+                        tone = ButtonTone.Primary,
                         focusRequester = playFocus,
                         upFocus = backFocus.takeIf { showBack },
-                        heroEmphasis = !isTrailer,
+                        heroEmphasis = true,
                     )
                     TvButton(
                         text = if (state.favorite) "已收藏" else "加入收藏",
@@ -656,7 +695,7 @@ private fun ActorCard(
     }
 }
 
-/** 选集：季切换条压在标题上方，按可用宽度均分列宽铺满整行。 */
+/** 选集：季切换条由 [SeasonStrip] 单独渲染，这里只负责分集网格。 */
 @Composable
 private fun EpisodeSection(
     episodes: List<String>,
@@ -666,15 +705,12 @@ private fun EpisodeSection(
     resumePosition: Long,
     episodeProgress: Map<Int, Float>,
     seasonLabel: String?,
-    seasons: List<SeasonEntry>,
     currentId: String,
     seasonFoci: Map<String, FocusRequester>,
     /** 展开/收起按钮的落点：收起后末尾按钮会消失，焦点必须有人接。 */
     toggleFocus: FocusRequester,
     onToggleExpand: () -> Unit,
     onPlay: (Int, Long) -> Unit,
-    onSeason: (Series) -> Unit,
-    onReserve: (SeasonEntry) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     // 展开标签存在时才建立焦点链；剧集 ≤24 时没有展开按钮，不能把 focus 指向悬空 requester。
@@ -682,18 +718,6 @@ private fun EpisodeSection(
     // 网格第 0 格：展开标签 down 落到它、它 up 回到展开标签，形成顺路的焦点闭环。
     val firstCellFocus = remember { FocusRequester() }
     Column(Modifier.padding(horizontal = ui.gutter)) {
-        // 多季才显示切换条：三五个季签一行排开，比整排海报省一大块高度。
-        if (seasons.size > 1) {
-            SeasonStrip(
-                seasons = seasons,
-                currentId = currentId,
-                foci = seasonFoci,
-                onSelect = onSeason,
-                onReserve = onReserve,
-                currentDownFocus = toggleFocus.takeIf { hasToggle },
-            )
-            Spacer(Modifier.height(d(18)))
-        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             SectionTitle(
                 title = "选集",
@@ -769,7 +793,7 @@ private fun SeasonStrip(
     currentId: String,
     foci: Map<String, FocusRequester>,
     onSelect: (Series) -> Unit,
-    /** 待上线季点击发起预约（ SeasonEntry.reservable 为真时走这条）。 */
+    /** 待上线季点击：一次切换预约态（立即预约/取消预约）。 */
     onReserve: (SeasonEntry) -> Unit,
     /** 当前季签按「下」要落到的目标（展开标签）；多季且有展开按钮时才传。 */
     currentDownFocus: FocusRequester? = null,
@@ -781,15 +805,24 @@ private fun SeasonStrip(
         horizontalArrangement = Arrangement.spacedBy(d(10)),
     ) {
         seasons.forEach { entry ->
+            val isCurrent = entry.series.id == currentId
+            // 每个待上线季都按自己的预约态显示 立即预约/取消预约，点一下即切换。
+            val subscribed = entry.subscribed
+            val text = when {
+                entry.reservable -> if (subscribed) "${entry.label} · 取消预约" else "${entry.label} · 立即预约"
+                entry.upcoming -> "${entry.label} · 待上线"
+                else -> entry.label
+            }
             SeasonChip(
                 entry = entry,
-                current = entry.series.id == currentId,
+                text = text,
+                current = isCurrent,
                 focusRequester = foci[entry.series.id],
-                downFocus = if (entry.series.id == currentId) currentDownFocus else null,
+                downFocus = if (isCurrent) currentDownFocus else null,
                 onClick = {
                     when {
                         entry.reservable -> onReserve(entry)
-                        entry.series.id != currentId -> onSelect(entry.series)
+                        !isCurrent -> onSelect(entry.series)
                     }
                 },
             )
@@ -800,6 +833,7 @@ private fun SeasonStrip(
 @Composable
 private fun SeasonChip(
     entry: SeasonEntry,
+    text: String,
     current: Boolean,
     focusRequester: FocusRequester?,
     onClick: () -> Unit,
@@ -840,7 +874,7 @@ private fun SeasonChip(
             Spacer(Modifier.width(d(8)))
         }
         Text(
-            if (entry.upcoming) "${entry.label} · 预约" else entry.label,
+            text,
             style = MaterialTheme.typography.labelLarge,
             color = when {
                 current || focused -> Paper.Pure

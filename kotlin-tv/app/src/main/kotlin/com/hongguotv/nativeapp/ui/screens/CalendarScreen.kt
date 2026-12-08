@@ -1,301 +1,324 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.screens
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CalendarMonth
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.collect
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import com.hongguotv.core.CalendarContentType
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import com.hongguotv.core.CalendarDay
 import com.hongguotv.core.CalendarItem
-import com.hongguotv.nativeapp.ui.components.EmptyState
-import com.hongguotv.nativeapp.ui.components.LoadingState
 import com.hongguotv.nativeapp.ui.components.PosterCard
-import com.hongguotv.nativeapp.ui.components.SelectChip
-import com.hongguotv.nativeapp.ui.components.SectionHeader
-import com.hongguotv.nativeapp.ui.theme.d
-import com.hongguotv.nativeapp.ui.data.CalendarState
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
+import com.hongguotv.nativeapp.ui.theme.d
 
 /**
- * 上新日历：横向日期条 + 当日剧列表。待上线的剧在海报下方显示「预约」按钮，
- * 已上线的显示「已上线 · 点击观看」。需要登录；未登录时给出明确引导而不是空白。
+ * 上新日历的可复用部件：日期滚动容器 + 当日海报卡。
  *
- * 遥控器：左右切日期，向下进当日剧网格；剧卡聚焦后按确定进入详情，待上线剧按确定发起预约。
+ * 页面结构与排行榜一致——「新剧」页用单一滚动容器，子标签 header 固定在第一个 item，
+ * 本文件只提供「日期条」与「当日海报卡」两种 item 内容，不再自带独立 LazyVerticalGrid。
+ * 这样切子标签时 header 不重建、gridState 不重建，焦点稳定、不闪「整理页面」。
+ */
+
+/** 日期滚动容器一次显示的天数（视窗宽度），选中日居中。 */
+internal const val WINDOW_DAYS = 5
+
+/** 中文星期，dayOfWeek.value 为 1(周一)..7(周日)，正好对应下标。 */
+private val WEEK_NAMES = arrayOf("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+/**
+ * 日期条的稳定状态：官方日期序列 + 本地选中索引。
+ *
+ * 提升为 remember 状态而非在 content 内重算——切子标签时本 composable 仍在组合树，
+ * 日期选择保留；左右键连按即时滑动视窗，不等 VM 回写。
+ */
+internal data class DateStripState(
+    val windowDays: List<LocalDate>,
+    val centerIndex: Int,
+    val windowStart: Int,
+    val canGoPrev: Boolean,
+    val canGoNext: Boolean,
+    val onSelectIndex: (Int) -> Unit,
+)
+
+@Composable
+internal fun rememberDateStripState(
+    days: List<CalendarDay>,
+    selectedDate: String,
+    onSelectDate: (String) -> Unit,
+): DateStripState {
+    // 真实内容来自官方 JS 下发的 calendar_schema.date_list（days）。官方固定下发 15 天连续日期，
+    // 左右键让 5 天视窗在这条序列上滑动，选中日居中；官方下发多少天就能滚多少天，不自己臆造。
+    // 首屏未到达时用一个以今天为中心的 5 天占位，数据到达即替换。
+    val allDates = remember(days) {
+        val official = days.mapNotNull { day ->
+            try { LocalDate.parse(day.date, DateTimeFormatter.BASIC_ISO_DATE) }
+            catch (_: Exception) { null }
+        }.distinct().sorted()
+        if (official.isNotEmpty()) {
+            official
+        } else {
+            val today = LocalDate.now(ZoneId.of("Asia/Shanghai"))
+            (-WINDOW_DAYS / 2..WINDOW_DAYS / 2).map { today.plusDays(it.toLong()) }
+        }
+    }
+    val windowSize = WINDOW_DAYS.coerceAtMost(allDates.size)
+    val vmIndex = remember(selectedDate, allDates) {
+        allDates.indexOfFirst { it.format(DateTimeFormatter.BASIC_ISO_DATE) == selectedDate }
+    }
+    // 本地即时选中索引：遥控器左右连按时立即滑动视窗和高亮，不等 VM 回写 + 重组。
+    val localIndex = remember(allDates) {
+        mutableIntStateOf(if (vmIndex >= 0) vmIndex else allDates.size / 2)
+    }
+    // 外部改动选中日（首次加载、其它入口切日期）时同步本地索引。连按时 VM 回写的
+    // 日期与本地一致，不会把本地索引往回拽。
+    LaunchedEffect(selectedDate) {
+        if (vmIndex >= 0 && vmIndex != localIndex.intValue) localIndex.intValue = vmIndex
+    }
+    val centerIndex = localIndex.intValue
+    val windowStart = (centerIndex - windowSize / 2).coerceIn(0, allDates.size - windowSize)
+    val windowDays = allDates.subList(windowStart, windowStart + windowSize)
+    val selectIndex: (Int) -> Unit = { abs ->
+        if (abs in allDates.indices) {
+            localIndex.intValue = abs
+            val stamp = allDates[abs].format(DateTimeFormatter.BASIC_ISO_DATE)
+            if (stamp != selectedDate) onSelectDate(stamp)
+        }
+    }
+    // 能否继续翻以「选中日是否到序列首尾」为准，而不是视窗是否贴边——视窗为让选中日居中
+    // 会提前贴边（前后各留 2 天），据视窗判断会翻不到首尾、今天靠右时无法继续右滚。
+    return DateStripState(
+        windowDays = windowDays,
+        centerIndex = centerIndex,
+        windowStart = windowStart,
+        canGoPrev = centerIndex > 0,
+        canGoNext = centerIndex < allDates.size - 1,
+        onSelectIndex = selectIndex,
+    )
+}
+
+/**
+ * 日期滚动容器：长日期序列的一个 5 天视窗，选中日（序列 centerIndex）居中。
+ * 整个容器是一个焦点节点，左右键/箭头把视窗沿序列滑动 ±1 天；内部元素不可聚焦。
+ * 选中格放大并带呼吸光晕，两端若有更多日期则做渐隐暗示可继续滚。
+ * [windowStart] 是视窗首格在长序列中的下标，点击某格即跳到那个绝对位置。
  */
 @Composable
-fun CalendarScreen(
-    state: CalendarState,
-    onSelectDate: (String) -> Unit,
-    onOpenSeries: (CalendarItem) -> Unit,
-    onReserve: (CalendarItem) -> Unit,
-    onLoadMore: () -> Unit,
-    onGoLogin: () -> Unit,
-    /** 内容类型筛选（全部类型/真人剧/漫剧）。 */
-    onContentType: (String) -> Unit = {},
+internal fun DateScroller(
+    days: List<LocalDate>,
+    centerIndex: Int,
+    windowStart: Int,
+    canGoPrev: Boolean,
+    canGoNext: Boolean,
+    onSelectIndex: (Int) -> Unit,
     modifier: Modifier = Modifier,
-) {
-    // 首次进入拉一次默认日期；state.selectedDate 为空说明还没加载过。
-    LaunchedEffect(Unit) {
-        if (state.selectedDate.isBlank()) onSelectDate("")
-    }
-
-    Box(modifier.fillMaxSize().background(Color(0xFF0E1016))) {
-        when {
-            !state.signedIn && !state.loading -> {
-                EmptyState(
-                    title = "登录后查看上新日历",
-                    subtitle = "手机端预约的作品也会同步到这里，待上线剧可直接预约。",
-                    modifier = Modifier.align(Alignment.Center),
-                    action = {
-                        Text(
-                            "去登录",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Paper.Pure,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(d(999)))
-                                .background(Rouge.Deep)
-                                .clickable { onGoLogin() }
-                                .padding(horizontal = d(28), vertical = d(12)),
-                        )
-                    },
-                )
-            }
-            state.error != null && state.items.isEmpty() -> {
-                EmptyState(
-                    title = "日历加载失败",
-                    subtitle = state.error.orEmpty().ifBlank { "请稍后重试" },
-                    modifier = Modifier.align(Alignment.Center),
-                    action = {
-                        Text(
-                            "重试",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Paper.Pure,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(d(999)))
-                                .background(Rouge.Deep)
-                                .clickable { onSelectDate(state.selectedDate) }
-                                .padding(horizontal = d(28), vertical = d(12)),
-                        )
-                    },
-                )
-            }
-            else -> CalendarContent(
-                state = state,
-                onSelectDate = onSelectDate,
-                onOpenSeries = onOpenSeries,
-                onReserve = onReserve,
-                onLoadMore = onLoadMore,
-                onContentType = onContentType,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CalendarContent(
-    state: CalendarState,
-    onSelectDate: (String) -> Unit,
-    onOpenSeries: (CalendarItem) -> Unit,
-    onReserve: (CalendarItem) -> Unit,
-    onLoadMore: () -> Unit,
-    onContentType: (String) -> Unit,
-) {
-    val dayFoci = remember(state.days) { state.days.associate { it.date to FocusRequester() } }
-    val firstDayFocus = state.days.firstOrNull()?.let { dayFoci[it.date] }
-    val activeType = CalendarContentType.of(state.contentTypeLabel)
-    val visibleItems = remember(state.items, state.contentTypeLabel) {
-        state.items.filter { activeType.matches(it.contentType) }
-    }
-    // 无限滚动：监听可见末项是否接近末尾。旧写法用「index == size - N」单点判断，
-    // 每页返回不足 N 部（或本地过滤后变少）时触发点落到屏幕外，永不触发，刷一点就停。
-    val gridState = rememberLazyGridState()
-    LaunchedEffect(gridState, state.hasMore, visibleItems.size) {
-        if (!state.hasMore) return@LaunchedEffect
-        snapshotFlow {
-            val info = gridState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: return@snapshotFlow false
-            visibleItems.isNotEmpty() && last >= info.totalItemsCount - PRELOAD_AHEAD
-        }.collect { nearEnd -> if (nearEnd) onLoadMore() }
-    }
-    Column(Modifier.fillMaxSize().padding(horizontal = d(32), vertical = d(24))) {
-        // 标题
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.CalendarMonth, contentDescription = null, tint = Gold.Core, modifier = Modifier.size(d(30)))
-            Spacer(Modifier.width(d(12)))
-            Text("上新日历", style = MaterialTheme.typography.headlineSmall, color = Paper.Pure, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.width(d(16)))
-            Text("手机端预约同步 · 待上线可直接预约", style = MaterialTheme.typography.bodyMedium, color = Paper.Secondary)
-        }
-        Spacer(Modifier.height(d(14)))
-
-        // 内容类型筛选：全部类型 / 真人剧 / 漫剧（本地过滤已拉到的日历剧，不重新联网）。
-        Row(horizontalArrangement = Arrangement.spacedBy(d(10))) {
-            CalendarContentType.entries.forEach { type ->
-                SelectChip(
-                    text = type.label,
-                    selected = type == activeType,
-                    onClick = { onContentType(type.label) },
-                    accent = Gold.Core,
-                )
-            }
-        }
-        Spacer(Modifier.height(d(14)))
-
-        // 日期条：横向可选；选中的高亮。空时给个「今天」占位，避免整个条目消失。
-        if (state.days.isNotEmpty()) {
-            LazyRow(
-                Modifier.focusGroup(),
-                horizontalArrangement = Arrangement.spacedBy(d(12)),
-                contentPadding = PaddingValues(vertical = d(4)),
-            ) {
-                items(state.days, key = { it.date }) { day ->
-                    DayChip(
-                        day = day,
-                        selected = day.date == state.selectedDate,
-                        focusRequester = dayFoci[day.date],
-                        downFocus = firstDayFocus,
-                        onClick = { if (day.date != state.selectedDate) onSelectDate(day.date) },
-                    )
-                }
-            }
-            Spacer(Modifier.height(d(20)))
-        }
-
-        when {
-            state.loading && state.items.isEmpty() -> {
-                LoadingState(label = "正在加载上新日历")
-            }
-            visibleItems.isEmpty() -> {
-                EmptyState(
-                    title = if (state.items.isEmpty()) "这天暂无上新" else "这一天没有${activeType.label}",
-                    subtitle = if (state.items.isEmpty()) "换个日期看看，或稍后再来" else "换个类型或日期看看",
-                )
-            }
-            else -> {
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Adaptive(minSize = d(168)),
-                    modifier = Modifier.fillMaxSize().focusGroup(),
-                    verticalArrangement = Arrangement.spacedBy(d(20)),
-                    horizontalArrangement = Arrangement.spacedBy(d(18)),
-                    contentPadding = PaddingValues(bottom = d(48)),
-                ) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        SectionHeader(title = "当日上新")
-                    }
-                    itemsIndexed(visibleItems, key = { _, item -> item.series.id }) { _, item ->
-                        CalendarPoster(
-                            item = item,
-                            onOpen = { onOpenSeries(item) },
-                            onReserve = { onReserve(item) },
-                            showReserve = item.reservationId.isNotBlank() && !item.online,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DayChip(
-    day: CalendarDay,
-    selected: Boolean,
-    focusRequester: FocusRequester?,
-    downFocus: FocusRequester?,
-    onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val label = day.label.ifBlank { day.date }
+
+    // 容器整体：聚焦时背景/描边渐变到金色，避免生硬跳变。
+    val bg by animateColorAsState(
+        if (focused) Color(0x16FFFFFF) else Color(0x09FFFFFF), tween(200), label = "date-bg",
+    )
+    val borderColor by animateColorAsState(
+        if (focused) Gold.Core.copy(alpha = 0.85f) else Color(0x24FFFFFF), tween(200), label = "date-border",
+    )
+
     Box(
-        Modifier
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .clip(RoundedCornerShape(d(14)))
-            .background(
-                when {
-                    selected -> Rouge.Deep
-                    focused -> Color(0x2EFFFFFF)
-                    else -> Color(0x12FFFFFF)
-                },
-            )
-            .border(
-                d(1.4f),
-                if (focused) Rouge.Bright else Color.Transparent,
-                RoundedCornerShape(d(14)),
-            )
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = d(20), vertical = d(10)),
+        modifier
+            .clip(RoundedCornerShape(d(22)))
+            .background(bg)
+            .border(d(if (focused) 1.8f else 1f), borderColor, RoundedCornerShape(d(22)))
+            .focusable(interactionSource = interaction)
+            .onKeyEvent { event ->
+                // 遥控器一次按手会产生 KeyDown + KeyUp 两个事件；只认 KeyDown，
+                // 否则按一次滑动两格（用户实测「按一次滚几下」）。左右键始终消费，
+                // 避免事件继续传给外层网格。
+                if (event.nativeKeyEvent.action != android.view.KeyEvent.ACTION_DOWN) {
+                    return@onKeyEvent event.key == Key.DirectionLeft || event.key == Key.DirectionRight
+                }
+                when (event.key) {
+                    Key.DirectionLeft -> { if (canGoPrev) onSelectIndex(centerIndex - 1); true }
+                    Key.DirectionRight -> { if (canGoNext) onSelectIndex(centerIndex + 1); true }
+                    else -> false
+                }
+            }
+            .padding(horizontal = d(12), vertical = d(14)),
         contentAlignment = Alignment.Center,
     ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SolidTriangle(pointLeft = true, enabled = canGoPrev) { onSelectIndex(centerIndex - 1) }
+            Spacer(Modifier.width(d(8)))
+            days.forEachIndexed { index, date ->
+                val absIndex = windowStart + index
+                DateCell(
+                    date = date,
+                    selected = absIndex == centerIndex,
+                    // 两端还有更多日期时渐隐，暗示可继续左右滚。
+                    dimmed = (index == 0 && canGoPrev) || (index == days.lastIndex && canGoNext),
+                    onClick = { onSelectIndex(absIndex) },
+                )
+            }
+            Spacer(Modifier.width(d(8)))
+            SolidTriangle(pointLeft = false, enabled = canGoNext) { onSelectIndex(centerIndex + 1) }
+        }
+    }
+}
+
+/** 单个日期格：上行 MM-dd（如 12-08），下行中文星期（如 星期二）。选中格放大 + 呼吸光晕。 */
+@Composable
+private fun DateCell(
+    date: LocalDate,
+    selected: Boolean,
+    dimmed: Boolean,
+    onClick: () -> Unit,
+) {
+    val monthDay = "%02d-%02d".format(date.monthValue, date.dayOfMonth)
+    val week = WEEK_NAMES.getOrNull(date.dayOfWeek.value - 1).orEmpty()
+
+    // 选中格弹性放大；两端渐隐暗示可继续滚。
+    val scale by animateFloatAsState(
+        if (selected) 1.06f else 1f, tween(220, easing = FastOutSlowInEasing), label = "date-cell-scale",
+    )
+    val dimAlpha by animateFloatAsState(if (dimmed) 0.42f else 1f, tween(220), label = "date-dim")
+    // 选中格的金色呼吸光晕：alpha 在 0.25~0.7 之间往复。
+    val infinite = rememberInfiniteTransition(label = "date-glow")
+    val glowAlpha by infinite.animateFloat(
+        initialValue = 0.25f, targetValue = 0.7f,
+        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse), label = "date-glow-alpha",
+    )
+    val bg by animateColorAsState(if (selected) Rouge.Deep else Color(0x14FFFFFF), tween(200), label = "date-cell-bg")
+    val border by animateColorAsState(if (selected) Gold.Core else Color.Transparent, tween(200), label = "date-cell-border")
+
+    Column(
+        Modifier
+            .width(d(76))
+            .graphicsLayer { scaleX = scale; scaleY = scale; alpha = dimAlpha }
+            .shadow(
+                elevation = if (selected) d(14) else d(0),
+                shape = RoundedCornerShape(d(14)),
+                clip = false,
+                ambientColor = Gold.Core.copy(alpha = if (selected) glowAlpha else 0f),
+                spotColor = Gold.Core.copy(alpha = if (selected) glowAlpha else 0f),
+            )
+            .clip(RoundedCornerShape(d(14)))
+            .background(bg)
+            .border(d(1.2f), border, RoundedCornerShape(d(14)))
+            .focusProperties { canFocus = false }
+            .clickable(onClick = onClick)
+            .padding(vertical = d(12), horizontal = d(4)),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            color = if (selected || focused) Paper.Pure else Paper.Secondary,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            textAlign = TextAlign.Center,
+            monthDay,
+            style = MaterialTheme.typography.titleMedium,
+            color = if (selected) Paper.Pure else Paper.Secondary,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+        )
+        Spacer(Modifier.height(d(4)))
+        Text(
+            week,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) Paper.Pure else Paper.Tertiary,
         )
     }
 }
 
+/** 实心三角箭头，用 Canvas 画填充三角形；到头时渐隐。 */
 @Composable
-private fun CalendarPoster(
+private fun SolidTriangle(
+    pointLeft: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val alpha by animateFloatAsState(if (enabled) 1f else 0.25f, tween(200), label = "date-arrow")
+    Box(
+        Modifier
+            .size(d(30), d(56))
+            .graphicsLayer { this.alpha = alpha }
+            .clip(RoundedCornerShape(d(10)))
+            .background(Color(0x18FFFFFF))
+            .focusProperties { canFocus = false }
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(d(14), d(22))) {
+            val path = Path().apply {
+                if (pointLeft) {
+                    moveTo(size.width, 0f)
+                    lineTo(size.width, size.height)
+                    lineTo(0f, size.height / 2f)
+                } else {
+                    moveTo(0f, 0f)
+                    lineTo(0f, size.height)
+                    lineTo(size.width, size.height / 2f)
+                }
+                close()
+            }
+            drawPath(path, Gold.Core)
+        }
+    }
+}
+
+@Composable
+internal fun CalendarPoster(
     item: CalendarItem,
     onOpen: () -> Unit,
-    onReserve: () -> Unit,
+    onReserveRequest: () -> Unit,
     showReserve: Boolean,
 ) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         PosterCard(
             series = item.series,
-            onClick = if (item.online) onOpen else onReserve,
-            width = d(168),
+            // 已上线直接进详情；未上线（无论是否已预约）都弹确认框，再决定预约/取消。
+            onClick = if (item.online) onOpen else onReserveRequest,
+            fillWidth = true,
             subtitle = when {
                 item.subscribed -> "已预约"
                 item.online -> "已上线 · 点击观看"
@@ -314,7 +337,7 @@ private fun CalendarPoster(
                     .clip(RoundedCornerShape(d(999)))
                     .background(if (item.subscribed) Color(0x12FFFFFF) else Color(0x22FFB300))
                     .border(d(1f), if (item.subscribed) Color.Transparent else Color(0x80FFB300), RoundedCornerShape(d(999)))
-                    .clickable { onReserve() }
+                    .clickable { onReserveRequest() }
                     .padding(horizontal = d(18), vertical = d(5)),
             )
         }

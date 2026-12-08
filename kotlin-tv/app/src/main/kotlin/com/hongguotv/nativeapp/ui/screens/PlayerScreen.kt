@@ -196,8 +196,10 @@ fun PlayerScreen(
      * 离开（或手动点剧进来）时归零。只有开关语义，具体预留几个由 VM 决定。
      */
     onStartupReserve: (Boolean) -> Unit = {},
-    /** 跨季连播到头、下一季待上线时一键预约：参数为剧、季名、官方预约 id。 */
-    onReserveNextSeason: (com.hongguotv.core.Series, String, String) -> Unit = { _, _, _ -> },
+    /** 跨季连播到头、下一季待上线时切换预约态：参数为剧、官方预约 id、季名。 */
+    onToggleNextSeasonReserve: (com.hongguotv.core.Series, String, String) -> Unit = { _, _, _ -> },
+    /** 查询某剧是否已预约，供季末弹窗决定显示「立即预约」还是「取消预约」。 */
+    isSeriesReserved: (String) -> Boolean = { false },
 ) {
     val context = LocalContext.current
     // 第一层：启动选剧模式。进入即自动播放当前剧，画面上只显示简洁的切剧提示 + 操作说明；
@@ -1211,9 +1213,9 @@ fun PlayerScreen(
                             Spacer(Modifier.width(d(12)))
                             Text(
                                 session.series.title,
-                                // 剧名字号保持 titleLarge（20.sp，随全局字号缩放），字重从 Medium 提到
-                                // SemiBold：比原先 24.sp 收敛、又比 Medium 有分量，加粗但不至于太粗。
-                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                                // 剧名字号调大：titleLarge(20.sp) → headlineSmall(24.sp)，随全局字号缩放；
+                                // 字重 SemiBold，远距离遥控看得清。仍收在单行，过长省略。
+                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = Paper.Pure,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1717,15 +1719,21 @@ fun PlayerScreen(
             onDismiss = { frameDialog = false },
         )
     }
-    // 跨季连播到头、下一季待上线：一键预约提示。确定键提交、返回键关闭（清 session 状态）。
+    // 跨季连播到头、下一季待上线：按该季当前订阅态显示「立即预约 / 取消预约」，
+    // 确定键切换预约态、返回键关闭（清 session 状态）。与详情页/日历/新剧预约同一口径。
     session.seasonReservePrompt?.let { hint ->
+        val subscribed = isSeriesReserved(hint.series.id)
         AppDialog(
             title = "下一季即将上线",
-            message = "${hint.seasonLabel}《${hint.series.title}》还没上线，预约后上线会通知你。",
-            confirmText = "预约下一季",
-            dismissText = "稍后再说",
+            message = if (subscribed) {
+                "${hint.seasonLabel}《${hint.series.title}》已预约，上线后会通知你；也可在这里取消预约。"
+            } else {
+                "${hint.seasonLabel}《${hint.series.title}》还没上线，预约后上线会通知你。"
+            },
+            confirmText = if (subscribed) "取消预约" else "立即预约",
+            dismissText = "返回",
             onConfirm = {
-                onReserveNextSeason(hint.series, hint.reservationId, hint.seasonLabel)
+                onToggleNextSeasonReserve(hint.series, hint.reservationId, hint.seasonLabel)
                 session.clearSeasonReservePrompt()
             },
             onDismiss = { session.clearSeasonReservePrompt() },
@@ -1757,7 +1765,7 @@ private fun PlayingBars(playing: Boolean, speed: Float = 1f, modifier: Modifier 
         frozen.value = if (!playing) live.map { it.value } else null
     }
     val heights = frozen.value ?: live.map { it.value }
-    // 光柱明显矮于剧名（20.sp 字阶）：14dp 让满高柱也只到剧名可见笔画的约七成，
+    // 光柱明显矮于剧名（24.sp 字阶）：14dp 让满高柱也只到剧名可见笔画的约七成，
     // 主次更分明。modifier 由外层传入 alignBy { it.measuredHeight }，
     // 把光柱底边作为对齐线，与文字基线重合（而非 Text bounds 底部）。
     Row(

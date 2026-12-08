@@ -125,7 +125,12 @@ enum class NewSeriesGender(val label: String, val jsValue: String) {
     }
 }
 
-/** 「上新日历」的内容类型筛选。按官方 content_type 本地分类：1004=真人剧，1=漫剧。 */
+/**
+ * 「上新日历」的内容类型筛选，按官方日历行 detail_schema 的 video_content_type 本地分类。
+ * 实测官方日历 subscribe_items 不下发 content_type，类型编码藏在 detail_schema：
+ * 1007=真人短剧（item_type=14），1002=漫剧/漫剧合集（item_type=1，schema 带大量 book_id）。
+ * 同时兼容剧集接口那套 content_type 编码（1004/1），防止官方将来换字段仍能正确归类。
+ */
 enum class CalendarContentType(val label: String) {
     ALL("全部类型"),
     REAL("真人剧"),
@@ -135,8 +140,8 @@ enum class CalendarContentType(val label: String) {
     /** 一条日历剧是否属于该筛选。0（未标注）只归入「全部」。 */
     fun matches(contentType: Int): Boolean = when (this) {
         ALL -> true
-        REAL -> contentType == 1004
-        COMIC -> contentType == 1
+        REAL -> contentType == 1007 || contentType == 1004
+        COMIC -> contentType == 1002 || contentType == 1
     }
 
     companion object {

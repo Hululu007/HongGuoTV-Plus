@@ -387,6 +387,26 @@ fun ToastHost(message: String?, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * 全局统一的「需要登录」弹窗：主按钮「去登录」跳账号页，次按钮「返回」关闭。
+ * 所有需要登录才能执行的动作（预约/取消/收藏等）共用它，避免各页面各写一套提示。
+ */
+@Composable
+fun LoginPromptDialog(
+    message: String,
+    onGoLogin: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AppDialog(
+        title = "需要登录",
+        message = message.ifBlank { "这个操作需要先登录账号。" },
+        confirmText = "去登录",
+        dismissText = "返回",
+        onConfirm = onGoLogin,
+        onDismiss = onDismiss,
+    )
+}
+
 /** 全屏加载遮罩，用于切集、解析播放地址等不能立即完成的动作。 */
 @Composable
 fun LoadingOverlay(label: String, visible: Boolean) {

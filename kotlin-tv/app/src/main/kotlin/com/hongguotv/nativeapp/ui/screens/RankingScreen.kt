@@ -227,7 +227,7 @@ fun RankingScreen(
                                 PodiumCard(
                                     series = series,
                                     rank = index + 1,
-                                    heat = state.heat[series.id],
+                                    heat = state.heat[series.id]?.takeIf { it.isNotBlank() } ?: series.heat,
                                     onClick = { onDetail(series) },
                                     modifier = Modifier.weight(1f),
                                 )
@@ -264,7 +264,7 @@ fun RankingScreen(
                             RankRow(
                                 series = series,
                                 rank = rank,
-                                heat = state.heat[series.id],
+                                heat = state.heat[series.id]?.takeIf { it.isNotBlank() } ?: series.heat,
                                 onClick = { onDetail(series) },
                                 modifier = Modifier.weight(1f),
                             )
@@ -298,15 +298,20 @@ private fun PodiumCard(
 ) {
     val accent = when (rank) {
         1 -> Gold.Bright
-        2 -> Color(0xFFDCE2ED)
-        else -> Color(0xFFE4B08A)
+        // 亚军亮银蓝（冷色），季军暖橙铜（暖色）——与冠军浅金形成金/银蓝/铜三色区分，
+        // 亮度都足够，在深色海报上不发灰。
+        2 -> Color(0xFF9FCFFF)
+        else -> Color(0xFFF0A878)
     }
+    // 聚焦外框/光晕用各自名次色：冠军沿用 Gold.Core（与 Bright 同色系、更沉稳），
+    // 亚军/季军直接用 accent，做到「选中外框 = 数字/徽章/主指标同色」，不再统一红色。
+    val glowColor = if (rank == 1) Gold.Core else accent
     FocusSurface(
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(d(20)),
         focusScale = 1.03f,
-        glow = if (rank == 1) Gold.Core else Rouge.Core,
+        glow = glowColor,
         borderWidth = d(1.4f),
     ) { focused ->
         Column {
@@ -357,16 +362,36 @@ private fun PodiumCard(
                         overflow = TextOverflow.Ellipsis,
                         fontWeight = FontWeight.SemiBold,
                     )
+                    // 副信息：题材 + 集数或预约/上线文案（如「AI剧·古代 · 616.3万人预约 · 预计12月18日上线」）。
+                    val sub = listOf(series.tags, series.badge)
+                        .filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                    if (sub.isNotBlank()) {
+                        Spacer(Modifier.height(d(3)))
+                        Text(
+                            sub.take(42),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Paper.Secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (!heat.isNullOrBlank()) {
-                        Spacer(Modifier.height(d(4)))
-                        Text("热度 $heat", style = MaterialTheme.typography.labelSmall, color = accent.copy(0.9f))
+                        Spacer(Modifier.height(d(3)))
+                        // 主指标自带语义（热度/期待/评分/推荐），不再加「热度」前缀。
+                        Text(heat, style = MaterialTheme.typography.labelSmall, color = accent.copy(0.9f))
                     }
                 }
                 if (focused) {
+                    // 聚焦叠层也用名次色（冠军金/亚军银蓝/季军铜），与外框光晕同色系，
+                    // 不再统一叠 Rouge 红，避免第2、3名外框与内部高亮串色。
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .background(Brush.verticalGradient(listOf(Color(0x0FFFFFFF), Color(0x22F2415A)))),
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color(0x0FFFFFFF), glowColor.copy(alpha = 0.18f)),
+                                ),
+                            ),
                     )
                 }
             }
@@ -420,8 +445,11 @@ private fun RankRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(d(5)))
+                // 题材 + 集数或预约/上线文案；预约榜 sub_title 为空，靠 badge(remark) 带出预约人数/上线日期。
+                val sub = listOf(series.tags, series.badge)
+                    .filter { it.isNotBlank() }.distinct().joinToString(" · ")
                 Text(
-                    series.tags.ifBlank { series.badge }.take(24),
+                    sub.take(34),
                     style = MaterialTheme.typography.bodySmall,
                     color = Paper.Tertiary,
                     maxLines = 1,

@@ -15,6 +15,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -83,6 +84,8 @@ fun PosterCard(
     completed: Boolean = false,
     /** 多选勾选态：null=不显示勾选框；true/false=显示已勾选/未勾选圆圈（右上角）。 */
     selection: Boolean? = null,
+    /** 嵌在海报图内部底部的自定义标签层（如新剧预约的题材/预约人数/上线时间），绘制在渐变之上。 */
+    overlay: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -143,6 +146,8 @@ fun PosterCard(
                         ),
                     ),
             )
+            // 海报内嵌标签层：绘制在压暗渐变之上、角标/播放按钮之下，供新剧预约等页叠加信息。
+            overlay?.invoke(this)
             if (rank != null) {
                 RankNumeral(rank, Modifier.align(Alignment.TopStart).padding(d(8)))
             } else if (completed) {
@@ -167,7 +172,8 @@ fun PosterCard(
                         Icon(Icons.Rounded.Check, null, tint = Color(0xFF1A1206), modifier = Modifier.size(d(20)))
                     }
                 }
-            } else if (!series.badge.isNullOrBlank() && rank == null) {
+            } else if (!series.badge.isNullOrBlank() && rank == null && overlay == null) {
+                // 有内嵌标签层时右上角交给 overlay 的状态 chip，避免与 badge 角标重叠。
                 Box(Modifier.align(Alignment.TopEnd).padding(d(8))) {
                     CornerBadge(series.badge, background = Color(0xCC0B0D12))
                 }

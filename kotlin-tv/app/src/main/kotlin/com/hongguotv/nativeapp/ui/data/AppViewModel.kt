@@ -329,6 +329,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var newSeriesGeneration = 0L
     private var calendarGeneration = 0L
     private var upcomingGeneration = 0L
+    /** 预约面板请求在飞：追剧入口 + 进页 LaunchedEffect 可能同帧各触发一次，去重防重复 panel 请求。 */
+    private var upcomingPanelInFlight = false
     private var accountPoll: Job? = null
     private var scriptBootstrapJob: Job? = null
     /** 云端预约片单缓存：TV 端只读展示，写入/取消在手机端完成。 */
@@ -1137,7 +1139,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 拉取云端预约片单：分「已上线 / 未上线」两态并发请求，合并后写入缓存并刷新追剧页。
-     * 取消预约走 [removeReservation]（含云端校验与墓碑防复活），不再只读。
+     * 取消预约走 [removeReservation] → [cancelReservation] 的回读确认链路，不再只读。
      * 未登录时清空缓存，避免切账号后串数据。
      */
     // ------------------------------------------------------------------ 预约 / 上新日历 ----
@@ -1162,7 +1164,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         val credentials = currentCredentials()
         if (credentials == null) {
-            toast("请先登录账号后再预约")
+            requireLogin("预约需要先登录账号，登录后即可同步到手机端。")
             return
         }
         if (reservationId.isBlank()) {
@@ -1197,17 +1199,76 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (confirmed) {
-                // 新预约没有本机墓碑要清；直接重拉让「我的预约」与日历按钮状态同步。
+                // 重拉让「我的预约」与日历按钮状态同步。
                 loadCloudReservations(force = true)
                 // 日历/新剧预约页的卡片按钮读的是各自 state 里的 subscribed，不会随云端列表自动刷新。
                 // 这里按剧集 id 本地回写，让「＋预约」当场变「已预约」，不重新联网、不跳回列表顶部。
                 markSubscribedLocally(series.id)
+                // 详情页主按钮与季签就地同步切到「已预约」。
+                markSeasonSubscribedLocally(series.id, subscribed = true)
+                if (_state.value.detail.series?.id == series.id) {
+                    _state.update { it.copy(detail = it.detail.copy(reserved = true)) }
+                }
                 toast("预约成功，上线后会通知你")
             } else {
-                // 提交成功但回读没看到：多半是服务端延迟生效，不虚报成功，提示用户稍后刷新。
-                toast("已提交预约，正在同步云端")
+                // 提交成功但回读没看到：官方 code=0 存在假成功/延迟生效，不虚报成功，
+                // 也不本地改成「已预约」——卡片维持未约态，与云端真实状态一致，提示稍后核对。
+                toast("已提交预约，请稍后在我的预约里刷新核对")
                 loadCloudReservations(force = true)
             }
+        }
+    }
+
+    /**
+     * 详情页主按钮一次点击切换预约态：已预约→取消，未预约→预约。
+     * 剧集与预约凭证取当前详情页状态（待上线剧的 reserveId 由 seasons 补正）。
+     */
+    fun toggleDetailReserve() {
+        val detail = _state.value.detail
+        val series = detail.series ?: return
+        if (detail.reserved) {
+            // 取消必须用云端「预约记录 id」(row.item_id)，它可能与剧集 id 不同；
+            // 从我的预约里按剧集 id 找出真实凭证，缺失才回退详情页凭证。
+            val cloudRid = (cloudReservations + _state.value.account.cloudCacheReservations)
+                .firstOrNull { it.series.id == series.id }?.reservationId
+            val rid = cloudRid?.takeIf { it.isNotBlank() }
+                ?: detail.reserveId.ifBlank { series.id.substringAfterLast(':') }
+            cancelReservation(series, rid)
+        } else {
+            // 预约 item_id 必须是纯数字（JS identity() 拒绝 "hongguo:" 前缀）；
+            // 剧集 id 去前缀是官方允许的兜底凭证（seasons 未就绪时也能约）。
+            val rid = detail.reserveId.ifBlank { series.id.substringAfterLast(':') }
+            reserveSeries(series, rid)
+        }
+    }
+
+    /**
+     * 详情页某个季签的一次点击切换预约态：已预约→取消，未预约→预约。
+     * 季签代表同系列的另一部剧，凭证用该季自己的 reservationId；取消时优先用云端预约记录 id。
+     */
+    fun toggleSeasonReserve(entry: com.hongguotv.core.SeasonEntry) {
+        val series = entry.series
+        if (isReserved(series.id)) {
+            val cloudRid = (cloudReservations + _state.value.account.cloudCacheReservations)
+                .firstOrNull { it.series.id == series.id }?.reservationId
+            val rid = cloudRid?.takeIf { it.isNotBlank() }
+                ?: entry.reservationId.ifBlank { series.id.substringAfterLast(':') }
+            cancelReservation(series, rid)
+        } else {
+            val rid = entry.reservationId.ifBlank { series.id.substringAfterLast(':') }
+            reserveSeries(series, rid, entry.label)
+        }
+    }
+
+    /** 预约成功后把详情页里同一剧集的季签就地标记为已预约（不等云端列表异步回读）。 */
+    private fun markSeasonSubscribedLocally(seriesId: String, subscribed: Boolean) {
+        _state.update { st ->
+            if (st.detail.seasons.none { it.series.id == seriesId }) st
+            else st.copy(detail = st.detail.copy(
+                seasons = st.detail.seasons.map { entry ->
+                    if (entry.series.id == seriesId) entry.copy(subscribed = subscribed) else entry
+                },
+            ))
         }
     }
 
@@ -1226,41 +1287,156 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ---- 「新剧」页：新剧推荐（按性别）+ 新剧预约（发现）+ 上新日历（复用 calendar）----
+    /**
+     * 从新剧预约（发现）页取消预约（op_type=2）。与 [reserveSeries] 对称。
+     * 发现页/日历的剧未必在 [cloudReservations] 里（筛选面板/日历是独立数据源），因此不复用
+     * [removeReservation]——后者要先在 cloudReservations 按 series.id 找到目标，否则直接 return。
+     */
+    fun cancelUpcomingReservation(item: com.hongguotv.core.UpcomingItem) {
+        cancelReservation(item.show.series, item.show.reservationId)
+    }
 
-    /** 切换「新剧」页子标签：0=新剧推荐，1=新剧预约，2=上新日历。 */
+    /** 从上新日历页取消预约（op_type=2），与 [cancelUpcomingReservation] 共用同一实现。 */
+    fun cancelCalendarReservation(item: com.hongguotv.core.CalendarItem) {
+        cancelReservation(item.series, item.reservationId)
+    }
+
+    /**
+     * 取消预约的共用一个出口：只凭据 [reservationId]（官方 row.item_id）提交 op_type=2。
+     *
+     * 与 aston314 一致：「红果已接受请求」不等于「预约列表已确认」。提交后重拉两态云端预约，
+     * 确认这条记录真的不在了才回写本地状态并报「已取消预约」；未确认时不提前改本地，
+     * 卡片维持「已预约」态（与云端真实状态一致），只提示稍后核对——即便官方延迟生效或
+     * 返回 code=0 却没真删，也不会出现「按钮先变未预约、下一帧又复活」的假成功。
+     *
+     * id 口径：剧集 id（series.id）与预约记录 id（row.item_id）是两个编号，已上线剧两者不同，
+     * 取消必须用预约记录 id；缺 id 直接拒绝，绝不回退剧集 id（回退会 code=0 但没删）。
+     */
+    private fun cancelReservation(series: com.hongguotv.core.Series, reservationId: String) {
+        val credentials = currentCredentials()
+        if (credentials == null) {
+            requireLogin("取消预约需要先登录账号。")
+            return
+        }
+        if (reservationId.isBlank()) {
+            toast("这部剧暂无可取消的预约")
+            return
+        }
+        val rid = reservationId
+        viewModelScope.launch {
+            val submitted = runCatching {
+                withContext(Dispatchers.IO) {
+                    jsAccount.reserve(
+                        credentials,
+                        com.hongguotv.core.RelatedWork(
+                            series = series, season = "",
+                            upcoming = false, // false = 取消预约（op_type=2）
+                            reservationId = rid,
+                        ),
+                    )
+                }
+            }.isSuccess
+            if (!submitted) {
+                toast("取消预约失败，请稍后重试")
+                return@launch
+            }
+            // 回读校验：两态云端预约里都不再有这条才算真删。剧集 id 相同、且预约记录 id
+            // 相同或解析为空的行都算「还在」——后者是保守口径，宁可不报成功也不误判已删。
+            val confirmed = withContext(Dispatchers.IO) {
+                val online = runCatching { jsAccount.reservations(credentials, true) }.getOrNull()
+                val upcoming = runCatching { jsAccount.reservations(credentials, false) }.getOrNull()
+                if (online == null || upcoming == null) return@withContext false
+                (online + upcoming).none { row ->
+                    row.series.id == series.id &&
+                        (row.reservationId.isBlank() || row.reservationId == rid)
+                }
+            }
+            // 无论是否确认，都重拉一次让「我的预约」与详情页按云端真实态对齐（未确认时不会误删）。
+            loadCloudReservations(force = true)
+            if (confirmed) {
+                // 仅在云端确认删除后回写本地，卡片「已预约」→「预约」、详情页切「立即预约」。
+                markUnsubscribedLocally(series.id)
+                markSeasonSubscribedLocally(series.id, subscribed = false)
+                if (_state.value.detail.series?.id == series.id) {
+                    _state.update { it.copy(detail = it.detail.copy(reserved = false)) }
+                }
+                toast("已取消预约")
+            } else {
+                // 未确认：本地保持「已预约」，不假装成功，提示稍后到我的预约核对。
+                toast("已提交取消，请稍后在我的预约里刷新核对")
+            }
+        }
+    }
+
+    /** 取消预约成功后把日历/新剧预约两页里同一剧集的卡片就地改回未预约。 */
+    private fun markUnsubscribedLocally(seriesId: String) {
+        _state.update { st ->
+            val cal = st.calendar.copy(items = st.calendar.items.map {
+                if (it.series.id == seriesId) it.copy(subscribed = false) else it
+            })
+            val up = st.upcoming.copy(items = st.upcoming.items.map { item ->
+                if (item.show.series.id == seriesId) {
+                    item.copy(show = item.show.copy(subscribed = false))
+                } else item
+            })
+            st.copy(calendar = cal, upcoming = up)
+        }
+    }
+
+    // ---- 「新剧」页：新剧推荐（默认全部口径）+ 上新日历（复用 calendar）----
+
+    /** 切换「新剧」页子标签：0=新剧推荐，1=上新日历，2=新剧预约。 */
     fun setNewDramaSubTab(index: Int) {
-        _state.update { it.copy(newDrama = it.newDrama.copy(subTab = index.coerceIn(0, 2))) }
+        val target = index.coerceIn(0, 2)
+        if (_state.value.newDrama.subTab != target) {
+            _state.update { it.copy(newDrama = it.newDrama.copy(subTab = target)) }
+        }
+        // 排行榜同款：切谁只加载谁，不预加载其它标签；各 loadXxx 内部去重，重复切不重复拉。
+        ensureNewDramaTabLoaded(target)
     }
 
-    /** 切换新剧推荐的受众筛选（全部类型/男生/女生）；换筛选从头加载。 */
-    fun setNewSeriesGender(label: String) {
-        val gender = com.hongguotv.core.NewSeriesGender.of(label)
-        if (_state.value.newDrama.genderLabel == gender.label) return
-        _state.update { it.copy(newDrama = it.newDrama.copy(genderLabel = gender.label)) }
-        loadNewSeries(reset = true)
+    /**
+     * 按需加载「当前」子标签（进入新剧页 / 切标签都走这里）。
+     * 只拉当前标签的数据，绝不预加载其它两个——对齐排行榜「一次只拉当前榜」。
+     */
+    fun ensureNewDramaTabLoaded(index: Int = _state.value.newDrama.subTab) {
+        when (index) {
+            0 -> loadNewSeries()                                   // 内部按 loading/items 去重
+            1 -> if (_state.value.calendar.days.isEmpty()) loadCalendar()  // 首次拉默认当天
+            2 -> { loadUpcomingPanel(); loadUpcoming() }           // 面板 + 首屏，均内部去重
+        }
     }
 
-    /** 加载新剧推荐首屏/换筛选。脚本按 gender+page 内部缓存，重复点击不重跑运行时。 */
+    /** 当前子标签的错误重试（首屏 ErrorState 的「重试」按所在标签走）。 */
+    fun retryCurrentNewDramaTab() {
+        when (_state.value.newDrama.subTab) {
+            0 -> loadNewSeries(reset = true)
+            // 重试保留用户当前选中的日期，不跳回今天。
+            1 -> loadCalendar(_state.value.calendar.selectedDate, force = true)
+            else -> { loadUpcomingPanel(); loadUpcoming(reset = true) }
+        }
+    }
+
+    /** 加载新剧推荐首屏/重试。不设受众筛选，固定用官方默认「全部」（cell_gender=2）。 */
     fun loadNewSeries(reset: Boolean = false) {
         val current = _state.value.newDrama
-        // reset（换筛选/重试）必须允许打断上一次仍在飞的加载，否则标签切了数据却不换。
+        // reset（重试）必须允许打断上一次仍在飞的加载。
         if (!reset && (current.loading || current.items.isNotEmpty())) return
-        val gender = com.hongguotv.core.NewSeriesGender.of(current.genderLabel)
+        val gender = com.hongguotv.core.NewSeriesGender.ALL
         val generation = ++newSeriesGeneration
         _state.update { it.copy(newDrama = it.newDrama.copy(loading = true, error = null)) }
         viewModelScope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) { JsContent.required().newSeriesPage(gender, 1) }
             }
-            // 换筛选期间旧请求返回会盖掉新性别的数据，用代号丢弃过期结果。
+            // 重试期间旧请求返回会盖掉新结果，用代号丢弃过期结果。
             if (generation != newSeriesGeneration) return@launch
             result.onSuccess { page ->
                 _state.update { st ->
                     if (generation != newSeriesGeneration) st
                     else st.copy(newDrama = st.newDrama.copy(
                         loading = false, items = page.items, page = 1,
-                        hasMore = page.hasMore, error = null,
+                        hasMore = page.hasMore, error = null, everLoaded = true,
                     ))
                 }
             }.onFailure { error ->
@@ -1278,7 +1454,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun loadMoreNewSeries() {
         val current = _state.value.newDrama
         if (current.loading || current.loadingMore || !current.hasMore || current.items.isEmpty()) return
-        val gender = com.hongguotv.core.NewSeriesGender.of(current.genderLabel)
+        val gender = com.hongguotv.core.NewSeriesGender.ALL
         val nextPage = current.page + 1
         val generation = newSeriesGeneration
         viewModelScope.launch {
@@ -1288,7 +1464,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             result.onSuccess { page ->
                 _state.update { st ->
-                    // 翻页期间用户换了性别：丢弃这一页，避免拼进旧的筛选结果。
+                    // 翻页期间若触发了重试：丢弃这一页，避免拼错数据。
                     if (generation != newSeriesGeneration) {
                         st.copy(newDrama = st.newDrama.copy(loadingMore = false))
                     } else {
@@ -1306,23 +1482,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 切换上新日历的内容类型筛选（全部类型/真人剧/漫剧）。纯本地过滤，不联网。 */
-    fun setCalendarContentType(label: String) {
-        val type = com.hongguotv.core.CalendarContentType.of(label)
-        _state.update { it.copy(calendar = it.calendar.copy(contentTypeLabel = type.label)) }
-    }
-
-    /** 加载上新日历（首屏/切日期）。未登录时只标记 signedIn=false，不写缓存。 */
+    /** 加载上新日历（首屏/切日期）。官方日历接口匿名可读，未登录也能拉到日期与当日剧。 */
     fun loadCalendar(date: String = todayStamp(), force: Boolean = false) {
         // 日历页首次进入传空串表示「拉默认当天」，这里归一到今天，别让空 target_date 落到上游。
         val targetDate = date.ifBlank { todayStamp() }
-        val credentials = currentCredentials()
-        if (credentials == null) {
-            _state.update {
-                it.copy(calendar = CalendarState(signedIn = false, selectedDate = targetDate))
-            }
-            return
-        }
+        // 上新日历是公开内容：官方 calendar 接口无需 cookie 即返回 date_list 与当日剧。
+        // 未登录时用空 cookie 凭证走同一条链路（JsAccount.call 空 cookie 时不带 Cookie 头）。
+        // 「预约」动作仍由 reserveSeries 单独校验登录态，浏览不受影响。
+        val credentials = currentCredentials() ?: com.hongguotv.core.AccountCredentials(cookie = "")
+        val signedIn = credentials.cookie.isNotBlank()
         val current = _state.value.calendar
         if (!force && current.loading && current.selectedDate == targetDate) return
         val generation = ++calendarGeneration
@@ -1350,9 +1518,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         subscribeOffset = page.subscribeOffset,
                         sessionId = page.sessionId,
                         hasMore = page.hasMore,
-                        signedIn = true,
-                        // 用 copy 保留 contentTypeLabel：切日期不该把「真人剧/漫剧」筛选重置。
-                    ))
+                        signedIn = signedIn,
+                    ), newDrama = st.newDrama.copy(everLoaded = true))
                 }
             }.onFailure { error ->
                 _state.update { st ->
@@ -1367,7 +1534,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 上新日历加载更多：原样回传官方三游标，游标停滞就不追加。 */
     fun loadMoreCalendar() {
-        val credentials = currentCredentials() ?: return
+        // 同 loadCalendar：日历公开可读，未登录用空 cookie 凭证翻页，不因登录态拦截。
+        val credentials = currentCredentials() ?: com.hongguotv.core.AccountCredentials(cookie = "")
         val current = _state.value.calendar
         if (current.loading || current.loadingMore || !current.hasMore) return
         val date = current.selectedDate.ifBlank { todayStamp() }
@@ -1410,22 +1578,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- 新剧预约（发现）：官方动态面板 + 三组筛选 + 分页列表 ----
 
-    /** 拉新剧预约面板（三组筛选选项由服务端下发）。未登录只标记 signedIn=false。 */
+    /**
+     * 拉新剧预约面板（三组筛选选项由服务端下发）。
+     * 这是公开内容：与上新日历同一端点（subscribe/list/v1/），匿名也能拉到面板与剧列表，
+     * 未登录时用空 cookie 走同一条链路；只有「预约/取消预约」动作才在 reserveSeries 里校验登录。
+     */
     fun loadUpcomingPanel() {
-        val credentials = currentCredentials()
-        if (credentials == null) {
-            _state.update { it.copy(upcoming = it.upcoming.copy(signedIn = false)) }
-            return
-        }
-        if (_state.value.upcoming.rows.isNotEmpty()) return
+        // 匿名可拉取：空 cookie 凭证走同一条链路（JsAccount.call 空 cookie 时不带 Cookie 头）。
+        val credentials = currentCredentials() ?: com.hongguotv.core.AccountCredentials(cookie = "")
+        val signedIn = credentials.cookie.isNotBlank()
+        if (_state.value.upcoming.rows.isNotEmpty() || upcomingPanelInFlight) return
+        upcomingPanelInFlight = true
         viewModelScope.launch {
             val result = runCatching { withContext(Dispatchers.IO) { jsAccount.upcomingPanel(credentials) } }
+            upcomingPanelInFlight = false
             result.onSuccess { rows ->
-                _state.update { it.copy(upcoming = it.upcoming.copy(rows = rows, signedIn = true, error = null)) }
+                _state.update { it.copy(upcoming = it.upcoming.copy(rows = rows, signedIn = signedIn, error = null)) }
             }.onFailure { error ->
                 _state.update {
                     it.copy(upcoming = it.upcoming.copy(
-                        signedIn = true, error = error.message ?: "预约筛选加载失败",
+                        signedIn = signedIn, error = error.message ?: "预约筛选加载失败",
                     ))
                 }
             }
@@ -1437,25 +1609,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val current = _state.value.upcoming
         val next = if (id.isBlank()) current.selected - key else current.selected + (key to id)
         if (next == current.selected) return
+        // 换筛选时保留旧 items：加载红线在转时旧海报不消失、不留空白，
+        // 等新一屏数据回来再整体替换（loadUpcoming 的 onSuccess 用 page.items 覆盖）。
         _state.update {
-            it.copy(upcoming = it.upcoming.copy(selected = next, items = emptyList(), hasMore = false))
+            it.copy(upcoming = it.upcoming.copy(selected = next, hasMore = false))
         }
         loadUpcoming(reset = true)
     }
 
-    /** 拉新剧预约列表首屏/换筛选。首次会先确保面板已加载。 */
+    /** 拉新剧预约列表首屏/换筛选。公开内容，未登录用空 cookie 匿名拉取，只有预约动作校验登录。 */
     fun loadUpcoming(reset: Boolean = false) {
-        val credentials = currentCredentials()
-        if (credentials == null) {
-            _state.update { it.copy(upcoming = UpcomingState(signedIn = false)) }
-            return
-        }
+        val credentials = currentCredentials() ?: com.hongguotv.core.AccountCredentials(cookie = "")
+        val signedIn = credentials.cookie.isNotBlank()
         val current = _state.value.upcoming
         // reset（换筛选/重试）必须允许打断上一次仍在飞的加载，否则筛选变了列表却不变。
         if (!reset && (current.loading || current.items.isNotEmpty())) return
         val selected = current.selected
         val generation = ++upcomingGeneration
-        _state.update { it.copy(upcoming = current.copy(loading = true, error = null, signedIn = true)) }
+        _state.update { it.copy(upcoming = current.copy(loading = true, error = null, signedIn = signedIn)) }
         viewModelScope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) { jsAccount.upcoming(credentials, selected) }
@@ -1467,7 +1638,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     else st.copy(upcoming = st.upcoming.copy(
                         loading = false, items = page.items, nextOffset = page.nextOffset,
                         sessionId = page.sessionId, hasMore = page.hasMore, error = null,
-                    ))
+                    ), newDrama = st.newDrama.copy(everLoaded = true))
                 }
             }.onFailure { error ->
                 _state.update { st ->
@@ -1480,9 +1651,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 新剧预约加载更多：原样回传 offset/session_id，游标停滞就不追加。 */
+    /** 新剧预约加载更多：原样回传 offset/session_id，游标停滞就不追加。匿名同样可翻页。 */
     fun loadMoreUpcoming() {
-        val credentials = currentCredentials() ?: return
+        val credentials = currentCredentials() ?: com.hongguotv.core.AccountCredentials(cookie = "")
         val current = _state.value.upcoming
         if (current.loading || current.loadingMore || !current.hasMore) return
         val generation = upcomingGeneration
@@ -1538,31 +1709,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 onlineDeferred.await() to upcomingDeferred.await()
             }
             if (online.isFailure || upcoming.isFailure) return@launch
-            // 预约与收藏/历史同构：拉取后按 RESERVATION 墓碑过滤掉本机已删的项，避免「删了又回来」。
-            // 与收藏/历史不同：预约墓碑不因一次「拉到云端没了」就清除，而是按 deletedAt 保留宽限期，
-            // 挡住官方接口「返回成功但延迟生效」造成的复活。这里顺带清掉已过期的墓碑防止堆积。
-            val now = System.currentTimeMillis()
-            syncStore.pruneExpiredTombstones(RESERVATION_TOMBSTONE_GRACE_MS, now)
-            val activeTombstones = syncStore.record().tombstones.filter {
-                it.kind == com.hongguotv.core.SyncTombstone.Kind.RESERVATION &&
-                    now - it.deletedAt < RESERVATION_TOMBSTONE_GRACE_MS
-            }
-            val cloudAll = (online.getOrThrow() + upcoming.getOrThrow())
+            // 以云端真实状态为准，两态合并去重。取消的确认由 removeReservation 的回读校验负责，
+            // 官方返回 code=0 却没真删的情况交给回读校验兜底。
+            val all = (online.getOrThrow() + upcoming.getOrThrow())
                 .distinctBy { it.series.id }
-            // 宽限期内若云端重新出现同一剧集，用预约记录 id 区分两种可能：
-            //   id 变了 → 用户在手机端重新预约（新记录），放行并立即清墓碑，不必等满 24h；
-            //   id 相同 / 任一侧缺失 → 无法证明是新预约，按旧记录复活继续挡。
-            val rebookedIds = cloudAll.filter { r ->
-                activeTombstones.any { t ->
-                    t.seriesId == r.series.id && t.reservationId.isNotBlank() &&
-                        r.reservationId.isNotBlank() && r.reservationId != t.reservationId
-                }
-            }.mapTo(HashSet()) { it.series.id }
-            rebookedIds.forEach {
-                syncStore.clearTombstone(it, com.hongguotv.core.SyncTombstone.Kind.RESERVATION)
-            }
-            val blockedIds = activeTombstones.mapTo(HashSet()) { it.seriesId } - rebookedIds
-            val all = cloudAll.filterNot { it.series.id in blockedIds }
             // 云端缓存只在同步关闭（隔离模式）时维护：账号页读缓存的预约计数与海报列表，
             // 避免用户误以为没登录成功。同步开启后账号页改读本机库，缓存已清空，不能再回写。
             if (!_state.value.account.syncEnabled) {
@@ -1582,83 +1732,71 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 cloudReservations = all
             }
             refreshLibraryState()
+            // 云端预约列表刷新后同步详情页的「已预约」态：主按钮据此切换 立即预约/取消预约。
+            refreshDetailReserved()
+        }
+    }
+
+    /** 当前剧是否已预约：本机云端预约与账号页缓存两处都查（云同步关闭时只有缓存有值）。 */
+    private fun isReserved(seriesId: String): Boolean =
+        cloudReservations.any { it.series.id == seriesId } ||
+            _state.value.account.cloudCacheReservations.any { it.series.id == seriesId }
+
+    /** 供播放器季末弹窗等外部界面查询某剧是否已预约（读云端列表，与详情页/季签同一口径）。 */
+    fun isReservedFor(seriesId: String): Boolean = isReserved(seriesId)
+
+    /**
+     * 按剧 id + 预约 id 切换预约态（播放器季末弹窗专用：只有 series/reservationId/season，没有 SeasonEntry）。
+     * 已约→用云端记录 id 取消，未约→用传入的官方 item_id 预约。
+     */
+    fun toggleReserveWithId(
+        series: com.hongguotv.core.Series,
+        reservationId: String,
+        season: String = "",
+    ) {
+        if (isReserved(series.id)) {
+            val cloudRid = (cloudReservations + _state.value.account.cloudCacheReservations)
+                .firstOrNull { it.series.id == series.id }?.reservationId
+            val rid = cloudRid?.takeIf { it.isNotBlank() }
+                ?: reservationId.ifBlank { series.id.substringAfterLast(':') }
+            cancelReservation(series, rid)
+        } else {
+            val rid = reservationId.ifBlank { series.id.substringAfterLast(':') }
+            reserveSeries(series, rid, season)
+        }
+    }
+
+    /** 把最新的「已预约」态写回当前详情页，不改变其它字段；同时回填每个季签的订阅态。 */
+    private fun refreshDetailReserved() {
+        val seriesId = _state.value.detail.series?.id ?: return
+        val reserved = isReserved(seriesId)
+        _state.update { st ->
+            if (st.detail.series?.id != seriesId) st
+            else {
+                // 季签订阅态按云端预约列表逐季回填（同系列其他季可能已被预约）。
+                var seasonsChanged = false
+                val seasons = st.detail.seasons.map { entry ->
+                    val sub = isReserved(entry.series.id)
+                    if (entry.subscribed != sub) { seasonsChanged = true; entry.copy(subscribed = sub) } else entry
+                }
+                if (st.detail.reserved == reserved && !seasonsChanged) st
+                else st.copy(detail = st.detail.copy(reserved = reserved, seasons = seasons))
+            }
         }
     }
 
     /**
-     * 取消云端预约：走官方 reserveUpdate 的 op_type=2（[jsAccount.reserve] 传 upcoming=false）。
-     * 流程：记 RESERVATION 墓碑（带预约记录 id）→ 乐观移除 → 后台提交 → 重拉校验。
-     * 关键差异：即便校验通过也不立即清墓碑，而是让墓碑保留 [RESERVATION_TOMBSTONE_GRACE_MS] 宽限期，
-     * 挡住官方接口「返回 code=0 但延迟生效」造成的复活；宽限期内若用户在手机端重新预约同一剧集，
-     * 由 [loadCloudReservations] 依据预约记录 id 变化自动清墓碑放行。
+     * 从「我的预约」页取消预约：按剧集 id 找到云端预约记录 id，转交共用出口 [cancelReservation]。
+     * 取消的提交与回读确认全部由 [cancelReservation] 负责——只在云端确认删除后才回写本地，
+     * 官方「返回 code=0 却没真删 / 延迟生效」的情况靠回读校验兜底。
      */
     fun removeReservation(series: com.hongguotv.core.Series) {
-        val credentials = currentCredentials()
-        if (credentials == null) {
-            toast("请先登录账号")
-            return
-        }
-        val before = cloudReservations
-        val target = before.firstOrNull { it.series.id == series.id } ?: return
-        // 先记墓碑并留下预约记录 id：即使云端提交失败或延迟，后续拉取也会按墓碑过滤，不会再复活。
-        // 记下 rid 是为了宽限期内识别「用户重新预约」（新 id），避免新预约被旧墓碑误挡。
-        syncStore.addTombstone(
-            series.id,
-            com.hongguotv.core.SyncTombstone.Kind.RESERVATION,
-            reservationId = target.reservationId,
-        )
-        // 乐观移除：立即从缓存与页面状态删掉。
-        cloudReservations = before.filterNot { it.series.id == series.id }
-        refreshLibraryState()
-        viewModelScope.launch {
-            // 不能只凭 reserveUpdate 返回 code=0 就认成功：官方该接口存在「返回 0 却没真删」
-            // 的情况。这里删后重拉校验是否真删；并用「预约记录 id / 剧集 id」两种口径兜底，
-            // 覆盖不同版本接口对 item_id 的要求。校验通过后仍保留墓碑（见宽限期说明）。
-            val idCandidates = listOfNotNull(
-                target.reservationId.takeIf { it.isNotBlank() },
-                series.id.takeIf { it.isNotBlank() },
-            ).distinct()
-            var submitted = false
-            var removed = false
-            for (id in idCandidates) {
-                submitted = runCatching {
-                    withContext(Dispatchers.IO) {
-                        jsAccount.reserve(
-                            credentials,
-                            com.hongguotv.core.RelatedWork(
-                                series = target.series,
-                                season = "",
-                                upcoming = false,
-                                reservationId = id,
-                            ),
-                        )
-                    }
-                }.isSuccess
-                if (!submitted) continue
-                // 重拉两态云端预约（门面已拉全量分页），确认这条记录确实不在了才算真删。
-                removed = withContext(Dispatchers.IO) {
-                    val online = runCatching { jsAccount.reservations(credentials, true) }.getOrNull()
-                    val upcoming = runCatching { jsAccount.reservations(credentials, false) }.getOrNull()
-                    if (online == null || upcoming == null) return@withContext false
-                    (online + upcoming).none { row ->
-                        row.series.id == series.id &&
-                            (target.reservationId.isBlank() || row.reservationId == target.reservationId)
-                    }
-                }
-                if (removed) break
-            }
-            if (submitted && removed) {
-                // 已确认删除，但墓碑不在这里清：留足宽限期防服务端延迟生效复活。
-                // 宽限期过后由 pruneExpiredTombstones 清理；期间重新预约由 loadCloudReservations 识别放行。
-                toast("已取消预约")
-            } else if (submitted) {
-                // 提交成功但重拉仍看到旧记录：多半是服务端延迟，保留墓碑继续挡，本机绝不复活。
-                toast("已取消预约，正在同步云端")
-            } else {
-                // 提交失败：保留墓碑，下次拉取仍按墓碑过滤，本机不再复活。
-                toast("已在本机取消预约，云端同步稍后重试")
-            }
-        }
+        val target = (cloudReservations + _state.value.account.cloudCacheReservations)
+            .firstOrNull { it.series.id == series.id }
+        // 预约记录 id（官方 row.item_id）优先；缺 id 时用剧集 id 兜底，交回读校验判定真伪。
+        val rid = target?.reservationId?.takeIf { it.isNotBlank() }
+            ?: series.id.substringAfterLast(':')
+        cancelReservation(series, rid)
     }
 
     // ---------------------------------------------------------------- 云账号同步
@@ -2085,6 +2223,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    /**
+     * 预约榜等「待上线占位剧」的官方详情接口只返回空壳（无封面、标题是「短剧+数字」、无简介），
+     * 直接用它渲染详情页会变成无海报/数字名/无背景。这里以官方数据为主，空壳字段用进入详情时
+     * 点击的那张榜单卡片数据补齐——榜单卡片已带完整 cover/title/简介，填充后 hero 才正常。
+     */
+    private fun mergedDetailSeries(official: Series, fallback: Series): Series {
+        fun String?.isPlaceholderTitle(): Boolean {
+            val t = this?.trim().orEmpty()
+            if (t.isEmpty()) return true
+            // 纯数字、或「短剧」+数字，都是官方空壳标题。
+            if (t.all { it.isDigit() }) return true
+            if (t.matches(Regex("短剧\\s*\\d+"))) return true
+            return false
+        }
+        return official.copy(
+            title = if (official.title.isPlaceholderTitle()) fallback.title else official.title,
+            cover = official.cover.ifBlank { fallback.cover },
+            description = official.description.ifBlank { fallback.description },
+            badge = official.badge.ifBlank { fallback.badge },
+            tags = official.tags.ifBlank { fallback.tags },
+            heat = official.heat.ifBlank { fallback.heat },
+            rank = if (official.rank > 0) official.rank else fallback.rank,
+        )
+    }
+
     fun openDetail(series: Series) {
         val current = _state.value.detail
         if (current.series?.id == series.id && current.detail != null && !current.loading) {
@@ -2120,8 +2283,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         detailPrefetchAttemptedId = null
         clearDetailSocial()
         _state.update {
-            it.copy(detail = DetailState(loading = true, series = series, favorite = library.favorite(series.id)))
+            it.copy(detail = DetailState(
+                loading = true, series = series,
+                favorite = library.favorite(series.id),
+                // 待上线剧（预约榜进来的那 1 集占位剧）先按剧 ID 去前缀作预约凭证，随后 seasons 就绪时再校正。
+                reserved = isReserved(series.id),
+                reserveId = series.id.substringAfterLast(':'),
+            ))
         }
+        // 详情页要显示准确的「立即预约/取消预约」，进页即拉一次云端预约（`force=false` 由内部去重）。
+        loadCloudReservations()
         PlaybackDiagnostics.event("DETAIL_OPEN", "开始打开详情", mapOf("seriesId" to series.id, "generation" to generation))
         detailJob = viewModelScope.launch {
             val startedAt = SystemClock.elapsedRealtime()
@@ -2137,17 +2308,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val progress = library.progress(series.id)
                 val resumeIndex = (progress?.episodeIndex ?: 0)
                     .coerceIn(0, (data.episodes.size - 1).coerceAtLeast(0))
+                // 待上线剧详情接口是空壳：用榜单卡片的封面/标题补齐，详情页才有海报、真名和背景。
+                val mergedSeries = mergedDetailSeries(data.series, series)
+                val mergedData = if (mergedSeries == data.series) data else data.copy(series = mergedSeries)
                 _state.update {
                     it.copy(
                         detail = DetailState(
                             loading = false,
-                            series = data.series,
-                            detail = data,
+                            series = mergedSeries,
+                            detail = mergedData,
                             favorite = library.favorite(data.series.id),
                             resumeIndex = resumeIndex,
                             resumePosition = progress?.position ?: 0L,
                             resumeProgress = progress?.let { p -> progressOf(p) },
                             episodeProgress = library.episodeProgress(series.id),
+                            reserved = isReserved(data.series.id),
+                            reserveId = data.series.id.substringAfterLast(':'),
                         ),
                     )
                 }
@@ -2155,9 +2331,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     "DETAIL_REQUEST_READY", "详情首屏数据就绪",
                     mapOf("seriesId" to series.id, "elapsedMs" to (SystemClock.elapsedRealtime() - startedAt), "episodes" to data.episodes.size),
                 )
-                loadDetailSocial(data.series.id)
+                loadDetailSocial(mergedSeries.id)
 
-                enrichDetail(data, resumeIndex, generation)
+                enrichDetail(mergedData, resumeIndex, generation)
             } catch (error: CancellationException) {
                 PlaybackDiagnostics.event("DETAIL_CANCEL", "详情任务取消", mapOf("seriesId" to series.id, "generation" to generation))
                 throw error
@@ -2249,12 +2425,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (seasons != null && generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
                     val sameName = seasons.map { it.series }.filter { it.id != seriesId }
+                    // 当前剧若就是某个待上线季（预约榜进来的剧普遍如此），用它的官方 item_id 作预约凭证。
+                    val currentReserveId = seasons.firstOrNull { it.series.id == seriesId && it.reservable }?.reservationId
+                    // 季签订阅态按当前云端预约列表回填：同系列其他待上线季可能已被预约。
+                    val seasonsWithSubscribed = seasons.map { entry ->
+                        entry.copy(subscribed = isReserved(entry.series.id))
+                    }
                     _state.update { currentState ->
                         if (currentState.detail.series?.id != seriesId) currentState
                         else currentState.copy(
                             detail = currentState.detail.copy(
                                 detail = currentState.detail.detail?.copy(sameName = sameName),
-                                seasons = seasons,
+                                seasons = seasonsWithSubscribed,
+                                reserveId = currentReserveId?.takeIf { it.isNotBlank() }
+                                    ?: currentState.detail.reserveId,
                             ),
                         )
                     }
@@ -2727,7 +2911,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val creator = _state.value.creator.creator ?: return
         val credentials = credentialsIfSignedIn()
         if (credentials == null) {
-            toast("登录账号后可关注作者")
+            requireLogin("登录账号后可关注作者。")
             return
         }
         val next = !(creator.following ?: false)
@@ -3524,6 +3708,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     resumeIndex = index,
                     resumePosition = 0L,
                     episodeProgress = library.episodeProgress(detail.series.id),
+                    reserved = isReserved(detail.series.id),
+                    reserveId = detail.series.id.substringAfterLast(':'),
                 ),
             )
         }
@@ -5732,6 +5918,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(toast = message, settingsRevision = it.settingsRevision + 1) }
     }
 
+    /**
+     * 触发全局「需要登录」弹窗（去登录/返回）。计数器自增，连续触发也能让 UI 重新弹出。
+     * 所有需要登录才能执行的动作统一走这里，不再各写各的 toast。
+     */
+    fun requireLogin(message: String = "请先登录账号后再继续。") {
+        _state.update { it.copy(loginRequired = it.loginRequired + 1, loginMessage = message) }
+    }
+
+    fun clearLoginRequired() {
+        _state.update { it.copy(loginRequired = 0, loginMessage = "") }
+    }
+
     private fun touchSettings() {
         _state.update { it.copy(settingsRevision = it.settingsRevision + 1) }
     }
@@ -5774,12 +5972,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
 /** 分页失败重试上限：网络连续失败三次才判定「到底」，避免一次抖动锁死列表。 */
 private const val MAX_LOAD_MORE_RETRIES = 3
-
-/**
- * 预约删除墓碑的宽限期（24h）。官方取消预约接口存在「返回 code=0 但延迟生效 / 分页漏项」的情况，
- * 过早清墓碑会让服务端数据稳定后把预约带回来。墓碑至少保留这么久才失效，期间任何拉取都按墓碑过滤。
- */
-private const val RESERVATION_TOMBSTONE_GRACE_MS = 24L * 60 * 60 * 1000
 
 /** 引导页刚装完脚本的宽限期：这期间启动检查直接跳过。 */
 private const val SCRIPT_FRESH_INSTALL_MS = 60_000L

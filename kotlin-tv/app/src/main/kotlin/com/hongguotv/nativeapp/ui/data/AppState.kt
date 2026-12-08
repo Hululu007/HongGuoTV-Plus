@@ -118,6 +118,10 @@ data class DetailState(
     /** 每集观看进度（集号 -> 0..1），供选集格子显示进度；从本地持久化读取。 */
     val episodeProgress: Map<Int, Float> = emptyMap(),
     val seasons: List<SeasonEntry> = emptyList(),
+    /** 当前剧是否已在「我的预约」里：决定主按钮显示「立即预约」还是「取消预约」。 */
+    val reserved: Boolean = false,
+    /** 当前剧的预约凭证（官方 item_id）；待上线剧据此发起预约/取消。 */
+    val reserveId: String = "",
 )
 
 /**
@@ -376,8 +380,6 @@ data class CalendarState(
     val hasMore: Boolean = false,
     val error: String? = null,
     val signedIn: Boolean = false,
-    /** 内容类型筛选标签（全部类型 / 真人剧 / 漫剧），见 CalendarContentType。 */
-    val contentTypeLabel: String = com.hongguotv.core.CalendarContentType.ALL.label,
 )
 
 /**
@@ -398,14 +400,18 @@ data class UpcomingState(
 )
 
 /**
- * 「新剧」页状态。页面三个子标签：新剧推荐（按性别筛选）+ 新剧预约（发现）+ 上新日历（复用 calendar）。
- * 这里只存新剧推荐那一份；日历状态沿用 [CalendarState]，新剧预约沿用 [UpcomingState]。
+ * 「新剧」页状态。页面三个子标签：新剧推荐 + 上新日历（复用 calendar）+ 新剧预约（[UpcomingState]）。
+ * 这里只存新剧推荐那一份；日历状态沿用 [CalendarState]，预约状态沿用 [UpcomingState]。
  */
 data class NewDramaState(
-    /** 当前子标签：0=新剧推荐，1=新剧预约，2=上新日历。 */
+    /** 当前子标签：0=新剧推荐，1=上新日历，2=新剧预约。 */
     val subTab: Int = 0,
-    /** 新剧推荐的受众筛选标签（全部类型 / 男生 / 女生）。 */
-    val genderLabel: String = com.hongguotv.core.NewSeriesGender.ALL.label,
+    /**
+     * 页面是否已完成过至少一次首屏加载（任一标签请求成功即置位，含空数据的成功）。
+     * 对齐排行榜 items 非空的首屏判定，但更稳：接口返回空列表时也不会永远卡在「正在整理页面」。
+     * 只在成功时置位——首屏失败仍走整页 ErrorState 供重试。
+     */
+    val everLoaded: Boolean = false,
     val items: List<com.hongguotv.core.Series> = emptyList(),
     val page: Int = 1,
     val hasMore: Boolean = true,
@@ -438,6 +444,10 @@ data class AppState(
     /** 首次启动的脚本准备态：APK 不带 main.js，全新安装要先下载一次。 */
     val scriptSetup: ScriptSetupState = ScriptSetupState(),
     val toast: String? = null,
+    /** 需要登录时自增，驱动全局「去登录/返回」弹窗；0 表示无。 */
+    val loginRequired: Int = 0,
+    /** 触发登录弹窗时附带的说明文案。 */
+    val loginMessage: String = "",
     /** 设置项被改写时自增，让设置页快照重新计算。 */
     val settingsRevision: Int = 0,
     /** 界面整体缩放百分比，100 为原尺寸。主题层订阅它以即时重组整棵视图树。 */

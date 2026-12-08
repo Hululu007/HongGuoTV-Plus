@@ -28,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -41,6 +42,7 @@ import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.ContentType
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.ui.components.EmptyState
+import com.hongguotv.nativeapp.ui.components.LoadingSweep
 import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.components.TvButton
@@ -68,14 +70,16 @@ enum class ReservationFilter(val label: String) { ALL("全部"), ONLINE("已上�
 @Composable
 fun LibraryScreen(
     state: LibraryState,
+    /** 设置里的「每行海报数」（0=自动）；与剧场/新剧同口径。 */
+    posterColumns: Int = 0,
     onDetail: (Series) -> Unit,
     onResume: (BackupProgress) -> Unit,
     onRemoveHistory: (String) -> Unit,
     onToggleFavorite: (Series) -> Unit,
     onRemoveReservation: (Series) -> Unit,
     onGoTheater: () -> Unit,
-    /** 从「我的预约」分区进入上新日历。 */
-    onGoCalendar: () -> Unit = {},
+    /** 从「我的预约」分区进入新剧预约独立页。 */
+    onGoNewReservations: () -> Unit = {},
     version: Int,
     modifier: Modifier = Modifier,
     /** 从账号中心跳进来时指定的分区；消费后由外部清空，避免下次进入被旧值劫持。 */
@@ -103,6 +107,15 @@ fun LibraryScreen(
         }
     }
     val current = LibraryTab.entries[tab.coerceIn(0, LibraryTab.entries.lastIndex)]
+    // 海报列数与剧场/新剧同口径：设置里 3..8 列优先，否则紧凑屏 5 列、普通屏 6 列。
+    val columns = if (posterColumns in 3..8) posterColumns else if (ui.compact) 5 else 6
+    // 切分区的加载反馈：与排行榜同款红色流光带。切换瞬间亮一下即消失，本地数据有缓存不等。
+    var switching by remember { mutableStateOf(false) }
+    LaunchedEffect(tab) {
+        switching = true
+        delay(600)
+        switching = false
+    }
     // 焦点回到顶栏时回顶：只在确实偏离顶部时滚，避免无谓触发。
     LaunchedEffect(returnToTopTick) {
         if (returnToTopTick > 0 &&
@@ -172,7 +185,7 @@ fun LibraryScreen(
     Box(modifier.fillMaxSize()) {
         LazyVerticalGrid(
             state = gridState,
-            columns = GridCells.Fixed(if (ui.compact) 5 else 6),
+            columns = GridCells.Fixed(columns),
             modifier = Modifier
                 .fillMaxSize()
                 .focusGroup()
@@ -290,13 +303,18 @@ fun LibraryScreen(
                                         onClick = { reservationFilter = index }, accent = Gold.Core,
                                     )
                                 }
-                                // 上新日历入口：登录后可查看按日期的上新/待上线剧并直接预约。
+                                // 新剧预约入口：跳到「新剧」页的预约子标签，按体裁/受众/排序挑选并预约。
                                 SelectChip(
-                                    text = "上新日历 ›", selected = false,
-                                    onClick = onGoCalendar, accent = Rouge.Core,
+                                    text = "新剧预约 ›", selected = false,
+                                    onClick = onGoNewReservations, accent = Rouge.Core,
                                 )
                             }
                         }
+                    }
+                    // 切分区瞬间亮一下红色流光带，与排行榜/剧场/新剧同款（本地数据无需等待loading）。
+                    if (switching) {
+                        Spacer(Modifier.height(d(10)))
+                        LoadingSweep(label = "library-sweep")
                     }
                     Spacer(Modifier.height(d(10)))
                 }

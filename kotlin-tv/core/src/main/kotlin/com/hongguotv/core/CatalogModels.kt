@@ -170,6 +170,8 @@ data class SeasonEntry(
     val reservationId: String = "",
     /** 官方状态文案（如「待上线」「暂不可播放」）。 */
     val status: String = "",
+    /** 该季是否已在「我的预约」里：季签据此显示 立即预约/取消预约。由 VM 按云端预约列表回写。 */
+    val subscribed: Boolean = false,
 ) {
     val label: String get() = seasonLabel(number)
     val reservable: Boolean get() = upcoming && reservationId.isNotBlank()

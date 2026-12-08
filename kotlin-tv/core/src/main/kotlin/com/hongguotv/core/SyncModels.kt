@@ -39,18 +39,10 @@ data class SyncTombstone(
     val deletedAt: Long,
     /** 收藏墓碑走取消收藏接口，历史墓碑走软删除接口，均可推云端清除。 */
     val kind: Kind,
-    /**
-     * 预约墓碑记住取消时的预约记录 id（官方 item_id）。宽限期内若云端重新出现同一剧集，
-     * 靠它区分「旧记录延迟复活」（id 相同，继续挡）与「用户重新预约」（id 变了，放行）。
-     * 收藏/历史墓碑留空即可；旧版本持久化的墓碑没有此字段，decode 时默认为空。
-     */
-    val reservationId: String = "",
 ) {
     enum class Kind(val value: String) {
         FAVORITE("favorite"),
-        HISTORY("history"),
-        /** 预约删除墓碑：与收藏/历史同构，删除先记一笔，云端拉取时过滤，推云端真删成功才清除。 */
-        RESERVATION("reservation");
+        HISTORY("history");
 
         companion object {
             fun from(value: String?) = entries.firstOrNull { it.value == value } ?: HISTORY
@@ -61,14 +53,12 @@ data class SyncTombstone(
         .put("seriesId", seriesId)
         .put("deletedAt", deletedAt)
         .put("kind", kind.value)
-        .put("reservationId", reservationId)
 
     companion object {
         fun fromJson(obj: JSONObject) = SyncTombstone(
             seriesId = obj.optString("seriesId"),
             deletedAt = obj.optLong("deletedAt"),
             kind = Kind.from(obj.optString("kind")),
-            reservationId = obj.optString("reservationId"),
         )
     }
 }
