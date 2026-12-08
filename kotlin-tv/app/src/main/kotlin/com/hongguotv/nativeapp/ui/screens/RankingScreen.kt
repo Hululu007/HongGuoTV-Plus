@@ -147,7 +147,7 @@ fun RankingScreen(
                                 Spacer(Modifier.height(d(6)))
                                 Text(
                                     // 脚本给的描述跟着榜走（「11月26日已更新·基于…顺序」），
-                                    // 拿不到才用本地兜底文案，避免四个榜共用一个写死的标题。
+                                    // 拿不到才用本地兜底文案，避免五个榜共用一个写死的标题。
                                     state.updatedText.ifBlank { state.kind.sourceText },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Paper.Tertiary,
@@ -155,7 +155,7 @@ fun RankingScreen(
                             }
                         }
                         Spacer(Modifier.height(d(18)))
-                        // 第一行 = 榜（主控）：实心胶囊，选中红底，四个口径按「热度→发现→时效→口碑」排。
+                        // 第一行 = 榜（主控）：实心胶囊，选中红底，五个口径按「热度→发现→时效→口碑→期待」排。
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(d(10)),
@@ -183,18 +183,20 @@ fun RankingScreen(
                         }
                         Spacer(Modifier.height(d(12)))
                         // 第二行 = 内容（次级）：细描边小签，一眼能和上面区分开。
-                        // 榜只覆盖一类时（臻果）不渲染内容签，改一句话说明，不留按到死的灰键。
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(d(8)),
-                        ) {
-                            Text(
-                                "内容",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Paper.Tertiary,
-                                modifier = Modifier.padding(end = d(2)),
-                            )
-                            if (state.kind.availableBoards.size > 1) {
+                        // 榜只覆盖一类时（臻果/预约）整行不渲染：既没有可选内容签，
+                        // 也不再留一句写死的说明占位——臻果榜现已含漫剧，
+                        // 旧文案「仅真人剧参与评分」已不准确。
+                        if (state.kind.availableBoards.size > 1) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(d(8)),
+                            ) {
+                                Text(
+                                    "内容",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Paper.Tertiary,
+                                    modifier = Modifier.padding(end = d(2)),
+                                )
                                 RankBoard.entries.forEach { board ->
                                     if (board in state.kind.availableBoards) {
                                         TypeChip(
@@ -207,12 +209,6 @@ fun RankingScreen(
                                         )
                                     }
                                 }
-                            } else {
-                                Text(
-                                    state.kind.scopeNote.ifBlank { "仅${state.board.label}已开分" },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Gold.Core.copy(alpha = 0.9f),
-                                )
                             }
                         }
                         // 切榜/切内容时旧列表还在，标签下方给一条流光带作反馈——
@@ -497,7 +493,7 @@ private fun TypeChip(
  * 「演员榜」入口。
  *
  * 金色实心 + 图标，与上方的红底榜签刻意不同：它不切换当前榜单，而是去另一页看「人」。
- * 放在四个榜签同一行的末尾，是因为它回答的是同一个问题「谁在火」，
+ * 放在五个榜签同一行的末尾，是因为它回答的是同一个问题「谁在火」，
  * 只是主体从剧换成了演员，连着按左右键就能到，不用另找入口。
  */
 @Composable

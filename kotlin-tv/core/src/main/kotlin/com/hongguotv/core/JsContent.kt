@@ -45,6 +45,12 @@ interface JsContentGateway {
      */
     fun rankingPage(board: RankBoard, kind: RankKind, page: Int): CatalogPage
 
+    /**
+     * 「新剧推荐」分页（官方上新 cell/change/v1/，firstonlinetime_new）。
+     * [gender] 是受众（男频/女频/全部），直接映射官方 cell_gender。
+     */
+    fun newSeriesPage(gender: NewSeriesGender, page: Int): CatalogPage
+
     /** 弹幕一个 30 秒窗口；由 DanmakuLoader 在播放推进时调用。 */
     fun danmakuWindow(seriesId: String, vid: String, durationMs: Long, startMs: Long): DanmakuWindow
 

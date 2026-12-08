@@ -72,6 +72,16 @@ import java.util.concurrent.atomic.AtomicReference
 private const val TRIM_MEMORY_RUNNING_CRITICAL_LEVEL = 15
 
 /**
+ * 跨季连播到头时，下一季还没上线但可预约的提示载荷。
+ * [seasonLabel] 是季名（如「第 2 季」），[reservationId] 是官方 subscribe_item.item_id。
+ */
+data class SeasonReserveHint(
+    val series: Series,
+    val seasonLabel: String,
+    val reservationId: String,
+)
+
+/**
  * 一次播放会话：负责解析地址、准备加密数据源、驱动 ExoPlayer、记录进度。
  * 界面层只读这里的状态，所有网络与解密工作都在 IO 线程完成。
  *
@@ -112,6 +122,12 @@ class PlayerSession(
     initialIndex: Int,
     /** 进入播放器时的续播位置（详情页「继续第 N 集」带过来的毫秒数）。 */
     initialPositionMs: Long = 0L,
+    /**
+     * 是否处于「推荐放映」刷剧模式。放映时只把**播完整集**记入接着看/历史，
+     * 划走的半集不写，避免每划过一部剧就污染列表；切剧时按本地历史进度续播。
+     * 详情页/点播为 false，原有的看一半也写续播行为完全不变。
+     */
+    private val startupMode: Boolean = false,
 ) {
     // 跨季连播会在同一会话内把剧集整体换成下一季，因此 series/episodes 必须可观察，
     // 让 PlayerScreen 的季标题、集数、选集列表随之重组。
@@ -176,6 +192,15 @@ class PlayerSession(
     /** 跨季连播的短暂提示（如「《第二季》已上线，继续播放」），由 UI 层显示后自动消隐。 */
     var seasonNotice by mutableStateOf<String?>(null)
         private set
+
+    /**
+     * 跨季连播到头、但存在可预约的待上线下一季时发出的提示。
+     * 与 [seasonNotice] 互斥：一个是「有下一季可播，已切过去」，一个是「下一季还没上线，可预约」。
+     * UI 弹出可一键预约的提示卡，确定键提交预约、返回键关闭后调 [clearSeasonReservePrompt]。
+     */
+    var seasonReservePrompt by mutableStateOf<SeasonReserveHint?>(null)
+        private set
+    fun clearSeasonReservePrompt() { seasonReservePrompt = null }
     /** 自动降低分辨率尝试后仍是 1080p 的提示，由 UI 层显示后自动消隐。 */
     var downgradeNotice by mutableStateOf<String?>(null)
         private set
@@ -3018,10 +3043,15 @@ class PlayerSession(
         if (released || crossSeasonJob?.isActive == true) return
         val token = ++crossSeasonToken
         crossSeasonJob = scope.launch {
-            val next = withContext(Dispatchers.IO) {
+            // playable=可播的下一季；reservable=下一季还没上线但可预约。
+            data class Lookup(
+                val playable: com.hongguotv.core.Detail? = null,
+                val reservable: SeasonReserveHint? = null,
+            )
+            val lookup = withContext(Dispatchers.IO) {
                 runCatching {
                     val seasons = repository.seasons(expectedSeriesId)
-                    if (seasons.isEmpty()) return@runCatching null
+                    if (seasons.isEmpty()) return@runCatching Lookup()
                     // 先用官方 ID 精确定位当前季；投播/合成 ID 匹配不到时用标题季号兜底。
                     var pos = seasons.indexOfFirst { it.series.id == expectedSeriesId }
                     if (pos < 0) {
@@ -3030,16 +3060,35 @@ class PlayerSession(
                             pos = seasons.indexOfFirst { it.number == currentNumber }
                         }
                     }
-                    if (pos < 0 || pos + 1 >= seasons.size) return@runCatching null
+                    if (pos < 0 || pos + 1 >= seasons.size) return@runCatching Lookup()
                     val nextSeason = seasons[pos + 1]
+                    // 下一季待上线且带预约 id：不给播放器，改为发预约提示（前提是确实没有可播下一季）。
+                    if (nextSeason.upcoming && nextSeason.reservable) {
+                        return@runCatching Lookup(
+                            reservable = SeasonReserveHint(
+                                series = nextSeason.series,
+                                seasonLabel = nextSeason.label,
+                                reservationId = nextSeason.reservationId,
+                            ),
+                        )
+                    }
                     val detail = repository.detail(nextSeason.series.id)
-                    if (detail.episodes.isEmpty()) null else detail
+                    if (detail.episodes.isEmpty()) Lookup() else Lookup(playable = detail)
                 }.getOrNull()
             }
             // 取季期间用户可能已切集/退出，令牌或剧集变了就放弃，绝不覆盖当前播放。
-            if (released || crossSeasonToken != token || series.id != expectedSeriesId ||
-                index != expectedIndex || next == null
-            ) {
+            if (released || crossSeasonToken != token || series.id != expectedSeriesId || index != expectedIndex) {
+                crossSeasonJob = null
+                return@launch
+            }
+            // 无可播下一季，但下一季可预约：弹预约提示卡，不换季。
+            if (lookup?.reservable != null) {
+                seasonReservePrompt = lookup.reservable
+                crossSeasonJob = null
+                return@launch
+            }
+            val next = lookup?.playable
+            if (next == null) {
                 crossSeasonJob = null
                 return@launch
             }
@@ -3092,11 +3141,29 @@ class PlayerSession(
         episodes = nextEpisodes
         // 换剧后选集抽屉显示新剧看过的集：清掉旧剧进度并从本地读回。
         reloadEpisodeProgress()
-        // 先把 index 归零到新剧首集：这样 prepare 内 saveLeavingEpisode 的守卫
-        // (index != 0 || duration > 0 || position > 0) 全为 false，不会用新剧身份重复保存旧进度。
-        index = 0
-        // 换剧首集从 0 播；allowStandbyWait=false，因为备用层里是别的剧的集，不能接管。
-        prepare(0, 0L, allowStandbyWait = false)
+        // 放映刷剧遇到「已看过/已看完」的剧：按本地历史进度续播，而不是从第 1 集重头播。
+        // 口径和首页「接着看」一致：该集已看完就进下一集开头，否则停在原集原位置。
+        // 没有进度（没看过）就照旧从第 1 集 0 秒起播。
+        var startIndex = 0
+        var startMs = 0L
+        if (startupMode) {
+            val progress = runCatching { library.progress(next.id) }.getOrNull()
+            if (progress != null) {
+                val point = com.hongguotv.core.ResumePolicy.pointOf(
+                    completed = progress.completed,
+                    episodeIndex = progress.episodeIndex,
+                    position = progress.position,
+                    episodeCount = nextEpisodes.size,
+                )
+                startIndex = point.first
+                startMs = point.second
+            }
+        }
+        // 先把 index 归到起播集：这样 prepare 内 saveLeavingEpisode 的守卫
+        // (index != targetIndex) 为 false，不会用新剧身份重复保存旧进度。
+        index = startIndex
+        // 续播起点用 startMs；allowStandbyWait=false，因为备用层里是别的剧的集，不能接管。
+        prepare(startIndex, startMs, allowStandbyWait = false)
     }
 
     fun next() {
@@ -3278,13 +3345,18 @@ class PlayerSession(
     fun save(completed: Boolean, report: Boolean = false) {
         if (episodes.isEmpty()) return
         if (position <= 0 && !completed) return
-        // 每集进度：会话内 Map 供本次选集抽屉即时显示；同时落盘到本地，退出再进、详情页选集
-        // 也能看到。completed 记满，历史库那条「按剧一条」仍按原逻辑落盘，两者互不干扰。
+        // 每集进度环：会话内 Map 供本次选集抽屉即时显示；同时落盘到本地，退出再进、详情页选集
+        // 也能看到。completed 记满。这是「按集」的观看痕迹，不进接着看/历史列表，放映模式照写。
         if (duration > 0L) {
             val ratio = if (completed) 1f else (position.toFloat() / duration).coerceIn(0f, 1f)
             episodeProgress[index] = ratio
             runCatching { library.saveEpisodeProgress(series.id, index, ratio) }
         }
+        // 放映刷剧模式：只把「播完整集」记入接着看/历史。划走一部没看完的剧时，
+        // saveLeavingEpisode/心跳都会以 completed=false 进来，这里直接跳过剧级历史写入与云端上报，
+        // 避免刷一屏就在「接着看」里堆一堆只看开头的新剧。播完的集照常落盘，作为续播锚点。
+        // 详情页/点播（startupMode=false）完全走原逻辑：看一半退出也会写续播。
+        if (startupMode && !completed) return
         val progress = com.hongguotv.core.BackupProgress(
             series = series,
             episodeId = currentEpisodeId,

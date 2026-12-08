@@ -360,12 +360,69 @@ data class SleepTimerUiState(
     val badgeOn: Boolean get() = active
 }
 
+/**
+ * 上新日历页状态。日期条与剧列表分开存：切日期只重拉当天的剧，日期条复用上一次结果。
+ * 分页游标是官方 offset / subscribe_offset / session_id，必须原样回传（见 JS calendar）。
+ */
+data class CalendarState(
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val days: List<com.hongguotv.core.CalendarDay> = emptyList(),
+    val items: List<com.hongguotv.core.CalendarItem> = emptyList(),
+    val selectedDate: String = "",
+    val nextOffset: Int = 0,
+    val subscribeOffset: Int = 0,
+    val sessionId: String = "",
+    val hasMore: Boolean = false,
+    val error: String? = null,
+    val signedIn: Boolean = false,
+    /** 内容类型筛选标签（全部类型 / 真人剧 / 漫剧），见 CalendarContentType。 */
+    val contentTypeLabel: String = com.hongguotv.core.CalendarContentType.ALL.label,
+)
+
+/**
+ * 「新剧预约」（发现）页状态。三组筛选由官方动态面板下发，
+ * [selected] 为 key→selector_item_id（空串/缺省=该维度「全部」）。
+ */
+data class UpcomingState(
+    val rows: List<com.hongguotv.core.UpcomingSelectorRow> = emptyList(),
+    val selected: Map<String, String> = emptyMap(),
+    val items: List<com.hongguotv.core.UpcomingItem> = emptyList(),
+    val nextOffset: Int = 0,
+    val sessionId: String = "",
+    val hasMore: Boolean = false,
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val error: String? = null,
+    val signedIn: Boolean = false,
+)
+
+/**
+ * 「新剧」页状态。页面三个子标签：新剧推荐（按性别筛选）+ 新剧预约（发现）+ 上新日历（复用 calendar）。
+ * 这里只存新剧推荐那一份；日历状态沿用 [CalendarState]，新剧预约沿用 [UpcomingState]。
+ */
+data class NewDramaState(
+    /** 当前子标签：0=新剧推荐，1=新剧预约，2=上新日历。 */
+    val subTab: Int = 0,
+    /** 新剧推荐的受众筛选标签（全部类型 / 男生 / 女生）。 */
+    val genderLabel: String = com.hongguotv.core.NewSeriesGender.ALL.label,
+    val items: List<com.hongguotv.core.Series> = emptyList(),
+    val page: Int = 1,
+    val hasMore: Boolean = true,
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val error: String? = null,
+)
+
 data class AppState(
     val booted: Boolean = false,
     val bootError: String? = null,
     val home: HomeState = HomeState(),
     val theater: TheaterState = TheaterState(),
     val ranking: RankingState = RankingState(),
+    val newDrama: NewDramaState = NewDramaState(),
+    val upcoming: UpcomingState = UpcomingState(),
+    val calendar: CalendarState = CalendarState(),
     val search: SearchState = SearchState(),
     val detail: DetailState = DetailState(),
     val actor: ActorState = ActorState(),

@@ -113,6 +113,7 @@ import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
+import com.hongguotv.nativeapp.ui.components.AppDialog
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.Choice
 import com.hongguotv.nativeapp.ui.components.ChoiceDialog
@@ -195,6 +196,8 @@ fun PlayerScreen(
      * 离开（或手动点剧进来）时归零。只有开关语义，具体预留几个由 VM 决定。
      */
     onStartupReserve: (Boolean) -> Unit = {},
+    /** 跨季连播到头、下一季待上线时一键预约：参数为剧、季名、官方预约 id。 */
+    onReserveNextSeason: (com.hongguotv.core.Series, String, String) -> Unit = { _, _, _ -> },
 ) {
     val context = LocalContext.current
     // 第一层：启动选剧模式。进入即自动播放当前剧，画面上只显示简洁的切剧提示 + 操作说明；
@@ -554,11 +557,13 @@ fun PlayerScreen(
     // 焦点跟着画面状态走：错误弹窗优先，其次弹幕面板 / 选集抽屉 / 控制层 / 根节点。
     // 控制层可见时落在主播放键上（一进来就能按方向键操作），隐藏时收回根节点
     // （方向键直接变成快进/快退）。之前焦点永远停在根 Box 上，遥控器看着「完全没反应」。
-    LaunchedEffect(controlsVisible, episodesOpen, danmakuOpen, sleepOpen, session.error) {
+    LaunchedEffect(controlsVisible, episodesOpen, danmakuOpen, sleepOpen, session.error, session.seasonReservePrompt) {
         // 定时面板有自己完整的焦点闭环（进面板时 modeTab.tryRequestFocus），
         // 打开期间本联动不插手，否则会把焦点拉回播放键/根节点，面板里方向键就失灵了。
         // 唯一例外是错误弹窗——那种情况优先级最高，仍要走下面的 error 分支。
         if (sleepOpen && session.error == null) return@LaunchedEffect
+        // 预约提示卡弹出时焦点交给卡内确认按钮，本联动不插手，避免把焦点拉回播放键。
+        if (session.seasonReservePrompt != null) return@LaunchedEffect
         // 选集抽屉里优先落在当前集；当前集不在首屏时退回第一集，保证一定有落点。
         val targets = when {
             session.error != null -> listOf(errorPrimaryFocus)
@@ -584,6 +589,7 @@ fun PlayerScreen(
     // 第一层再按返回才真正退出。之前收完控制层直接 onBack()，用户想回选剧界面却一脚踹回首页。
     BackHandler {
         when {
+            session.seasonReservePrompt != null -> session.clearSeasonReservePrompt()
             sleepOpen -> sleepOpen = false
             danmakuOpen -> danmakuOpen = false
             episodesOpen -> episodesOpen = false
@@ -1031,7 +1037,7 @@ fun PlayerScreen(
                         .fillMaxWidth(0.62f)
                         .padding(start = ui.gutter),
                 ) {
-                    // 品牌行：金线 + 开机精选。
+                    // 品牌行：金线 + 精选推荐。
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             Modifier
@@ -1040,7 +1046,7 @@ fun PlayerScreen(
                         )
                         Spacer(Modifier.width(d(10)))
                         Text(
-                            "开机精选",
+                            "精选推荐",
                             style = MaterialTheme.typography.labelMedium,
                             color = Gold.Bright,
                             fontWeight = FontWeight.SemiBold,
@@ -1205,9 +1211,9 @@ fun PlayerScreen(
                             Spacer(Modifier.width(d(12)))
                             Text(
                                 session.series.title,
-                                // 字号收敛到 24.sp（titleLarge 基准）：原先 30.sp 在 TV 上过于抢眼，
-                                // 与略矮的光柱底对齐后主次分明、整体更和谐。
-                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 24.sp, fontWeight = FontWeight.SemiBold),
+                                // 剧名字号保持 titleLarge（20.sp，随全局字号缩放），字重从 Medium 提到
+                                // SemiBold：比原先 24.sp 收敛、又比 Medium 有分量，加粗但不至于太粗。
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                                 color = Paper.Pure,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1223,7 +1229,9 @@ fun PlayerScreen(
                                 // fps 后展示当前倍速（如 1.25×），不再显示清晰度；清晰度仍由选项行 ControlChip 承载。
                                 append(" · ${PlaybackSpeed.label(session.speed)}")
                             },
-                            style = MaterialTheme.typography.labelSmall,
+                            // 集数行从 labelSmall(12.sp) 提到 bodyMedium(14.sp)，远距离遥控也看得清；
+                            // 仍用次级灰蓝，不与剧名抢主次。同样跟随全局字号缩放。
+                            style = MaterialTheme.typography.bodyMedium,
                             color = Paper.Secondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1709,6 +1717,20 @@ fun PlayerScreen(
             onDismiss = { frameDialog = false },
         )
     }
+    // 跨季连播到头、下一季待上线：一键预约提示。确定键提交、返回键关闭（清 session 状态）。
+    session.seasonReservePrompt?.let { hint ->
+        AppDialog(
+            title = "下一季即将上线",
+            message = "${hint.seasonLabel}《${hint.series.title}》还没上线，预约后上线会通知你。",
+            confirmText = "预约下一季",
+            dismissText = "稍后再说",
+            onConfirm = {
+                onReserveNextSeason(hint.series, hint.reservationId, hint.seasonLabel)
+                session.clearSeasonReservePrompt()
+            },
+            onDismiss = { session.clearSeasonReservePrompt() },
+        )
+    }
 }
 
 /** 剧名前的播放柱状动画：5 根金条错相起伏，仅在控制层展开时随剧名出现；暂停时定格当前高度。 */
@@ -1735,10 +1757,11 @@ private fun PlayingBars(playing: Boolean, speed: Float = 1f, modifier: Modifier 
         frozen.value = if (!playing) live.map { it.value } else null
     }
     val heights = frozen.value ?: live.map { it.value }
-    // 光柱比剧名（24.sp）略矮；modifier 由外层传入 alignBy { it.measuredHeight }，
+    // 光柱明显矮于剧名（20.sp 字阶）：14dp 让满高柱也只到剧名可见笔画的约七成，
+    // 主次更分明。modifier 由外层传入 alignBy { it.measuredHeight }，
     // 把光柱底边作为对齐线，与文字基线重合（而非 Text bounds 底部）。
     Row(
-        modifier.height(d(18)),
+        modifier.height(d(14)),
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(d(3)),
     ) {

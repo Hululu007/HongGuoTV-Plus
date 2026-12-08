@@ -21,20 +21,22 @@ enum class RankBoard(
 }
 
 /**
- * 榜单口径：同一个内容类型下官方有 9 个榜，这里只留 4 个。
+ * 榜单口径：官方「全部」分组下共 8 个子榜，这里留 5 个。
  *
- * 砍掉的 5 个（预约/热搜/追更/必看/收藏）不是数据重复，而是**语义重复**：
+ * 砍掉的 3 个（热搜/必看/收藏）不是数据重复，而是**语义重复**：
  * 对观众来说它们都是「火」，只是统计窗口不同，每次切换都要重新判断差别，
- * 这才是「榜太多」的真实成本。留下的 4 个各回答一个不同的问题：
- * 热播=大家在看什么，推荐=有什么没见过的，新剧=最近上了什么，臻果=哪部口碑好。
+ * 这才是「榜太多」的真实成本。留下的 5 个各回答一个不同的问题：
+ * 热播=大家在看什么，推荐=有什么没见过的，新剧=最近上了什么，
+ * 臻果=哪部口碑好，预约=大家最期待哪部待播剧。
  *
  * [boardIds] 是固定 id 表，**不能按命名规则猜**：官方命名不统一
  * （综合推荐是 `ranklist_hot_sc`，漫剧推荐却是 `comic_series_hot_rank`），
  * 旧版本用 `endsWith("hot_play")` 匹配，综合栏因此错拿了推荐榜。
+ * id 出处：hongguo-desktop docs/hongguo-api-endpoints.md「全部 tab 的 8 个子榜」。
  *
- * [availableBoards] 决定内容签显示哪些类型：臻果榜在全站只有一个入口
- * （官方只给了 `hongguo-app:all:ranklist_prestige`，且只统计真人剧），
- * 此时内容签整行换成一句说明，而不是留一排点进去就是空页的死键。
+ * [availableBoards] 决定内容签显示哪些类型：臻果榜、预约榜在全站只有一个入口
+ * （官方只给了 `hongguo-app:all:ranklist_prestige` 与 `hongguo-app:all:ranklist_subscribe`），
+ * 此时内容签那一行整行不渲染，而不是留一排点进去就是空页的死键。
  */
 enum class RankKind(
     val label: String,
@@ -47,8 +49,6 @@ enum class RankKind(
      * 静态初始化里，那时它的 entries 还没赋值，会拿到 null。所以延迟到运行时算。
      */
     private val restrictedBoards: Set<RankBoard>? = null,
-    /** 内容行只显示一句话时的说明；为空表示这个榜覆盖全部类型。 */
-    val scopeNote: String = "",
 ) {
     HEAT(
         label = "热播榜",
@@ -82,22 +82,64 @@ enum class RankKind(
     ),
     RATED(
         label = "臻果榜",
-        tagline = "已开分真人剧的口碑排名",
+        tagline = "已开分剧集的口碑排名",
         boardIds = mapOf("all" to "ranklist_prestige"),
         restrictedBoards = setOf(RankBoard.TOTAL),
-        scopeNote = "仅真人剧参与评分",
+    ),
+    RESERVE(
+        label = "预约榜",
+        tagline = "期待上线的作品",
+        boardIds = mapOf("all" to "ranklist_subscribe"),
+        restrictedBoards = setOf(RankBoard.TOTAL),
     ),
     ;
 
     /** 该榜在某个分组下的官方 id；没有配置表示这组不提供这个榜。 */
     fun boardId(group: String): String? = boardIds[group]
 
-    /** 该榜覆盖的内容类型。只有一个时页面把内容签那一行换成 [scopeNote]。 */
+    /** 该榜覆盖的内容类型。只有一个时页面不渲染内容签那一行。 */
     val availableBoards: Set<RankBoard> by lazy { restrictedBoards ?: RankBoard.entries.toSet() }
 
-    /** 切到这个榜时若当前类型不适用，落到哪一类（臻果→综合）。 */
+    /** 切到这个榜时若当前类型不适用，落到哪一类（臻果/预约→综合）。 */
     val defaultBoard: RankBoard get() = availableBoards.first()
 
     /** 页面副标题兜底：脚本没给描述时用「红果官方热播榜 · 实时更新」这类文案。 */
     val sourceText: String get() = "红果官方$label · $tagline"
+}
+
+/**
+ * 「新剧」页的受众筛选。对应官方新剧 cell 的 cell_gender 参数：
+ * 0=全部、1=男频、2=女频（2 是官方默认值）。
+ */
+enum class NewSeriesGender(val label: String, val jsValue: String) {
+    // 官方 cell_gender 口径：2=全部（无性别过滤，官方默认）/ 1=男频 / 0=女频。
+    // 依据 aston 协议文档 protocol-evidence.md「受众 gender = 1(男频)/0(女频)」、
+    // calendar-library-followup.md「gender_type=2 无受众过滤，新剧 2/1/0 内容指纹不同」。
+    ALL("全部类型", "2"),
+    MALE("男生", "1"),
+    FEMALE("女生", "0"),
+    ;
+
+    companion object {
+        fun of(label: String?): NewSeriesGender = entries.firstOrNull { it.label == label } ?: ALL
+    }
+}
+
+/** 「上新日历」的内容类型筛选。按官方 content_type 本地分类：1004=真人剧，1=漫剧。 */
+enum class CalendarContentType(val label: String) {
+    ALL("全部类型"),
+    REAL("真人剧"),
+    COMIC("漫剧"),
+    ;
+
+    /** 一条日历剧是否属于该筛选。0（未标注）只归入「全部」。 */
+    fun matches(contentType: Int): Boolean = when (this) {
+        ALL -> true
+        REAL -> contentType == 1004
+        COMIC -> contentType == 1
+    }
+
+    companion object {
+        fun of(label: String?): CalendarContentType = entries.firstOrNull { it.label == label } ?: ALL
+    }
 }

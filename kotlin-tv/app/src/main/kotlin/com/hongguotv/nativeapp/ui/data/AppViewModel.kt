@@ -325,6 +325,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 演员榜的请求；切榜或离开页面时取消，避免旧榜结果盖住新榜。 */
     private var actorRankJob: Job? = null
     private var actorRankGeneration = 0L
+    /** 「新剧」页三块数据的请求代号：切筛选/切日期时递增，旧的慢返回不得覆盖当前选择。 */
+    private var newSeriesGeneration = 0L
+    private var calendarGeneration = 0L
+    private var upcomingGeneration = 0L
     private var accountPoll: Job? = null
     private var scriptBootstrapJob: Job? = null
     /** 云端预约片单缓存：TV 端只读展示，写入/取消在手机端完成。 */
@@ -1136,6 +1140,383 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 取消预约走 [removeReservation]（含云端校验与墓碑防复活），不再只读。
      * 未登录时清空缓存，避免切账号后串数据。
      */
+    // ------------------------------------------------------------------ 预约 / 上新日历 ----
+
+    /** 北京时间 yyyyMMdd，日历接口只认这个格式。 */
+    private fun todayStamp(): String =
+        SimpleDateFormat("yyyyMMdd", java.util.Locale.CHINA).apply {
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        }.format(java.util.Date())
+
+    /**
+     * 从系列剧的待上线季发起预约（op_type=1）。
+     *
+     * 与取消预约对称：只凭据 [reservationId]（官方 subscribe_item.item_id）提交，缺 id 不写；
+     * 提交成功后按剧集 id 重拉云端预约，确认这条记录真的出现才算成功——官方该接口存在
+     * 「code=0 但没真约上」的情况，不能只凭返回值虚报成功。成功后同步刷新预约列表/日历。
+     */
+    fun reserveSeries(
+        series: com.hongguotv.core.Series,
+        reservationId: String,
+        season: String = "",
+    ) {
+        val credentials = currentCredentials()
+        if (credentials == null) {
+            toast("请先登录账号后再预约")
+            return
+        }
+        if (reservationId.isBlank()) {
+            toast("这部剧暂不支持预约")
+            return
+        }
+        viewModelScope.launch {
+            val submitted = runCatching {
+                withContext(Dispatchers.IO) {
+                    jsAccount.reserve(
+                        credentials,
+                        com.hongguotv.core.RelatedWork(
+                            series = series, season = season,
+                            upcoming = true, reservationId = reservationId,
+                        ),
+                    )
+                }
+            }.isSuccess
+            if (!submitted) {
+                toast("预约失败，请稍后重试")
+                return@launch
+            }
+            // 回读校验：两态云端预约里出现同一剧集（且 reservationId 对得上）才算真约上。
+            val confirmed = withContext(Dispatchers.IO) {
+                val online = runCatching { jsAccount.reservations(credentials, true) }.getOrNull()
+                val upcoming = runCatching { jsAccount.reservations(credentials, false) }.getOrNull()
+                if (online == null || upcoming == null) return@withContext false
+                (online + upcoming).any { row ->
+                    row.series.id == series.id &&
+                        (reservationId.isBlank() || row.reservationId.isBlank() ||
+                            row.reservationId == reservationId)
+                }
+            }
+            if (confirmed) {
+                // 新预约没有本机墓碑要清；直接重拉让「我的预约」与日历按钮状态同步。
+                loadCloudReservations(force = true)
+                // 日历/新剧预约页的卡片按钮读的是各自 state 里的 subscribed，不会随云端列表自动刷新。
+                // 这里按剧集 id 本地回写，让「＋预约」当场变「已预约」，不重新联网、不跳回列表顶部。
+                markSubscribedLocally(series.id)
+                toast("预约成功，上线后会通知你")
+            } else {
+                // 提交成功但回读没看到：多半是服务端延迟生效，不虚报成功，提示用户稍后刷新。
+                toast("已提交预约，正在同步云端")
+                loadCloudReservations(force = true)
+            }
+        }
+    }
+
+    /** 预约成功后把日历/新剧预约两页里同一剧集的卡片就地标记为已预约。 */
+    private fun markSubscribedLocally(seriesId: String) {
+        _state.update { st ->
+            val cal = st.calendar.copy(items = st.calendar.items.map {
+                if (it.series.id == seriesId) it.copy(subscribed = true) else it
+            })
+            val up = st.upcoming.copy(items = st.upcoming.items.map { item ->
+                if (item.show.series.id == seriesId) {
+                    item.copy(show = item.show.copy(subscribed = true))
+                } else item
+            })
+            st.copy(calendar = cal, upcoming = up)
+        }
+    }
+
+    // ---- 「新剧」页：新剧推荐（按性别）+ 新剧预约（发现）+ 上新日历（复用 calendar）----
+
+    /** 切换「新剧」页子标签：0=新剧推荐，1=新剧预约，2=上新日历。 */
+    fun setNewDramaSubTab(index: Int) {
+        _state.update { it.copy(newDrama = it.newDrama.copy(subTab = index.coerceIn(0, 2))) }
+    }
+
+    /** 切换新剧推荐的受众筛选（全部类型/男生/女生）；换筛选从头加载。 */
+    fun setNewSeriesGender(label: String) {
+        val gender = com.hongguotv.core.NewSeriesGender.of(label)
+        if (_state.value.newDrama.genderLabel == gender.label) return
+        _state.update { it.copy(newDrama = it.newDrama.copy(genderLabel = gender.label)) }
+        loadNewSeries(reset = true)
+    }
+
+    /** 加载新剧推荐首屏/换筛选。脚本按 gender+page 内部缓存，重复点击不重跑运行时。 */
+    fun loadNewSeries(reset: Boolean = false) {
+        val current = _state.value.newDrama
+        // reset（换筛选/重试）必须允许打断上一次仍在飞的加载，否则标签切了数据却不换。
+        if (!reset && (current.loading || current.items.isNotEmpty())) return
+        val gender = com.hongguotv.core.NewSeriesGender.of(current.genderLabel)
+        val generation = ++newSeriesGeneration
+        _state.update { it.copy(newDrama = it.newDrama.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { JsContent.required().newSeriesPage(gender, 1) }
+            }
+            // 换筛选期间旧请求返回会盖掉新性别的数据，用代号丢弃过期结果。
+            if (generation != newSeriesGeneration) return@launch
+            result.onSuccess { page ->
+                _state.update { st ->
+                    if (generation != newSeriesGeneration) st
+                    else st.copy(newDrama = st.newDrama.copy(
+                        loading = false, items = page.items, page = 1,
+                        hasMore = page.hasMore, error = null,
+                    ))
+                }
+            }.onFailure { error ->
+                _state.update { st ->
+                    if (generation != newSeriesGeneration) st
+                    else st.copy(newDrama = st.newDrama.copy(
+                        loading = false, error = error.message ?: "新剧推荐加载失败，请重试",
+                    ))
+                }
+            }
+        }
+    }
+
+    /** 新剧推荐翻页；游标停滞就不追加。 */
+    fun loadMoreNewSeries() {
+        val current = _state.value.newDrama
+        if (current.loading || current.loadingMore || !current.hasMore || current.items.isEmpty()) return
+        val gender = com.hongguotv.core.NewSeriesGender.of(current.genderLabel)
+        val nextPage = current.page + 1
+        val generation = newSeriesGeneration
+        viewModelScope.launch {
+            _state.update { it.copy(newDrama = it.newDrama.copy(loadingMore = true)) }
+            val result = runCatching {
+                withContext(Dispatchers.IO) { JsContent.required().newSeriesPage(gender, nextPage) }
+            }
+            result.onSuccess { page ->
+                _state.update { st ->
+                    // 翻页期间用户换了性别：丢弃这一页，避免拼进旧的筛选结果。
+                    if (generation != newSeriesGeneration) {
+                        st.copy(newDrama = st.newDrama.copy(loadingMore = false))
+                    } else {
+                        val merged = (st.newDrama.items + page.items).distinctBy { it.id }
+                        val stalled = page.items.isEmpty() || merged.size == st.newDrama.items.size
+                        st.copy(newDrama = st.newDrama.copy(
+                            loadingMore = false, items = merged, page = nextPage,
+                            hasMore = page.hasMore && !stalled,
+                        ))
+                    }
+                }
+            }.onFailure {
+                _state.update { st -> st.copy(newDrama = st.newDrama.copy(loadingMore = false)) }
+            }
+        }
+    }
+
+    /** 切换上新日历的内容类型筛选（全部类型/真人剧/漫剧）。纯本地过滤，不联网。 */
+    fun setCalendarContentType(label: String) {
+        val type = com.hongguotv.core.CalendarContentType.of(label)
+        _state.update { it.copy(calendar = it.calendar.copy(contentTypeLabel = type.label)) }
+    }
+
+    /** 加载上新日历（首屏/切日期）。未登录时只标记 signedIn=false，不写缓存。 */
+    fun loadCalendar(date: String = todayStamp(), force: Boolean = false) {
+        // 日历页首次进入传空串表示「拉默认当天」，这里归一到今天，别让空 target_date 落到上游。
+        val targetDate = date.ifBlank { todayStamp() }
+        val credentials = currentCredentials()
+        if (credentials == null) {
+            _state.update {
+                it.copy(calendar = CalendarState(signedIn = false, selectedDate = targetDate))
+            }
+            return
+        }
+        val current = _state.value.calendar
+        if (!force && current.loading && current.selectedDate == targetDate) return
+        val generation = ++calendarGeneration
+        _state.update {
+            it.copy(calendar = current.copy(loading = true, error = null, selectedDate = targetDate))
+        }
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    jsAccount.calendar(credentials, targetDate, gender = 2)
+                }
+            }
+            // 快速连点日期时只认最后一次请求，旧日期的慢返回不得覆盖当前选中日期。
+            if (generation != calendarGeneration) return@launch
+            result.onSuccess { page ->
+                _state.update { st ->
+                    if (generation != calendarGeneration) st
+                    else st.copy(calendar = st.calendar.copy(
+                        loading = false,
+                        // 日期条只在首次/切日期时随响应刷新；空则沿用旧值，避免闪一下空白。
+                        days = page.days.ifEmpty { st.calendar.days },
+                        items = page.items,
+                        selectedDate = targetDate,
+                        nextOffset = page.nextOffset,
+                        subscribeOffset = page.subscribeOffset,
+                        sessionId = page.sessionId,
+                        hasMore = page.hasMore,
+                        signedIn = true,
+                        // 用 copy 保留 contentTypeLabel：切日期不该把「真人剧/漫剧」筛选重置。
+                    ))
+                }
+            }.onFailure { error ->
+                _state.update { st ->
+                    if (generation != calendarGeneration) st
+                    else st.copy(calendar = st.calendar.copy(
+                        loading = false, error = error.message ?: "加载日历失败，请重试",
+                    ))
+                }
+            }
+        }
+    }
+
+    /** 上新日历加载更多：原样回传官方三游标，游标停滞就不追加。 */
+    fun loadMoreCalendar() {
+        val credentials = currentCredentials() ?: return
+        val current = _state.value.calendar
+        if (current.loading || current.loadingMore || !current.hasMore) return
+        val date = current.selectedDate.ifBlank { todayStamp() }
+        val generation = calendarGeneration
+        viewModelScope.launch {
+            _state.update { it.copy(calendar = it.calendar.copy(loadingMore = true)) }
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    jsAccount.calendar(
+                        credentials, date,
+                        offset = current.nextOffset,
+                        subscribeOffset = current.subscribeOffset,
+                        sessionId = current.sessionId,
+                    )
+                }
+            }
+            result.onSuccess { page ->
+                _state.update { st ->
+                    // 翻页期间切了日期：丢弃旧日期的页，避免拼进新日期的列表。
+                    if (generation != calendarGeneration) {
+                        st.copy(calendar = st.calendar.copy(loadingMore = false))
+                    } else {
+                        val merged = (st.calendar.items + page.items).distinctBy { it.series.id }
+                        val stalled = page.items.isEmpty() ||
+                            (page.nextOffset == st.calendar.nextOffset &&
+                                page.subscribeOffset == st.calendar.subscribeOffset)
+                        st.copy(calendar = st.calendar.copy(
+                            loadingMore = false, items = merged,
+                            nextOffset = page.nextOffset, subscribeOffset = page.subscribeOffset,
+                            sessionId = page.sessionId, hasMore = page.hasMore && !stalled,
+                            days = st.calendar.days.ifEmpty { page.days },
+                        ))
+                    }
+                }
+            }.onFailure {
+                _state.update { st -> st.copy(calendar = st.calendar.copy(loadingMore = false)) }
+            }
+        }
+    }
+
+    // ---- 新剧预约（发现）：官方动态面板 + 三组筛选 + 分页列表 ----
+
+    /** 拉新剧预约面板（三组筛选选项由服务端下发）。未登录只标记 signedIn=false。 */
+    fun loadUpcomingPanel() {
+        val credentials = currentCredentials()
+        if (credentials == null) {
+            _state.update { it.copy(upcoming = it.upcoming.copy(signedIn = false)) }
+            return
+        }
+        if (_state.value.upcoming.rows.isNotEmpty()) return
+        viewModelScope.launch {
+            val result = runCatching { withContext(Dispatchers.IO) { jsAccount.upcomingPanel(credentials) } }
+            result.onSuccess { rows ->
+                _state.update { it.copy(upcoming = it.upcoming.copy(rows = rows, signedIn = true, error = null)) }
+            }.onFailure { error ->
+                _state.update {
+                    it.copy(upcoming = it.upcoming.copy(
+                        signedIn = true, error = error.message ?: "预约筛选加载失败",
+                    ))
+                }
+            }
+        }
+    }
+
+    /** 切换某维度筛选：[id] 为选项 id，空串表示「全部」（移除该维度）。换筛选从头加载。 */
+    fun selectUpcoming(key: String, id: String) {
+        val current = _state.value.upcoming
+        val next = if (id.isBlank()) current.selected - key else current.selected + (key to id)
+        if (next == current.selected) return
+        _state.update {
+            it.copy(upcoming = it.upcoming.copy(selected = next, items = emptyList(), hasMore = false))
+        }
+        loadUpcoming(reset = true)
+    }
+
+    /** 拉新剧预约列表首屏/换筛选。首次会先确保面板已加载。 */
+    fun loadUpcoming(reset: Boolean = false) {
+        val credentials = currentCredentials()
+        if (credentials == null) {
+            _state.update { it.copy(upcoming = UpcomingState(signedIn = false)) }
+            return
+        }
+        val current = _state.value.upcoming
+        // reset（换筛选/重试）必须允许打断上一次仍在飞的加载，否则筛选变了列表却不变。
+        if (!reset && (current.loading || current.items.isNotEmpty())) return
+        val selected = current.selected
+        val generation = ++upcomingGeneration
+        _state.update { it.copy(upcoming = current.copy(loading = true, error = null, signedIn = true)) }
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { jsAccount.upcoming(credentials, selected) }
+            }
+            if (generation != upcomingGeneration) return@launch
+            result.onSuccess { page ->
+                _state.update { st ->
+                    if (generation != upcomingGeneration) st
+                    else st.copy(upcoming = st.upcoming.copy(
+                        loading = false, items = page.items, nextOffset = page.nextOffset,
+                        sessionId = page.sessionId, hasMore = page.hasMore, error = null,
+                    ))
+                }
+            }.onFailure { error ->
+                _state.update { st ->
+                    if (generation != upcomingGeneration) st
+                    else st.copy(upcoming = st.upcoming.copy(
+                        loading = false, error = error.message ?: "新剧预约加载失败，请重试",
+                    ))
+                }
+            }
+        }
+    }
+
+    /** 新剧预约加载更多：原样回传 offset/session_id，游标停滞就不追加。 */
+    fun loadMoreUpcoming() {
+        val credentials = currentCredentials() ?: return
+        val current = _state.value.upcoming
+        if (current.loading || current.loadingMore || !current.hasMore) return
+        val generation = upcomingGeneration
+        val selected = current.selected
+        val offset = current.nextOffset
+        val sessionId = current.sessionId
+        _state.update { it.copy(upcoming = current.copy(loadingMore = true)) }
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { jsAccount.upcoming(credentials, selected, offset, sessionId) }
+            }
+            result.onSuccess { page ->
+                _state.update { st ->
+                    // 换筛选期间旧页返回：丢弃，避免拼进新筛选的列表。
+                    if (generation != upcomingGeneration) {
+                        st.copy(upcoming = st.upcoming.copy(loadingMore = false))
+                    } else {
+                        val merged = (st.upcoming.items + page.items).distinctBy { it.show.series.id }
+                        // 停滞 = 服务端没给新项，或去重后没有任何新增（游标可能靠 sessionId 推进，
+                        // 不能只看 nextOffset）。原实现的 `(游标相同 && hasMore && items.isEmpty())`
+                        // 恒被前半段 items.isEmpty() 覆盖，导致游标停滞后仍反复拉同一页。
+                        val stalled = page.items.isEmpty() || merged.size == st.upcoming.items.size
+                        st.copy(upcoming = st.upcoming.copy(
+                            loadingMore = false, items = merged, nextOffset = page.nextOffset,
+                            sessionId = page.sessionId, hasMore = page.hasMore && !stalled,
+                        ))
+                    }
+                }
+            }.onFailure {
+                _state.update { st -> st.copy(upcoming = st.upcoming.copy(loadingMore = false)) }
+            }
+        }
+    }
+
     fun loadCloudReservations(force: Boolean = false) {
         val credentials = currentCredentials()
         if (credentials == null) {
@@ -1696,9 +2077,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun resumePoint(seriesId: String, episodeCount: Int): Pair<Int, Long> {
         val progress = library.progress(seriesId) ?: return 0 to 0L
-        val last = (episodeCount - 1).coerceAtLeast(0)
-        if (progress.completed && progress.episodeIndex < last) return progress.episodeIndex + 1 to 0L
-        return progress.episodeIndex.coerceIn(0, last) to progress.position
+        return com.hongguotv.core.ResumePolicy.pointOf(
+            completed = progress.completed,
+            episodeIndex = progress.episodeIndex,
+            position = progress.position,
+            episodeCount = episodeCount,
+        )
     }
 
     fun openDetail(series: Series) {
@@ -2640,8 +3024,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 拉榜单。[board] 是内容类型，[kind] 是榜单口径；两者都不传就「当前这页再刷一遍」。
      *
-     * 当前类型不在该榜的覆盖范围内时夹到它的默认类型（臻果只挂在综合，且只统计真人剧），
-     * 否则会出现「标题写着臻果、列表却是漫剧」的空页。
+     * 当前类型不在该榜的覆盖范围内时夹到它的默认类型（臻果/预约都只挂在综合），
+     * 否则会出现「标题写着某榜、列表却是别的类型」的空页。
      */
     fun loadRanking(board: RankBoard? = null, kind: RankKind? = null, reset: Boolean = true) {
         if (!library.isLoaded) {

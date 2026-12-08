@@ -58,6 +58,38 @@ interface JsAccountGateway {
     fun reservations(credentials: AccountCredentials, online: Boolean): List<CloudReservation>
     fun reserve(credentials: AccountCredentials, work: RelatedWork)
 
+    /**
+     * 上新日历：按日期取当天上新/待上线的剧。需要登录态。
+     * [date] 为 yyyyMMdd；[offset]/[subscribeOffset] 首屏传 0，之后回传上一页游标；
+     * [sessionId] 首屏空、之后原样回传；[gender] 为官方性别维度（默认 2）。
+     */
+    fun calendar(
+        credentials: AccountCredentials,
+        date: String,
+        offset: Int = 0,
+        subscribeOffset: Int = 0,
+        sessionId: String = "",
+        gender: Int = 2,
+    ): CalendarPage
+
+    /**
+     * 新剧预约（发现）面板：与日历同端点但 tab_type=2 + req_type=panel_only，
+     * 返回官方动态下发的三组筛选（genre 体裁 / gender 受众 / sort 排序），
+     * 选项 id 以服务端为准，不硬编码。
+     */
+    fun upcomingPanel(credentials: AccountCredentials): List<UpcomingSelectorRow>
+
+    /**
+     * 新剧预约列表。[selected] 为各维度选中的选项 id（空串/缺省表示该维度「全部」），
+     * [offset]/[sessionId] 首屏传 0/空、之后回传上一页游标。
+     */
+    fun upcoming(
+        credentials: AccountCredentials,
+        selected: Map<String, String>,
+        offset: Int = 0,
+        sessionId: String = "",
+    ): UpcomingPage
+
     // ---- 详情页社交数据（匿名设备签名，未登录可读） ----
 
     /** 按剧集取发布作者 / 演职员列表（creatorList）。 */

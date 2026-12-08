@@ -82,6 +82,56 @@ data class CloudReservation(
     val reservationId: String = "",
 )
 
+/** 上新日历里的一天（官方 calendar_schema 提供的可选日期）。 */
+data class CalendarDay(val date: String, val label: String)
+
+/** 上新日历里的一部剧（可能已上线也可能待上线预约）。 */
+data class CalendarItem(
+    val series: Series,
+    val online: Boolean,
+    val publishAt: Long,
+    /** 预约凭证（官方 item_id）；为空表示不可预约。 */
+    val reservationId: String = "",
+    /** 是否已预约（用于按钮状态）。 */
+    val subscribed: Boolean = false,
+    val note: String = "",
+    /** 官方 content_type：1004=真人短剧，1=漫剧/AI；0=未标注（归入「全部」）。 */
+    val contentType: Int = 0,
+)
+
+/** 上新日历一页：日期条 + 当日剧列表 + 分页游标。 */
+data class CalendarPage(
+    val days: List<CalendarDay> = emptyList(),
+    val items: List<CalendarItem> = emptyList(),
+    val nextOffset: Int = 0,
+    val subscribeOffset: Int = 0,
+    val sessionId: String = "",
+    val hasMore: Boolean = false,
+)
+
+// ---- 新剧预约（发现）：与日历同端点但 tab_type=2，筛选选项由官方动态面板下发 ----
+
+/** 面板里的一个筛选项；[id] 为空串表示官方「全部/总榜」，Kotlin 侧据此清除该维度。 */
+data class UpcomingOption(val id: String, val label: String, val selected: Boolean = false)
+
+/** 面板里的一组筛选（genre 体裁 / gender 受众 / sort 排序）。 */
+data class UpcomingSelectorRow(val key: String, val label: String, val options: List<UpcomingOption>)
+
+/** 新剧预约列表里的一部剧：日历剧卡 + 期待值/预计上线文案。 */
+data class UpcomingItem(
+    val show: CalendarItem,
+    val anticipation: String = "",
+    val expectedRelease: String = "",
+)
+
+/** 新剧预约一页。 */
+data class UpcomingPage(
+    val items: List<UpcomingItem> = emptyList(),
+    val nextOffset: Int = 0,
+    val sessionId: String = "",
+    val hasMore: Boolean = false,
+)
+
 /**
  * 账号云端缓存的磁盘快照：收藏/历史/预约列表 + 三个计数。
  * 冷启动先读它上屏（账号页秒显），网络拉取回来后再覆盖刷新；与本机 library 完全隔离。

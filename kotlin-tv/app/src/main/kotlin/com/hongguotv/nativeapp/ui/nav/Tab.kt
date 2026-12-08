@@ -6,6 +6,7 @@ enum class Tab(val label: String, val inTopBar: Boolean = true) {
     HOME("首页"),
     THEATER("剧场"),
     RANK("排行榜"),
+    NEW_DRAMA("新剧"),
     LIBRARY("追剧"),
     SETTINGS("设置"),
     // 账号不再占一个导航位：入口统一收到顶栏右侧的头像胶囊，避免两个入口指向同一页。

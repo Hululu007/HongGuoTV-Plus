@@ -15,6 +15,7 @@ import com.hongguotv.core.Detail
 import com.hongguotv.core.DramaBadge
 import com.hongguotv.core.ImageUrls
 import com.hongguotv.core.JsContentGateway
+import com.hongguotv.core.NewSeriesGender
 import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RankKind
 import com.hongguotv.core.SeasonEntry
@@ -191,6 +192,15 @@ class HongguoJsContent(
         )
     }
 
+    override fun newSeriesPage(gender: NewSeriesGender, page: Int): CatalogPage {
+        // 脚本按 gender+page 内部缓存，Java 这层再兜一层，命中连 runtime 都不建。
+        val data = callCached("newSeries", NEW_SERIES_TTL_MS, gender.jsValue, page)
+        return CatalogPage(
+            items = data.optJSONArray("items").mapDramas(),
+            hasMore = data.optBoolean("hasMore"),
+        )
+    }
+
     override fun danmakuWindow(seriesId: String, vid: String, durationMs: Long, startMs: Long): DanmakuWindow {
         val data = call("danmaku", seriesId, vid, startMs.toInt(), durationMs.toInt())
         return danmakuWindowOf(data, startMs)
@@ -293,6 +303,8 @@ class HongguoJsContent(
         private const val BOARDS_TTL_MS = 10 * 60 * 1000L
         /** 榜单分页：脚本内已有 60s KV 缓存，这层主要省掉「新建 runtime + 求值整份 main.js」的固定开销。 */
         private const val RANK_PAGE_TTL_MS = 3 * 60 * 1000L
+        /** 新剧推荐：上新列表几分钟内稳定，翻回上一页直接复用。 */
+        private const val NEW_SERIES_TTL_MS = 3 * 60 * 1000L
         /** 搜索结果 60 秒内复用，重复提交同一个关键词不再等一次完整请求。 */
         private const val SEARCH_TTL_MS = 60 * 1000L
 
@@ -375,9 +387,25 @@ class HongguoJsContent(
                 val series = dramaToSeries(drama) ?: continue
                 val parsed = seasonNumber(series.title).takeIf { it != Int.MAX_VALUE }
                 val number = row.optInt("number", 0).takeIf { it > 0 } ?: parsed ?: (index + 1)
-                out.add(SeasonEntry(series = series, number = number))
+                // 待上线季：脚本把 upcoming/reservationId/status 挂在 drama 和 row 两处，
+                // 优先读 drama（toDrama 已透出），row 作兼容兜底。
+                val upcoming = drama.optBoolean("upcoming") || row.optBoolean("upcoming")
+                val reservationId = drama.optString("reservationId").ifBlank { row.optString("reservationId") }
+                val status = drama.optString("status").ifBlank { row.optString("status") }
+                out.add(SeasonEntry(
+                    series = series, number = number,
+                    upcoming = upcoming, reservationId = reservationId, status = status,
+                ))
             }
-            return out.distinctBy { it.series.id }.sortedBy { it.number }
+            val sorted = out.distinctBy { it.series.id }.sortedBy { it.number }
+            // 预约季是系列的终点：官方不会在「未上线」的季之后再排一季「已上线」内容，
+            // 那是时间倒挂。single_col_same_ip_series 偶尔混入「同名传」（同名不同剧、
+            // 已上线、季号更大），它恰好排在预约季之后，正是这种倒挂。以最后一个预约季
+            // 为界截断其后所有条目，精准剔除同名传，又不误伤连续多季都待上线的情况。
+            val lastUpcoming = sorted.indexOfLast { it.upcoming }
+            return if (lastUpcoming >= 0 && lastUpcoming < sorted.lastIndex) {
+                sorted.take(lastUpcoming + 1)
+            } else sorted
         }
 
         /** drama 数组 → Series 列表；[accept] 在映射前按官方字段过滤（如搜索类型）。 */        internal fun JSONArray?.mapDramas(

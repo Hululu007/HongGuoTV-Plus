@@ -161,8 +161,18 @@ data class SeriesSocial(val rating: Double = 0.0, val ratingCount: String = "", 
  * 系列剧的一条：官方多季接口给出的季序号 + 该季剧集。
  * 标题里的「第二季」常带着完整剧名，列表里统一显示 [label]。
  */
-data class SeasonEntry(val series: Series, val number: Int) {
+data class SeasonEntry(
+    val series: Series,
+    val number: Int,
+    /** 待上线季：无分集、不可播放，但带官方 item_id，可发起预约。 */
+    val upcoming: Boolean = false,
+    /** 预约凭证（官方 subscribe_item.item_id）；仅待上线季有效，空表示不可预约。 */
+    val reservationId: String = "",
+    /** 官方状态文案（如「待上线」「暂不可播放」）。 */
+    val status: String = "",
+) {
     val label: String get() = seasonLabel(number)
+    val reservable: Boolean get() = upcoming && reservationId.isNotBlank()
 }
 data class Detail(val series: Series, val episodes: List<String>, val related: List<Series> = emptyList(), val sameName: List<Series> = emptyList(), val social: SeriesSocial = SeriesSocial(), val actors: List<Actor> = emptyList()) {
     /** Same-name entries with a finite season number beyond the current one (untitled season counts as 1). */

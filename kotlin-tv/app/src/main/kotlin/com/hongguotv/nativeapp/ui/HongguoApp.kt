@@ -55,6 +55,7 @@ import com.hongguotv.nativeapp.ui.screens.CollectionScreen
 import com.hongguotv.nativeapp.ui.screens.DetailScreen
 import com.hongguotv.nativeapp.ui.screens.HomeScreen
 import com.hongguotv.nativeapp.ui.screens.LibraryScreen
+import com.hongguotv.nativeapp.ui.screens.NewDramaScreen
 import com.hongguotv.nativeapp.ui.screens.LibraryTab
 import com.hongguotv.nativeapp.ui.screens.PlayerScreen
 import com.hongguotv.nativeapp.ui.screens.RankingScreen
@@ -196,6 +197,7 @@ fun HongguoApp(vm: AppViewModel) {
     val homeEntry = remember { FocusRequester() }
     val theaterEntry = remember { FocusRequester() }
     val rankEntry = remember { FocusRequester() }
+    val newDramaEntry = remember { FocusRequester() }
     val libraryEntry = remember { FocusRequester() }
     val settingsEntry = remember { FocusRequester() }
     val accountEntry = remember { FocusRequester() }
@@ -203,6 +205,7 @@ fun HongguoApp(vm: AppViewModel) {
         Tab.HOME -> homeEntry
         Tab.THEATER -> theaterEntry
         Tab.RANK -> rankEntry
+        Tab.NEW_DRAMA -> newDramaEntry
         Tab.LIBRARY -> libraryEntry
         Tab.SETTINGS -> settingsEntry
         Tab.ACCOUNT -> accountEntry
@@ -227,6 +230,8 @@ fun HongguoApp(vm: AppViewModel) {
             (state.theater.error != null && !state.theater.loading)
         Tab.RANK -> state.ranking.items.isNotEmpty() ||
             (state.ranking.error != null && !state.ranking.loading)
+        // 新剧页始终有「新剧推荐 / 上新日历」两个子标签签，entryFocus 挂第一个子标签。
+        Tab.NEW_DRAMA -> true
         // 追剧页即使历史/收藏为空，也始终显示「观看历史 / 我的收藏」标签，
         // entryFocus 就挂在「观看历史」标签上，不应依赖列表数据量。
         Tab.LIBRARY -> true
@@ -559,10 +564,17 @@ fun HongguoApp(vm: AppViewModel) {
                         onSearch = { vm.openSearch(); route = Route.Search },
                         onCollection = { kind -> route = Route.Collection(kind) },
                         onActorRank = { route = Route.ActorRank },
+                        // 上新日历统一收进「新剧」Tab 的子标签：切过去并强制刷新预约状态。
+                        onCalendar = {
+                            vm.setNewDramaSubTab(2)
+                            tab = Tab.NEW_DRAMA
+                            vm.loadCalendar(force = true)
+                        },
                         onApiStatus = { showApiStatus = true },
                         homeEntry = homeEntry,
                         theaterEntry = theaterEntry,
                         rankEntry = rankEntry,
+                        newDramaEntry = newDramaEntry,
                         libraryEntry = libraryEntry,
                         settingsEntry = settingsEntry,
                         accountEntry = accountEntry,
@@ -652,6 +664,7 @@ fun HongguoApp(vm: AppViewModel) {
                         vm.openDetail(series)
                         route = Route.Detail(series.id, series)
                     },
+                    onReserve = { entry -> vm.reserveSeries(entry.series, entry.reservationId, entry.label) },
                     onActor = vm::openActor,
                     onActorClose = vm::closeActor,
                     onActorDetail = { series ->
@@ -784,6 +797,9 @@ private fun PlayerRoute(
     val effectiveCandidates = if (route.startupCandidates.isNotEmpty()) {
         filledCandidates.ifEmpty { route.startupCandidates }
     } else route.startupCandidates
+    // 放映刷剧模式：未播完整集不写接着看/历史，切剧按历史进度续播。
+    // 锁定进入时的判断，切栏目/翻页时候选池瞬时为空也不改模式（与 PlayerScreen 一致）。
+    val startupMode = remember(route.series.id) { route.startupCandidates.isNotEmpty() }
     val session = remember(route.series.id) {
         PlayerSession(
             context = vm.getApplication(),
@@ -796,6 +812,7 @@ private fun PlayerRoute(
             initialEpisodes = route.episodes,
             initialIndex = route.episodeIndex,
             initialPositionMs = route.positionMs,
+            startupMode = startupMode,
         )
     }
     androidx.compose.runtime.DisposableEffect(session) {
@@ -862,6 +879,10 @@ private fun PlayerRoute(
         onEpisodeAdvanced = { vm.onEpisodeEnded() },
         // 进入推荐放映时开 VIP 预留位：取流优先于后台预热，切剧不再排在十几条预热后面。
         onStartupReserve = { active -> vm.setStartupGateReserve(active) },
+        // 跨季连播到头、下一季待上线：一键预约（走与详情页/日历同一条预约链路）。
+        onReserveNextSeason = { series, reservationId, season ->
+            vm.reserveSeries(series, reservationId, season)
+        },
     )
 }
 
@@ -879,10 +900,13 @@ private fun MainTabContent(
     onCollection: (CollectionKind) -> Unit,
     /** 排行榜页的「演员榜」入口：换的是对象（人）而不是榜单口径，所以走独立路由。 */
     onActorRank: () -> Unit,
+    /** 追剧页「我的预约」里的上新日历入口。 */
+    onCalendar: () -> Unit,
     onApiStatus: () -> Unit = {},
     homeEntry: FocusRequester? = null,
     theaterEntry: FocusRequester? = null,
     rankEntry: FocusRequester? = null,
+    newDramaEntry: FocusRequester? = null,
     libraryEntry: FocusRequester? = null,
     settingsEntry: FocusRequester? = null,
     accountEntry: FocusRequester? = null,
@@ -902,6 +926,11 @@ private fun MainTabContent(
             Tab.THEATER -> if (state.theater.items.isEmpty() && !state.theater.loading) vm.loadTheater(state.theater.type)
             Tab.RANK -> if (state.ranking.items.isEmpty() && !state.ranking.loading)
                 vm.loadRanking(state.ranking.board, state.ranking.kind)
+            Tab.NEW_DRAMA -> {
+                if (state.newDrama.items.isEmpty() && !state.newDrama.loading) vm.loadNewSeries()
+                // 新剧预约面板只拉一次（VM 内按 rows 非空去重）。
+                vm.loadUpcomingPanel()
+            }
             Tab.LIBRARY -> {
                 vm.refreshLibraryState()
                 // 预约纳入数据隔离：进入追剧页按需拉取（未登录 / 云同步关闭时内部自动跳过）。
@@ -968,6 +997,41 @@ private fun MainTabContent(
             returnToTopTick = contentReturnTick,
         )
 
+        Tab.NEW_DRAMA -> NewDramaScreen(
+            state = state,
+            entryFocus = newDramaEntry,
+            upFocus = upFocus,
+            onSubTab = vm::setNewDramaSubTab,
+            onGender = vm::setNewSeriesGender,
+            onDetail = onDetail,
+            onLoadMore = vm::loadMoreNewSeries,
+            onRetry = { vm.loadNewSeries(reset = true) },
+            onSelectDate = { date -> vm.loadCalendar(date, force = true) },
+            onOpenCalendarItem = { item -> onDetail(item.series) },
+            onReserve = { item ->
+                if (item.reservationId.isNotBlank()) {
+                    vm.reserveSeries(item.series, item.reservationId)
+                } else {
+                    vm.toast("这部剧暂不支持预约")
+                }
+            },
+            onLoadMoreCalendar = vm::loadMoreCalendar,
+            onGoLogin = { onTab(Tab.ACCOUNT) },
+            onCalendarContentType = vm::setCalendarContentType,
+            // 新剧预约（发现）
+            onSelectUpcoming = { key, id -> vm.selectUpcoming(key, id) },
+            onLoadUpcoming = { vm.loadUpcoming() },
+            onLoadMoreUpcoming = vm::loadMoreUpcoming,
+            onOpenUpcomingItem = { item -> onDetail(item.show.series) },
+            onReserveUpcoming = { item ->
+                if (item.show.reservationId.isNotBlank()) {
+                    vm.reserveSeries(item.show.series, item.show.reservationId)
+                } else {
+                    vm.toast("这部剧暂不支持预约")
+                }
+            },
+        )
+
         Tab.LIBRARY -> LibraryScreen(
             state = state.library,
             onDetail = onDetail,
@@ -977,6 +1041,7 @@ private fun MainTabContent(
             onToggleFavorite = { vm.toggleFavorite(it) },
             onRemoveReservation = vm::removeReservation,
             onGoTheater = { onTab(Tab.THEATER) },
+            onGoCalendar = onCalendar,
             version = state.library.version,
             initialTab = libraryTarget,
             onInitialTabConsumed = { libraryTarget = null },

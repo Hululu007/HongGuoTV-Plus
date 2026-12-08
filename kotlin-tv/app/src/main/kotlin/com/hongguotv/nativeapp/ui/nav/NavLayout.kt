@@ -32,11 +32,33 @@ data class NavLayout(
     val shortcuts: List<NavEntry.Shortcut> = emptyList(),
 ) {
     companion object {
-        val BUILTIN_KEYS: List<String> = listOf("HOME", "THEATER", "RANK", "LIBRARY", "SETTINGS")
+        val BUILTIN_KEYS: List<String> = listOf("HOME", "THEATER", "RANK", "NEW_DRAMA", "LIBRARY", "SETTINGS")
         val DEFAULT_ORDER: List<String> = BUILTIN_KEYS
         /** 首页是启动落地页、设置是返回入口；两者恒定可见，隐藏会让启动页顶栏锚点悬空。 */
         val LOCKED_KEYS: Set<String> = setOf("HOME", "SETTINGS")
         const val MAX_SHORTCUTS: Int = 5
+
+        /**
+         * 老用户 prefs 里的顺序可能缺少后来新增的内置页（如「新剧」）。
+         * 缺哪个就按 [BUILTIN_KEYS] 的相对位置补进去，不动用户已有顺序；
+         * 已含全部内置页时原样返回。
+         */
+        fun normalizeOrder(saved: List<String>): List<String> {
+            val present = saved.toSet()
+            val missing = BUILTIN_KEYS.filter { it !in present }
+            if (missing.isEmpty()) return saved
+            val result = saved.toMutableList()
+            for (key in missing) {
+                val anchorIndex = BUILTIN_KEYS.indexOf(key) - 1
+                var insertAt = result.size
+                for (i in anchorIndex downTo 0) {
+                    val pos = result.indexOf(BUILTIN_KEYS[i])
+                    if (pos >= 0) { insertAt = pos + 1; break }
+                }
+                result.add(insertAt, key)
+            }
+            return result
+        }
     }
 
     /** 顶栏实际渲染的项：按 order 排列，剔除隐藏项与停用的直达项。首页与设置永不隐藏。 */
@@ -68,7 +90,7 @@ class NavLayoutStore(context: Context) {
         val raw = prefs.getString("layout", null) ?: return NavLayout()
         return runCatching {
             val o = JSONObject(raw)
-            val order = strings(o.optJSONArray("order")).ifEmpty { NavLayout.DEFAULT_ORDER }
+            val order = NavLayout.normalizeOrder(strings(o.optJSONArray("order")).ifEmpty { NavLayout.DEFAULT_ORDER })
             val hidden = strings(o.optJSONArray("hidden")).toSet()
             val shortcuts = o.optJSONArray("shortcuts")?.let { arr ->
                 (0 until arr.length()).mapNotNull { i ->

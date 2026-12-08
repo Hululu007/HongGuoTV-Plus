@@ -74,6 +74,8 @@ fun LibraryScreen(
     onToggleFavorite: (Series) -> Unit,
     onRemoveReservation: (Series) -> Unit,
     onGoTheater: () -> Unit,
+    /** 从「我的预约」分区进入上新日历。 */
+    onGoCalendar: () -> Unit = {},
     version: Int,
     modifier: Modifier = Modifier,
     /** 从账号中心跳进来时指定的分区；消费后由外部清空，避免下次进入被旧值劫持。 */
@@ -275,16 +277,23 @@ fun LibraryScreen(
                                     onClick = { favoriteFilter = index }, accent = Gold.Core,
                                 )
                             }
-                            LibraryTab.RESERVATIONS -> ReservationFilter.entries.forEachIndexed { index, f ->
-                                // 已上线 / 未上线 chip 带数量，如「已上线 · 18」「未上线 · 3」。
-                                val chipText = when (f) {
-                                    ReservationFilter.ALL -> f.label
-                                    ReservationFilter.ONLINE -> "${f.label} · $onlineCount"
-                                    ReservationFilter.UPCOMING -> "${f.label} · $upcomingCount"
+                            LibraryTab.RESERVATIONS -> {
+                                ReservationFilter.entries.forEachIndexed { index, f ->
+                                    // 已上线 / 未上线 chip 带数量，如「已上线 · 18」「未上线 · 3」。
+                                    val chipText = when (f) {
+                                        ReservationFilter.ALL -> f.label
+                                        ReservationFilter.ONLINE -> "${f.label} · $onlineCount"
+                                        ReservationFilter.UPCOMING -> "${f.label} · $upcomingCount"
+                                    }
+                                    SelectChip(
+                                        text = chipText, selected = reservationFilter == index,
+                                        onClick = { reservationFilter = index }, accent = Gold.Core,
+                                    )
                                 }
+                                // 上新日历入口：登录后可查看按日期的上新/待上线剧并直接预约。
                                 SelectChip(
-                                    text = chipText, selected = reservationFilter == index,
-                                    onClick = { reservationFilter = index }, accent = Gold.Core,
+                                    text = "上新日历 ›", selected = false,
+                                    onClick = onGoCalendar, accent = Rouge.Core,
                                 )
                             }
                         }

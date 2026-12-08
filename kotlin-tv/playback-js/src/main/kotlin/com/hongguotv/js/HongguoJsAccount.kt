@@ -6,6 +6,13 @@ import com.hongguotv.core.CloudFavorite
 import com.hongguotv.core.CloudProfile
 import com.hongguotv.core.CloudProgress
 import com.hongguotv.core.CloudReservation
+import com.hongguotv.core.CalendarDay
+import com.hongguotv.core.CalendarItem
+import com.hongguotv.core.CalendarPage
+import com.hongguotv.core.UpcomingItem
+import com.hongguotv.core.UpcomingOption
+import com.hongguotv.core.UpcomingPage
+import com.hongguotv.core.UpcomingSelectorRow
 import com.hongguotv.core.Creator
 import com.hongguotv.core.CreatorProfile
 import com.hongguotv.core.CreatorWorksPage
@@ -197,6 +204,129 @@ class HongguoJsAccount(
             .put("id", itemId)
             .put("opType", if (work.upcoming) 1 else 2)
         call("reserveUpdate", payload, credentials)
+    }
+
+    override fun calendar(
+        credentials: AccountCredentials,
+        date: String,
+        offset: Int,
+        subscribeOffset: Int,
+        sessionId: String,
+        gender: Int,
+    ): CalendarPage {
+        val data = call(
+            "calendar",
+            JSONObject()
+                .put("date", date)
+                .put("offset", offset)
+                .put("subscribeOffset", subscribeOffset)
+                .put("sessionId", sessionId)
+                .put("gender", gender),
+            credentials,
+        )
+        val days = ArrayList<CalendarDay>()
+        data.optJSONArray("dates")?.let { rows ->
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                val d = row.optString("date")
+                if (d.isBlank()) continue
+                days += CalendarDay(d, row.optString("label").ifBlank { d })
+            }
+        }
+        val items = ArrayList<CalendarItem>()
+        data.optJSONArray("items")?.let { rows ->
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                val series = row.toSeries() ?: continue
+                items += CalendarItem(
+                    series = series,
+                    online = row.optBoolean("online"),
+                    publishAt = row.optLong("publishAt"),
+                    reservationId = row.optString("reservationId"),
+                    subscribed = row.optBoolean("subscribed"),
+                    note = row.optString("note"),
+                    contentType = row.optInt("contentType"),
+                )
+            }
+        }
+        return CalendarPage(
+            days = days,
+            items = items.distinctBy { it.series.id },
+            nextOffset = data.optInt("nextOffset"),
+            subscribeOffset = data.optInt("subscribeOffset"),
+            sessionId = data.optString("sessionId"),
+            hasMore = data.optBoolean("hasMore"),
+        )
+    }
+
+    override fun upcomingPanel(credentials: AccountCredentials): List<UpcomingSelectorRow> {
+        val data = call("upcomingPanel", JSONObject(), credentials)
+        val rows = ArrayList<UpcomingSelectorRow>()
+        data.optJSONArray("rows")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val row = arr.optJSONObject(i) ?: continue
+                val key = row.optString("key").ifBlank { continue }
+                val options = ArrayList<UpcomingOption>()
+                row.optJSONArray("options")?.let { opts ->
+                    for (j in 0 until opts.length()) {
+                        val opt = opts.optJSONObject(j) ?: continue
+                        val id = opt.optString("id")
+                        // 空 id 的「全部」选项要保留；但整行没选项则跳过。
+                        options += UpcomingOption(
+                            id = id,
+                            label = opt.optString("label").ifBlank { id.ifBlank { "全部" } },
+                            selected = opt.optBoolean("selected"),
+                        )
+                    }
+                }
+                if (options.isNotEmpty()) {
+                    rows += UpcomingSelectorRow(key, row.optString("label").ifBlank { key }, options)
+                }
+            }
+        }
+        return rows
+    }
+
+    override fun upcoming(
+        credentials: AccountCredentials,
+        selected: Map<String, String>,
+        offset: Int,
+        sessionId: String,
+    ): UpcomingPage {
+        // 只传非空选择；空 id 表示「全部」（不进 select_items，等价于官方空数组）。
+        val selectItems = JSONObject()
+        selected.forEach { (key, id) -> if (id.isNotBlank()) selectItems.put(key, org.json.JSONArray().put(id)) }
+        val payload = JSONObject()
+            .put("offset", offset)
+            .put("sessionId", sessionId)
+        if (selectItems.length() > 0) payload.put("selectItems", selectItems)
+        val data = call("upcoming", payload, credentials)
+        val items = ArrayList<UpcomingItem>()
+        data.optJSONArray("items")?.let { rows ->
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                val series = row.toSeries() ?: continue
+                items += UpcomingItem(
+                    show = CalendarItem(
+                        series = series,
+                        online = row.optBoolean("online"),
+                        publishAt = row.optLong("publishAt"),
+                        reservationId = row.optString("reservationId"),
+                        subscribed = row.optBoolean("subscribed"),
+                        note = row.optString("anticipation"),
+                        contentType = row.optInt("contentType"),
+                    ),
+                    anticipation = row.optString("anticipation"),
+                    expectedRelease = row.optString("expectedRelease"),
+                )
+            }
+        }
+        return UpcomingPage(
+            items = items.distinctBy { it.show.series.id },
+            nextOffset = data.optInt("nextOffset"),
+            sessionId = data.optString("sessionId"),
+            hasMore = data.optBoolean("hasMore"),
+        )
     }
 
     // ---- 详情页社交数据（匿名设备签名，未登录可读） ----

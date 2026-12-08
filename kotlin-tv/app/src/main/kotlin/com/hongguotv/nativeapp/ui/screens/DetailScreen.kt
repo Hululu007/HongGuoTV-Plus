@@ -109,6 +109,8 @@ fun DetailScreen(
     onNextEpisode: (Int) -> Unit,
     onFavorite: () -> Unit,
     onSeries: (Series) -> Unit,
+    /** 点待上线季的「预约」：传整个季条目（含 reservationId），由外层提交预约。 */
+    onReserve: (SeasonEntry) -> Unit = {},
     /** 点演员卡打开其档案弹窗；没有作品 ID 的演员也会弹窗，只是作品区显示「暂无作品」。 */
     onActor: (Actor) -> Unit,
     onExpandSynopsis: () -> Unit,
@@ -168,6 +170,7 @@ fun DetailScreen(
                 onPlay = onPlay,
                 onFavorite = onFavorite,
                 onSeries = onSeries,
+                onReserve = onReserve,
                 onActor = onActor,
                 actorSheetOpen = actor.actor != null,
                 onExpandSynopsis = onExpandSynopsis,
@@ -219,6 +222,7 @@ private fun DetailContent(
     onPlay: (Int, Long) -> Unit,
     onFavorite: () -> Unit,
     onSeries: (Series) -> Unit,
+    onReserve: (SeasonEntry) -> Unit,
     onActor: (Actor) -> Unit,
     /** 演员弹窗是否正开着；关掉时把焦点还给刚才点的头像。 */
     actorSheetOpen: Boolean,
@@ -272,6 +276,13 @@ private fun DetailContent(
     val shown = if (episodesExpanded == 1) episodes.size else minOf(episodes.size, 24)
     val currentSeason = state.seasons.firstOrNull { it.series.id == series.id }
 
+    // 预告片 / 未上线剧：官方详情只给出 1 个 vid，且该 vid 与剧 ID 相同（因为还没有真正的分集）。
+    // 这类内容的 vid 走取流链会拿到空播放响应，点进去只会黑屏报错。识别出来后从详情页拦截，
+    // 不让用户踩坑。正常剧的集 vid 与剧 ID 不同，且不止一集，不会被误判。
+    val isTrailer = episodes.size == 1 && episodes[0] == series.id
+    // 预告片时把播放入口整体拦成空操作：主按钮与选集格子的点击都不再进入播放器。
+    val guardedOnPlay: (Int, Long) -> Unit = if (isTrailer) { _, _ -> } else onPlay
+
     LazyColumn(
         Modifier.fillMaxSize().focusGroup().focusRestorer(),
         contentPadding = PaddingValues(bottom = d(64)),
@@ -284,7 +295,8 @@ private fun DetailContent(
                 backFocus = backFocus,
                 playFocus = playFocus,
                 onBack = onBack,
-                onPlay = onPlay,
+                onPlay = guardedOnPlay,
+                isTrailer = isTrailer,
                 onFavorite = onFavorite,
                 onExpandSynopsis = onExpandSynopsis,
                 showBack = showBack,
@@ -322,8 +334,9 @@ private fun DetailContent(
                     seasonFoci = seasonFoci,
                     toggleFocus = episodeToggleFocus,
                     onToggleExpand = { episodesExpanded = if (episodesExpanded == 1) 0 else 1 },
-                    onPlay = onPlay,
+                    onPlay = guardedOnPlay,
                     onSeason = onSeries,
+                    onReserve = onReserve,
                 )
             }
         }
@@ -343,6 +356,8 @@ private fun DetailHero(
     playFocus: FocusRequester,
     onBack: () -> Unit,
     onPlay: (Int, Long) -> Unit,
+    /** 预告片 / 未上线剧：播放入口禁用并给出明确文案。 */
+    isTrailer: Boolean,
     onFavorite: () -> Unit,
     onExpandSynopsis: () -> Unit,
     showBack: Boolean = true,
@@ -486,13 +501,17 @@ private fun DetailHero(
                 Spacer(Modifier.height(d(16)))
                 Row(horizontalArrangement = Arrangement.spacedBy(d(12))) {
                     TvButton(
-                        text = if (state.resumeProgress != null) "继续第 ${state.resumeIndex + 1} 集" else "播放第 1 集",
+                        text = if (isTrailer) "预告片 · 暂不可播"
+                               else if (state.resumeProgress != null) "继续第 ${state.resumeIndex + 1} 集"
+                               else "播放第 1 集",
                         onClick = { onPlay(state.resumeIndex, state.resumePosition) },
-                        icon = Icons.Rounded.PlayArrow,
-                        tone = ButtonTone.Primary,
+                        icon = if (isTrailer) null else Icons.Rounded.PlayArrow,
+                        tone = if (isTrailer) ButtonTone.Ghost else ButtonTone.Primary,
+                        // 保持可聚焦（guardedOnPlay 已把点击改成空操作）：TV 入场焦点要能落在它上面，
+                        // 用 enabled=false 会让它失去焦点能力，导致进入详情页光标悬空。
                         focusRequester = playFocus,
                         upFocus = backFocus.takeIf { showBack },
-                        heroEmphasis = true,
+                        heroEmphasis = !isTrailer,
                     )
                     TvButton(
                         text = if (state.favorite) "已收藏" else "加入收藏",
@@ -655,6 +674,7 @@ private fun EpisodeSection(
     onToggleExpand: () -> Unit,
     onPlay: (Int, Long) -> Unit,
     onSeason: (Series) -> Unit,
+    onReserve: (SeasonEntry) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     // 展开标签存在时才建立焦点链；剧集 ≤24 时没有展开按钮，不能把 focus 指向悬空 requester。
@@ -669,6 +689,7 @@ private fun EpisodeSection(
                 currentId = currentId,
                 foci = seasonFoci,
                 onSelect = onSeason,
+                onReserve = onReserve,
                 currentDownFocus = toggleFocus.takeIf { hasToggle },
             )
             Spacer(Modifier.height(d(18)))
@@ -748,6 +769,8 @@ private fun SeasonStrip(
     currentId: String,
     foci: Map<String, FocusRequester>,
     onSelect: (Series) -> Unit,
+    /** 待上线季点击发起预约（ SeasonEntry.reservable 为真时走这条）。 */
+    onReserve: (SeasonEntry) -> Unit,
     /** 当前季签按「下」要落到的目标（展开标签）；多季且有展开按钮时才传。 */
     currentDownFocus: FocusRequester? = null,
 ) {
@@ -763,7 +786,12 @@ private fun SeasonStrip(
                 current = entry.series.id == currentId,
                 focusRequester = foci[entry.series.id],
                 downFocus = if (entry.series.id == currentId) currentDownFocus else null,
-                onClick = { if (entry.series.id != currentId) onSelect(entry.series) },
+                onClick = {
+                    when {
+                        entry.reservable -> onReserve(entry)
+                        entry.series.id != currentId -> onSelect(entry.series)
+                    }
+                },
             )
         }
     }
@@ -787,6 +815,8 @@ private fun SeasonChip(
             .background(
                 when {
                     current -> Brush.horizontalGradient(listOf(Rouge.Bright, Rouge.Deep))
+                    // 待上线季用暖色底 + 虚线感描边，和可播季一眼区分。
+                    entry.upcoming -> SolidColor(if (focused) Color(0x4DFFB300) else Color(0x22FFB300))
                     focused -> SolidColor(Color(0x2EFFFFFF))
                     else -> SolidColor(Color(0x12FFFFFF))
                 },
@@ -796,6 +826,7 @@ private fun SeasonChip(
                 when {
                     focused -> Rouge.Bright
                     current -> Color.Transparent
+                    entry.upcoming -> Color(0x80FFB300)
                     else -> Color(0x1FFFFFFF)
                 },
                 RoundedCornerShape(d(999)),
@@ -809,10 +840,14 @@ private fun SeasonChip(
             Spacer(Modifier.width(d(8)))
         }
         Text(
-            entry.label,
+            if (entry.upcoming) "${entry.label} · 预约" else entry.label,
             style = MaterialTheme.typography.labelLarge,
-            color = if (current || focused) Paper.Pure else Paper.Secondary,
-            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+            color = when {
+                current || focused -> Paper.Pure
+                entry.upcoming -> Color(0xFFFFB300)
+                else -> Paper.Secondary
+            },
+            fontWeight = if (current || entry.upcoming) FontWeight.SemiBold else FontWeight.Normal,
         )
     }
 }
