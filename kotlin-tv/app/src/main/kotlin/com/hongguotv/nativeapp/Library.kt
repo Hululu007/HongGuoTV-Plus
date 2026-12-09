@@ -235,14 +235,16 @@ class Library(context: Context) {
     fun removeHistory(id: String) { state().removeHistory(id); persist("progress", "watched"); removeEpisodeProgress(id) }
     fun clearHistory() { state().clearHistory(); persist("progress", "watched"); clearEpisodeProgress() }
 
-    /** 云同步合并后一次性写回，避免逐条上传/下载造成 N 次磁盘提交。 */
-    fun replaceFavoritesMerged(rows: List<Series>) {
-        state().replaceFavorites(rows)
+    /** 云同步合并后一次性写回，避免逐条上传/下载造成 N 次磁盘提交。返回是否真的写了盘。 */
+    fun replaceFavoritesMerged(rows: List<Series>): Boolean {
+        if (!state().replaceFavorites(rows)) return false
         persist("favorites", "favoriteUpdates", "favoriteGroups")
+        return true
     }
-    fun replaceHistoryMerged(rows: List<BackupProgress>) {
-        state().replaceHistory(rows)
+    fun replaceHistoryMerged(rows: List<BackupProgress>): Boolean {
+        if (!state().replaceHistory(rows)) return false
         persist("progress", "watched")
+        return true
     }
 
     fun observeFavorite(id: String, count: Int, now: Long, acknowledge: Boolean = false, newSeason: Series? = null) {

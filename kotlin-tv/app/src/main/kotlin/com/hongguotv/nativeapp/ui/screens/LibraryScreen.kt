@@ -144,9 +144,11 @@ fun LibraryScreen(
         selectedIds = emptySet()
     }
     // 二级筛选状态：每个分区独立记住，切走再回来不用重选。
-    var historyFilter by remember(version) { mutableIntStateOf(HistoryFilter.entries.indexOf(HistoryFilter.ALL)) }
-    var favoriteFilter by remember(version) { mutableIntStateOf(FavoriteFilter.entries.indexOf(FavoriteFilter.ALL)) }
-    var reservationFilter by remember(version) { mutableIntStateOf(ReservationFilter.entries.indexOf(ReservationFilter.ALL)) }
+    // 不能跟数据 version 绑定——与分区同理：云同步在页内自动回流时 version 会 +1，
+    // 若用 remember(version)，用户选好的「未看完 / 漫剧」会被悄悄重置回「全部」。
+    var historyFilter by remember { mutableIntStateOf(HistoryFilter.entries.indexOf(HistoryFilter.ALL)) }
+    var favoriteFilter by remember { mutableIntStateOf(FavoriteFilter.entries.indexOf(FavoriteFilter.ALL)) }
+    var reservationFilter by remember { mutableIntStateOf(ReservationFilter.entries.indexOf(ReservationFilter.ALL)) }
 
     // 按分区 + 筛选得到最终列表。
     val shownHistory = when (HistoryFilter.entries[historyFilter.coerceIn(0, HistoryFilter.entries.lastIndex)]) {

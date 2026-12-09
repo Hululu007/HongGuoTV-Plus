@@ -90,21 +90,56 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
     }
     fun clearHistory() { historyRows = emptyList(); progressById.clear(); watchedIds = emptySet() }
 
-    /** 云同步合并后一次性写回收藏全集：重建 id 索引与关联的分组/更新元数据。 */
-    fun replaceFavorites(rows: List<Series>) {
-        favoriteRows = rows.distinctBy { it.id }.take(500)
+    /**
+     * 判重签名：只取「身份 + 列表展示必需」的字段。
+     *
+     * 不能直接用 Series 相等性判重——[Series] 里带着 heat（热度文本）、rank、description、
+     * badgeInfo 等运营字段，云端每轮返回的热度计数都会变，对象永远不等，
+     * 幂等就形同虚设（每 60 秒照写一次盘）。封面换图会改变签名，正常落盘。
+     */
+    private fun seriesSig(s: Series): String = s.id + '\u0001' + s.title + '\u0001' + s.cover
+
+    /**
+     * 云同步合并后一次性写回收藏全集：重建 id 索引与关联的分组/更新元数据。
+     *
+     * 返回是否真的有变化——自动轮询每分钟跑一次，若无变化必须跳过写盘，
+     * 否则会在电视盒子的 eMMC 上无谓地反复落盘（并且触发无意义的 UI 刷新）。
+     */
+    fun replaceFavorites(rows: List<Series>): Boolean {
+        val next = rows.distinctBy { it.id }.take(500)
+        if (next.size == favoriteRows.size &&
+            next.indices.all { seriesSig(next[it]) == seriesSig(favoriteRows[it]) }
+        ) return false
+        favoriteRows = next
         favoriteIds = favoriteRows.map { it.id }.toSet()
         updateRows = updateRows.filterKeys { it in favoriteIds }
         updateCount = updateRows.values.count { it.added > 0 }
         groupById = groupById.filterKeys { it in favoriteIds }
+        return true
     }
 
-    /** 云同步合并后一次性写回历史全集：按时间排序并重建进度索引。 */
-    fun replaceHistory(rows: List<BackupProgress>) {
-        historyRows = rows.sortedByDescending { it.updatedAt }.distinctBy { it.series.id }.take(200)
+    /**
+     * 云同步合并后一次性写回历史全集：按时间排序并重建进度索引。
+     * 同上，无变化返回 false，调用方据此跳过落盘。
+     *
+     * 签名含进度字段：播放位置/集数变了必须落盘，但热度等运营字段不参与。
+     */
+    fun replaceHistory(rows: List<BackupProgress>): Boolean {
+        val next = rows.sortedByDescending { it.updatedAt }.distinctBy { it.series.id }.take(200)
+        val same = next.size == historyRows.size && next.indices.all { i ->
+            val a = next[i]
+            val b = historyRows[i]
+            seriesSig(a.series) == seriesSig(b.series) &&
+                a.episodeId == b.episodeId && a.episodeIndex == b.episodeIndex &&
+                a.position == b.position && a.duration == b.duration &&
+                a.completed == b.completed && a.updatedAt == b.updatedAt
+        }
+        if (same) return false
+        historyRows = next
         progressById.clear()
         historyRows.forEach { progressById[it.series.id] = it }
         watchedIds = watchedIds.intersect(historyRows.map { it.series.id }.toSet())
+        return true
     }
 
     fun observeFavorite(id: String, count: Int, now: Long, acknowledge: Boolean, newSeason: Series? = null): Boolean {

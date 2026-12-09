@@ -126,6 +126,10 @@ fun HongguoApp(vm: AppViewModel) {
         prevNavFocused = navFocused
     }
     var clock by remember { mutableStateOf("") }
+    // 云同步自动轮询的前后台开关：回前台补拉一轮并恢复轮询，切后台停掉省电。
+    // 与播放器自身的 ON_START/ON_STOP（在 PlayerRoute 内）互不影响。
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { vm.onAppForeground() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.onAppBackground() }
     var showApiStatus by remember { mutableStateOf(false) }
     // 「接着看」直连播放：取剧集列表期间拦住重复点击，避免叠出多次跳转。
     var resumingSeriesId by remember { mutableStateOf<String?>(null) }
@@ -371,6 +375,18 @@ fun HongguoApp(vm: AppViewModel) {
     // 这里会随依赖变化重算：真正落到首页时才 setHomeVisible(true) 触发加载。
     LaunchedEffect(tab, route, state.booted, startupGate) {
         vm.setHomeVisible(state.booted && !startupGate && tab == Tab.HOME && route == Route.Main)
+    }
+
+    // 云同步轮询的开关跟着「当前页面是否展示云端数据」走：
+    // 首页（接着看）、追剧（看过/收藏/预约）、账户（镜像）三个页面才需要；
+    // 设置、搜索、剧场、排行榜、播放页一律停掉，避免在没人看的地方空跑 JS runtime。
+    // 首页的「进来就拉」交给 setHomeVisible 的延迟任务（让首屏推荐先占运行时），
+    // 这里传 deferSync 避免同一刻又发一轮。
+    LaunchedEffect(tab, route) {
+        vm.setCloudSyncVisible(
+            route == Route.Main && (tab == Tab.HOME || tab == Tab.LIBRARY || tab == Tab.ACCOUNT),
+            deferSync = tab == Tab.HOME,
+        )
     }
 
     // 脚本热更新与详情任务生命周期由同一路由驱动。
@@ -967,6 +983,9 @@ private fun MainTabContent(
                 vm.ensureNewDramaTabLoaded(state.newDrama.subTab)
             }
             Tab.LIBRARY -> {
+                // 追剧页三栏（看过/收藏/预约）读本机库：进页先按需拉一轮云端，
+                // 进来看到的就是最新的，而不是等定时器。
+                vm.syncIfStale()
                 vm.refreshLibraryState()
                 // 预约纳入数据隔离：进入追剧页按需拉取（未登录 / 云同步关闭时内部自动跳过）。
                 vm.loadCloudReservations()
@@ -974,6 +993,8 @@ private fun MainTabContent(
             // 已登录进账号中心要看到真实的收藏/历史数量，先把本地库映射进页面状态；
             // 未登录则维持原来的「进页即出扫码」行为。
             Tab.ACCOUNT -> if (state.account.signedIn) {
+                // 同步开启时账号页镜像读本机库，同样要进来先补一轮。
+                vm.syncIfStale()
                 vm.refreshLibraryState()
                 // 同步关闭（隔离模式）才刷新云端缓存：账号页读缓存，手机端新增内容回电视即可见。
                 // 同步开启时账号页读本机库（runSync 结果），绝不能再刷缓存——否则会把开同步时

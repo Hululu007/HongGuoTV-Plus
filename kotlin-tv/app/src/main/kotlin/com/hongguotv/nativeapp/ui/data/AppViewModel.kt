@@ -16,6 +16,7 @@ import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.CloudFavorite
 import com.hongguotv.core.CloudProfile
 import com.hongguotv.core.CloudProgress
+import com.hongguotv.core.CloudReservation
 import com.hongguotv.core.Creator
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.ContentType
@@ -118,6 +119,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val accountPrefs = app.getSharedPreferences("compose-account-v1", Context.MODE_PRIVATE)
     /** 云同步状态仓库：按账号隔离开关、墓碑与同步游标。 */
     private val syncStore = SyncStore(app)
+    /**
+     * 自动双向同步的后台轮询任务：同步开启且 App 在前台时，每 [AUTO_SYNC_INTERVAL_MS]
+     * 静默拉一次云端（收藏/历史/预约）。切后台或关闭同步即停，播放中跳过避免抢 JS 闸门。
+     *
+     * 说明：官方接口无推送通道，客户端拿不到服务器主动推，「实时」由「本机事件即时上行 +
+     * 前台定时轮询 + 回前台/退播放立即补拉」共同近似，而不是真正的长连接。
+     */
+    private var autoSyncJob: Job? = null
+    /** 首页进入时延迟发起的云同步：让首屏推荐请求先占用 JS 运行时，避免互相拖慢。 */
+    private var homeSyncJob: Job? = null
+    /**
+     * 当前是否停留在「消费云端数据」的页面（首页接着看 / 追剧 / 账户）。
+     *
+     * 轮询只在这些页面跑：设置、搜索、剧场、排行榜、播放页都不显示云端收藏/历史/预约，
+     * 在它们上面空转只会白白起 JS runtime、耗电耗流量。页面进入那一刻另由 [syncIfStale]
+     * 立即补一轮，轮询只是「人停留在这个页面上时」的兜底。
+     */
+    @Volatile private var cloudSyncVisible = false
+    /** App 是否在前台：切后台停轮询、回前台补拉一轮。默认前台（启动即视为可见）。 */
+    @Volatile private var appInForeground = true
+    /**
+     * 手动/自动同步互斥：静默同步不占用 UI 的 syncBusy（否则每轮都会闪「同步中」），
+     * 靠这个标志防止自动轮询与手动「立即同步」并发重入。
+     */
+    @Volatile private var syncInFlight = false
     /** 划过剧去重：3 天内不再出现在启动推荐 feed 池。 */
     private val swipedStore = com.hongguotv.nativeapp.SwipedStore(app)
     /**
@@ -612,6 +638,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 预约按开关决定去向：登录一律强制归关，此刻写云端缓存供账号页展示；
             // 不做"自动续同步"。用户手动开启同步时由 setSyncEnabled 触发 runSync。
             loadCloudReservations(force = true)
+            // 该账号此前开着同步：冷启动恢复后立即补一轮收藏/历史。否则首页「接着看」和
+            // 追剧三栏会停在关闭 App 前的旧快照上，要干等一个轮询周期才更新。
+            if (_state.value.account.syncEnabled) {
+                syncIfStale(0)
+                startAutoSync()
+            }
         }
     }
 
@@ -802,11 +834,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setHomeVisible(visible: Boolean) {
         homeVisible = visible
         if (visible) {
+            // 首页「接着看」读的是本机历史：进来按需补一轮云端，否则看到的是上次
+            // 启动/上次同步时的旧进度。但首页首屏（推荐 + 主视觉）和云同步都要抢 JS
+            // 运行时（保守档只有 2 路），所以推迟到首屏请求发出之后再跑，不拖慢首屏。
+            homeSyncJob?.cancel()
+            homeSyncJob = viewModelScope.launch {
+                delay(HOME_SYNC_DELAY_MS)
+                if (homeVisible) syncIfStale()
+            }
             if (homeRefreshPending) return
             val stale = homeFetchedAt == 0L || System.currentTimeMillis() - homeFetchedAt > HOME_STALE_MS
             if (stale) loadHome()
             return
         }
+        // 离开首页：取消还没跑的那一轮，别在别的页面上补拉。
+        homeSyncJob?.cancel()
+        homeSyncJob = null
         if (!homeRefreshPending) return
         homeRefreshPending = false
         viewModelScope.launch {
@@ -1713,27 +1756,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 官方返回 code=0 却没真删的情况交给回读校验兜底。
             val all = (online.getOrThrow() + upcoming.getOrThrow())
                 .distinctBy { it.series.id }
+            // 自动轮询每分钟跑一次：只有真实变化才更新状态/落盘/刷新，
+            // 否则空跑会反复触发 UI 重组与磁盘写（电视盒子 eMMC 不耐磨）。
+            // 签名必须带上 online / publishAt / reservationId：一部剧从「待上线」变「已上线」、
+            // 或上线时间被调整时 id 完全不变，只比 id 会漏掉这些变化，追剧页的
+            // 「已上线 / 待上线」筛选和详情页的预约按钮就会停在旧状态。
+            fun reservationSig(list: List<CloudReservation>) = list.map {
+                it.series.id + '\u0001' + (if (it.online) "1" else "0") +
+                    '\u0001' + it.publishAt + '\u0001' + it.reservationId
+            }
+            val sig = reservationSig(all)
             // 云端缓存只在同步关闭（隔离模式）时维护：账号页读缓存的预约计数与海报列表，
             // 避免用户误以为没登录成功。同步开启后账号页改读本机库，缓存已清空，不能再回写。
+            var cacheChanged = false
             if (!_state.value.account.syncEnabled) {
-                _state.update {
-                    it.copy(account = it.account.copy(
-                        cloudReservationCount = all.size,
-                        cloudCacheReservations = all,
-                    ))
+                if (reservationSig(_state.value.account.cloudCacheReservations) != sig) {
+                    cacheChanged = true
+                    _state.update {
+                        it.copy(account = it.account.copy(
+                            cloudReservationCount = all.size,
+                            cloudCacheReservations = all,
+                        ))
+                    }
+                    // 预约拉取成功且确有变化才落盘（连同当前收藏/历史缓存一起写），冷启动可秒显。
+                    persistCloudCache()
                 }
-                // 预约拉取成功即落盘（连同当前收藏/历史缓存一起写），冷启动可秒显。
-                persistCloudCache()
             }
             // 与收藏/历史同构：仅云同步开启时把云端预约写入本机追剧库；
             // 关闭同步后保留已拉回的预约（不清空），和收藏/历史关闭后仍留在追剧页一致。
             // 只有退出登录/未登录才会清空（见 signOut 与开头的 credentials 判空）。
-            if (_state.value.account.syncEnabled) {
-                cloudReservations = all
+            val changed = if (_state.value.account.syncEnabled) {
+                if (reservationSig(cloudReservations) != sig) {
+                    cloudReservations = all
+                    true
+                } else false
+            } else false
+            if (changed) {
+                refreshLibraryState()
             }
-            refreshLibraryState()
-            // 云端预约列表刷新后同步详情页的「已预约」态：主按钮据此切换 立即预约/取消预约。
-            refreshDetailReserved()
+            // 只要预约集合有变化（无论写本机还是只更新缓存），详情页「已预约」态都要刷新。
+            if (changed || cacheChanged) {
+                // 主按钮据此切换 立即预约/取消预约。
+                refreshDetailReserved()
+            }
         }
     }
 
@@ -1865,7 +1930,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 打通两端：预约片单先拉回本机，再做收藏/历史的双向同步。
             loadCloudReservations(force = true)
             runSync()
+            // 首次合并完成后进入自动双向：前台每 [AUTO_SYNC_INTERVAL_MS] 静默拉云端变化。
+            startAutoSync()
         } else {
+            // 关闭同步：停掉自动轮询，进入纯隔离模式。
+            stopAutoSync()
             // 关闭同步 = 数据隔离，但预约与收藏/历史同构：同步开时拉回本机的预约继续留在追剧页，
             // 不清空 cloudReservations。只有退出登录/未登录才清空。
             // 切回隔离模式：立刻重拉云端缓存，账号页恢复展示账号真实数据，无需等下次登录。
@@ -1880,18 +1949,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 上传待上传项 → 推送收藏删除墓碑 → 更新状态。
      *
      * 任何一步失败都不清空本机数据：合并基于并集，最坏情况是没同步成功，不会丢记录。
+     *
+     * [silent] 为 true 时用于自动轮询：不占 syncBusy、不弹 toast、不改 syncStatus，
+     * 只在确有数据变化时刷一次界面，避免每 30 秒闪一次「同步中」打扰用户。
+     * 无论手动还是自动，都用 [syncInFlight] 串行化，二者不会并发。
      */
-    fun runSync() {
+    fun runSync(silent: Boolean = false) {
         if (syncStore.accountKey.isBlank() || !_state.value.account.signedIn) return
-        if (_state.value.account.syncBusy) return
+        if (syncInFlight) return
         val credentials = runCatching {
             com.hongguotv.core.AccountCredentials.fromJson(
                 accountPrefs.getString("credentials", null) ?: return
             )
         }.getOrNull() ?: return
+        syncInFlight = true
 
-        _state.update { it.copy(account = it.account.copy(syncBusy = true, syncStatus = "正在同步云端数据…")) }
+        if (!silent) {
+            _state.update { it.copy(account = it.account.copy(syncBusy = true, syncStatus = "正在同步云端数据…")) }
+        }
         viewModelScope.launch {
+          try {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     // 云端两项互不依赖，并发拉取。
@@ -1923,9 +2000,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     )
 
-                    // 先写回本机（并集，绝不丢数据）。
-                    library.replaceFavoritesMerged(merged.mergedFavorites)
-                    library.replaceHistoryMerged(merged.mergedHistory)
+                    // 先写回本机（并集，绝不丢数据）。返回是否真有变化：自动轮询无变化时
+                    // 不落盘、不刷 UI，避免每 30 秒空写一次 eMMC + 触发无谓重组。
+                    val favChanged = library.replaceFavoritesMerged(merged.mergedFavorites)
+                    val histChanged = library.replaceHistoryMerged(merged.mergedHistory)
 
                     // 上传本机独有的收藏。
                     merged.favoritesToUpload.forEach { series ->
@@ -1961,32 +2039,134 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
 
                     syncStore.setLastSyncAt(System.currentTimeMillis())
-                    merged
+                    // 把「是否真有本地变化」带出 IO 块，供外层决定要不要刷 UI。
+                    merged to (favChanged || histChanged)
                 }
             }
-            refreshLibraryState()
-            refreshHomeShelves()
+            // 收藏/历史合并完，再把预约片单一起拉回本机（syncEnabled 时 loadCloudReservations
+            // 才会写本机；关闭态它只更新账号页缓存，符合隔离语义）。它内部已做变化判定，
+            // 无变化不落盘不刷新。
+            loadCloudReservations(force = true)
+            val localChanged = result.getOrNull()?.second ?: false
+            // 只有本机收藏/历史确有变化才整体刷新，避免静默轮询每轮空刷。
+            if (localChanged) {
+                refreshLibraryState()
+                refreshHomeShelves()
+                // 首页主视觉若是「接着看」，货架更新了 hero 也得跟着换，否则两处内容不一致。
+                refreshHomeHeroIfResume()
+            }
             result.fold(
-                onSuccess = { m ->
+                onSuccess = { (m, _) ->
                     val text = if (m.totalChanges == 0) {
                         "已是最新，无需同步"
                     } else {
                         "已同步 · 下载 ${m.downloadedFavorites + m.downloadedHistory} 条 · 上传 ${m.uploadedFavorites + m.uploadedHistory} 条"
                     }
                     _state.update {
-                        it.copy(account = it.account.copy(syncBusy = false, syncStatus = text,
-                            cloudFavorites = it.account.cloudFavorites, cloudHistory = it.account.cloudHistory))
+                        // 静默轮询不覆盖 syncStatus（避免每轮都刷「已是最新」），
+                        // 但确有变化时把 syncBusy 关掉、保持状态干净；无变化也别动 busy 文案。
+                        it.copy(account = it.account.copy(
+                            syncBusy = if (silent) it.account.syncBusy else false,
+                            syncStatus = if (silent) it.account.syncStatus else text,
+                            cloudFavorites = it.account.cloudFavorites,
+                            cloudHistory = it.account.cloudHistory,
+                        ))
                     }
-                    toast(text)
+                    if (!silent) toast(text)
                 },
                 onFailure = { error ->
+                    // 静默失败不弹 toast、不改状态条，只在日志层面留痕；下次轮询会再试。
                     _state.update {
-                        it.copy(account = it.account.copy(syncBusy = false,
-                            syncStatus = "同步失败：${error.message ?: "请稍后重试"}"))
+                        it.copy(account = it.account.copy(
+                            syncBusy = if (silent) it.account.syncBusy else false,
+                            syncStatus = if (silent) it.account.syncStatus
+                            else "同步失败：${error.message ?: "请稍后重试"}",
+                        ))
                     }
                 },
             )
+          } finally {
+            syncInFlight = false
+          }
         }
+    }
+
+    /**
+     * 自动双向同步：同步开启且在前台时启动。每 [AUTO_SYNC_INTERVAL_MS] 静默跑一轮
+     * （收藏 + 历史 + 预约），把云端变化自动带回本机——解决「云端改完要手动点立即同步」。
+     *
+     * 客户端侧「实时」的边界：官方接口无推送，只能定时轮询；播放中跳过，
+     * 避免起 JS runtime 抢取流闸门拖慢起播，退出播放时由 [onAppForeground]/setPlayerVisible 补一次。
+     */
+    fun startAutoSync() {
+        if (autoSyncJob?.isActive == true) return
+        if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) return
+        // 不在展示云端数据的页面上，连轮询都没必要起。
+        if (!cloudSyncVisible) return
+        autoSyncJob = viewModelScope.launch {
+            while (isActive) {
+                delay(AUTO_SYNC_INTERVAL_MS)
+                if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) break
+                if (!appInForeground || playerVisible || !cloudSyncVisible) continue
+                runSync(silent = true)
+            }
+        }
+    }
+
+    /**
+     * 页面进入时的按需同步（主路径）。
+     *
+     * 首页「接着看」、追剧三栏、账户镜像读的都是**本机库**，而本机库只有 [runSync] 会写入
+     * 云端数据。所以「同步的时机」本质不是定时器，而是**用户即将看到这些数据的那一刻**：
+     * 进这三个页面就补一轮，进来看到的才是最新的，而不是最多等一个轮询周期。
+     *
+     * 阈值 [SYNC_ON_ENTER_MIN_MS] 只防抖（来回切页、详情页往返），不是限制实时性。
+     */
+    fun syncIfStale(minIntervalMs: Long = SYNC_ON_ENTER_MIN_MS) {
+        if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) return
+        if (!appInForeground || playerVisible || syncInFlight) return
+        val last = syncStore.record().lastSyncAt
+        if (last > 0 && System.currentTimeMillis() - last < minIntervalMs) return
+        runSync(silent = true)
+    }
+
+    /**
+     * 页面级轮询开关：[cloudSyncVisible] 仅在首页/追剧/账户为 true。
+     *
+     * 定时轮询只作「人停在这个页面上」的兜底；离开就停，设置页/搜索页/播放页不再空转。
+     *
+     * [deferSync] 用于首页：首页首屏要发推荐/主视觉请求，同步若同时发会抢 JS 运行时，
+     * 所以交给 [setHomeVisible] 的延迟任务去拉；追剧/账户页没有这个冲突，进来就拉。
+     */
+    fun setCloudSyncVisible(visible: Boolean, deferSync: Boolean = false) {
+        if (cloudSyncVisible == visible) return
+        cloudSyncVisible = visible
+        if (visible) {
+            if (!deferSync) syncIfStale()
+            startAutoSync()
+        } else {
+            stopAutoSync()
+        }
+    }
+
+    fun stopAutoSync() {
+        autoSyncJob?.cancel()
+        autoSyncJob = null
+    }
+
+    /** App 回到前台：只在正停在展示云端数据的页面时补拉；切后台期间云端可能已变。 */
+    fun onAppForeground() {
+        appInForeground = true
+        if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) return
+        // 停在设置页/播放页时不必拉：等用户切到首页/追剧/账户，由 syncIfStale 接手。
+        if (cloudSyncVisible && !playerVisible) syncIfStale(0)
+        startAutoSync()
+    }
+
+    /** App 切后台：停掉轮询省电，避免后台空跑 JS runtime。 */
+    fun onAppBackground() {
+        appInForeground = false
+        stopAutoSync()
     }
 
     /** 同步开启时，收藏变化增量上行；取消收藏时记墓碑并推云端。关闭态完全不动作。 */
@@ -2123,17 +2303,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 首页大海报设为「接着看」时，观影记录会改变 hero 内容：
         // 首次观看前是综合兜底，产生记录后要自动切成真实接着看。这里重取一次种子。
         // 只重取 hero，不动货架/网络推荐，避免退出播放页时整页重拉。
-        if (HeroSource.fromStored(extras.heroSource) == HeroSource.RESUME) {
-            heroJob?.cancel()
-            heroJob = viewModelScope.launch {
-                val seed = withContext(Dispatchers.IO) {
-                    runCatching { fetchHeroSeed(HeroSource.RESUME) }.getOrDefault(emptyList())
-                }
-                if (seed.isEmpty()) return@launch
-                homeHeroSeed = seed
-                homeHeroSeedSource = HeroSource.RESUME
-                publishHome(loading = _state.value.home.loading)
+        refreshHomeHeroIfResume()
+    }
+
+    /**
+     * 首页大海报处于「接着看」模式时，按本机历史重取一次 hero。
+     *
+     * 云端同步（[runSync]）拉回新历史后也要调：否则货架里的「接着看」更新了，
+     * 主视觉还停在旧的那部剧，两处内容打架。非「接着看」模式下什么都不做。
+     */
+    private fun refreshHomeHeroIfResume() {
+        if (HeroSource.fromStored(extras.heroSource) != HeroSource.RESUME) return
+        heroJob?.cancel()
+        heroJob = viewModelScope.launch {
+            val seed = withContext(Dispatchers.IO) {
+                runCatching { fetchHeroSeed(HeroSource.RESUME) }.getOrDefault(emptyList())
             }
+            if (seed.isEmpty()) return@launch
+            homeHeroSeed = seed
+            homeHeroSeedSource = HeroSource.RESUME
+            publishHome(loading = _state.value.home.loading)
         }
     }
 
@@ -5639,9 +5828,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             // 拉取到最新收藏/历史即落盘；预约拉取成功会带着这三者一起再写一次。
             persistCloudCache()
-            // 预约按开关决定去向：登录一律强制归关，此刻写云端缓存供账号页展示；
-            // 不做"自动续同步"。用户手动开启同步时由 setSyncEnabled 触发 runSync。
+            // 预约按开关决定去向：登录写云端缓存供账号页展示；若该账号此前开过同步
+            // （bindSyncAccount 已恢复开关），立即补一轮收藏/历史再开轮询——登录完
+            // 马上进追剧页就能看到云端全集，不用等第一个轮询周期。
             loadCloudReservations(force = true)
+            if (_state.value.account.syncEnabled) syncIfStale(0)
+            startAutoSync()
         }
     }
 
@@ -5652,6 +5844,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun signOut() {
         accountPoll?.cancel()
         countdownJob?.cancel()
+        stopAutoSync() // 退出账号即停自动轮询，避免拿新凭证之外的空窗继续请求
         viewModelScope.launch {
             withContext(Dispatchers.IO) { runCatching { jsAccount.signOut() } }
             accountPrefs.edit().clear().apply()
@@ -5795,6 +5988,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!visible && scriptSwitchPending) {
             scriptSwitchPending = false
             viewModelScope.launch { switchToInstalledScript() }
+        }
+        // 播放期间自动轮询被跳过；退出播放页立即补一轮，把手机端这期间的改动拉回来。
+        if (!visible && _state.value.account.syncEnabled && _state.value.account.signedIn) {
+            runSync(silent = true)
         }
     }
 
@@ -5986,6 +6183,11 @@ private const val HOME_DEFER_FALLBACK_MS = 45_000L
 private const val HOME_STALE_MS = 5 * 60 * 1000L
 /** 切走首页后稍等再补网络：让目标页的首屏请求先占用脚本运行时。 */
 private const val HOME_BACKGROUND_REFRESH_DELAY_MS = 1_200L
+/**
+ * 进首页后延迟发起的云同步：首页首屏要发推荐/主视觉请求，云同步（收藏+历史+预约）
+ * 也是 4 个请求，同时发会互相排队、拖慢首屏。等首屏请求出去后再拉云端。
+ */
+private const val HOME_SYNC_DELAY_MS = 1_500L
 
 /**
  * 演员作品每页条数：8 列 × 3 行。
@@ -6009,6 +6211,18 @@ private const val HERO_MIXED_PER_TYPE = 2
 private const val SCRIPT_FIRST_DELAY_MS = 1_500L
 /** 使用中静默巡检：长时间开机的电视盒子也能拿到新脚本，全程不打断。 */
 private const val SCRIPT_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000L
+/**
+ * 「人停在展示云端数据的页面上」时的兜底轮询间隔。
+ *
+ * 主路径是进页即拉（[syncIfStale]），这里只在用户停留时补漏，所以不必太密：
+ * 60 秒既能让另一台设备上的改动在一分钟内回流，又不会频繁起 JS runtime。
+ */
+private const val AUTO_SYNC_INTERVAL_MS = 60_000L
+/**
+ * 进页按需同步的最小间隔：只用来防抖（来回切页、详情页往返），
+ * 不是限制实时性——超过这个间隔再进页面就立刻拉一轮。
+ */
+private const val SYNC_ON_ENTER_MIN_MS = 15_000L
 /** 手动检测后，检测结果在该栏停留多久再恢复成版本号。 */
 private const val MANUAL_SCRIPT_HINT_MS = 2_500L
 /** 新脚本就绪时等首屏收尾的上限；超时就直接切，不等首页。 */
