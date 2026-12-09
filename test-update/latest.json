@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "cd4284dcd3e4aa311fbcb5528859d5a8012b5ab1",
-  "versionCode": 148,
-  "versionName": "0.0.148",
-  "minSdk": 26,
-  "tag": "hongguotv-bate-v0.0.148",
+  "sourceCommit": "c726a908b10403111a97a7e9195009dbbf4dc2b0",
+  "versionCode": 151,
+  "versionName": "0.0.151",
+  "minSdk": 23,
+  "tag": "hongguotv-bate-v0.0.151",
   "apk": {
-    "name": "HongguoTV-0.0.148.apk",
-    "size": 5950853,
-    "sha256": "930b353cf5904112ac4ba4d4e06ef762a1843a3901a615be490f9a7777f25163",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.148/HongguoTV-0.0.148.apk"
+    "name": "HongguoTV-0.0.151.apk",
+    "size": 6359639,
+    "sha256": "9191406e7ba511e408ff7016c6b20bd274ed2bda52587afbdcde6d63526fa008",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.151/HongguoTV-0.0.151.apk"
   },
-  "notes": "【播放与播放器】\n- 界面缩放滑块与字体档位、播放画面停滞看门狗、移除抽帧环境光、登录区号左键焦点\n- 播放页五项体验修复 + 每集进度持久化 + 清理编译警告\n【片源与数据管理】\n- 修复3ca63d6引入的编译错误: VideoFrameMetadataListener包路径与Compose KeyEvent.type导入"
+  "notes": "【焦点与遥控器】\n- feat(新剧): 三标签两段式加载与自由焦点，预约海报内嵌信息与真实状态\n【片源与数据管理】\n- feat: 新剧/预约/日历Tab、放映历史策略、预告片拦截与UI收敛\n【其他功能与问题修复】\n- fix(追剧): 批量操作提示并入副标题同一行，不另起一行\n- feat(追剧): 副标题下增加「按菜单键批量操作」提示"
 }
