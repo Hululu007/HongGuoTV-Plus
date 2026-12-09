@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "c726a908b10403111a97a7e9195009dbbf4dc2b0",
-  "versionCode": 151,
-  "versionName": "0.0.151",
+  "sourceCommit": "0ee4d0f552f38e75bb3c9a3f515d5776a15a84bd",
+  "versionCode": 152,
+  "versionName": "0.0.152",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.151",
+  "tag": "hongguotv-bate-v0.0.152",
   "apk": {
-    "name": "HongguoTV-0.0.151.apk",
-    "size": 6359639,
-    "sha256": "9191406e7ba511e408ff7016c6b20bd274ed2bda52587afbdcde6d63526fa008",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.151/HongguoTV-0.0.151.apk"
+    "name": "HongguoTV-0.0.152.apk",
+    "size": 6359648,
+    "sha256": "ebef861dd120a3ce06d61e1f9d888ce55ee3f3b95de454b2239e638a62912519",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.152/HongguoTV-0.0.152.apk"
   },
-  "notes": "【焦点与遥控器】\n- feat(新剧): 三标签两段式加载与自由焦点，预约海报内嵌信息与真实状态\n【片源与数据管理】\n- feat: 新剧/预约/日历Tab、放映历史策略、预告片拦截与UI收敛\n【其他功能与问题修复】\n- fix(追剧): 批量操作提示并入副标题同一行，不另起一行\n- feat(追剧): 副标题下增加「按菜单键批量操作」提示"
+  "notes": "本次未检测到相对上一个测试版新增的应用源码功能或修复。"
 }
