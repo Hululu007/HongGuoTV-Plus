@@ -222,6 +222,15 @@ fun LibraryScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Paper.Tertiary,
                             )
+                            // 批量操作提示：菜单键只在当前分区有可见项时才生效，空列表不展示，避免无效引导。
+                            if (visibleIds.isNotEmpty()) {
+                                Spacer(Modifier.height(d(4)))
+                                Text(
+                                    "按菜单键批量操作",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Paper.Tertiary.copy(alpha = 0.72f),
+                                )
+                            }
                         }
                         Spacer(Modifier.weight(1f))
                         // 三个分区通用：菜单键唤出「全选 / 删除(N)」。
