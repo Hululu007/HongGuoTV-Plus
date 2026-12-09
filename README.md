@@ -16,7 +16,7 @@
 
 ![Android TV](https://img.shields.io/badge/Platform-Android%20TV-3DDC84?logo=android\&logoColor=white)
 
-![minSdk](https://img.shields.io/badge/minSdk-26%20%28Android%208%29-blue)
+![minSdk](https://img.shields.io/badge/minSdk-23%20%28Android%206%29-blue)
 
 ![License](https://img.shields.io/badge/License-GPL--3.0-orange)
 
