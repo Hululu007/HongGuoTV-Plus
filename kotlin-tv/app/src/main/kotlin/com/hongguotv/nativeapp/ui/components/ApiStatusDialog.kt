@@ -38,6 +38,7 @@ import com.hongguotv.nativeapp.ui.data.ApiProbeStatus
 import com.hongguotv.nativeapp.ui.data.ApiStatusState
 import com.hongguotv.nativeapp.ui.data.label
 import com.hongguotv.nativeapp.ui.data.tint
+import com.hongguotv.nativeapp.ui.idleAware
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
@@ -62,6 +63,8 @@ fun ApiStatusDialog(
             Modifier
                 .widthIn(min = d(520), max = d(600))
                 .clip(RoundedCornerShape(d(26)))
+                // 无人观看：Dialog 是独立 Window，跟着全局阶段压暗/全黑，并回报按键唤醒。
+                .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0C0F16))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(26)))
                 .padding(horizontal = d(30), vertical = d(26)),

@@ -3,12 +3,20 @@ package com.hongguotv.nativeapp.ui
 
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -16,6 +24,7 @@ import kotlinx.coroutines.flow.map
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.hongguotv.nativeapp.ui.data.AppViewModel
+import com.hongguotv.nativeapp.ui.data.IdleStage
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 import com.hongguotv.nativeapp.ui.theme.HongguoTheme
 
@@ -26,6 +35,156 @@ import com.hongguotv.nativeapp.ui.theme.HongguoTheme
 class ComposeActivity : ComponentActivity() {
 
     private val viewModel: AppViewModel by viewModels()
+
+    /**
+     * 无人观看三阶段：正常 → 变暗 → 全黑。全黑的同时撤掉常亮锁，之后是否息屏、待机、关机，
+     * 全部交给盒子系统的休眠策略和电视自身的无操作策略判定：应用不调用任何电源接口、
+     * 不修改系统设置、也不自己退出。
+     *
+     * 播放中（含缓冲）绝不介入：只要还在播，就持续刷新计时并保持常亮与正常亮度。
+     */
+    private val idleHandler = Handler(Looper.getMainLooper())
+    private var lastInteractionAt = SystemClock.elapsedRealtime()
+    private var idleStage = IdleStage.NONE
+    private var screenOnLockReleased = false
+    private var idleTicking = false
+    /**
+     * 全黑唤醒时已吞掉这次按键的时间窗（elapsedRealtime 毫秒）。
+     *
+     * 不用「等 UP 到达再复位」的布尔标记：个别遥控器/系统会把 UP 吞掉，一旦等不到 UP，
+     * 标记会永久为真，应用从此再也收不到任何按键。用短时间窗，超时自动失效。
+     */
+    private var swallowKeyUpUntil = 0L
+
+    private val idleTick = object : Runnable {
+        override fun run() {
+            if (!idleTicking) return
+            evaluateIdle()
+            idleHandler.postDelayed(this, IDLE_TICK_MS)
+        }
+    }
+
+    /**
+     * 遥控器按键统一走这里打点；onUserInteraction 只覆盖触摸，收不到遥控器。
+     *
+     * 只有全黑时的第一下按键只用来点亮，不再传给界面：否则用户在看不见画面时按一下返回，
+     * 应用就退出到桌面了。变暗阶段画面还看得见，按键直接生效，只顺带把亮度提回来。
+     * 长按重复的 DOWN 与随后的 UP 一并吞掉，保证界面收到的是完整事件。
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP) {
+            if (SystemClock.elapsedRealtime() <= swallowKeyUpUntil) {
+                swallowKeyUpUntil = 0L
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val now = SystemClock.elapsedRealtime()
+            val wasBlack = idleStage == IdleStage.BLACKOUT ||
+                screenOnLockReleased ||
+                now <= swallowKeyUpUntil
+            noteUserInteraction()
+            if (wasBlack) {
+                swallowKeyUpUntil = now + WAKE_SWALLOW_MS
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        noteUserInteraction()
+    }
+
+    private fun noteUserInteraction() {
+        lastInteractionAt = SystemClock.elapsedRealtime()
+        if (idleStage != IdleStage.NONE || screenOnLockReleased) restoreFromIdle()
+    }
+
+    private fun evaluateIdle() {
+        // 播放中（含缓冲）：持续视为有活动，看一整天也不会进入下一阶段。
+        if (viewModel.playbackActive.value) {
+            lastInteractionAt = SystemClock.elapsedRealtime()
+            if (idleStage != IdleStage.NONE || screenOnLockReleased) restoreFromIdle()
+            return
+        }
+        val idleMs = SystemClock.elapsedRealtime() - lastInteractionAt
+        when (idleStage) {
+            IdleStage.NONE -> if (idleMs >= IDLE_DIM_AFTER_MS) enterDim()
+            IdleStage.DIM -> if (idleMs >= IDLE_BLACK_AFTER_MS) enterBlackout()
+            IdleStage.BLACKOUT -> Unit
+        }
+    }
+
+    /** 第一阶段：变暗。画面还在，只是压暗，半睡的人仍能看清在放什么。 */
+    private fun enterDim() {
+        idleStage = IdleStage.DIM
+        viewModel.setIdleStage(IdleStage.DIM)
+        runCatching {
+            window.attributes = window.attributes.apply { screenBrightness = DIM_BRIGHTNESS }
+        }
+    }
+
+    /** 第二阶段：全黑，同时撤掉常亮锁——从这一刻起息屏/待机/关机交给系统判定。 */
+    private fun enterBlackout() {
+        idleStage = IdleStage.BLACKOUT
+        viewModel.setIdleStage(IdleStage.BLACKOUT)
+        runCatching {
+            window.attributes = window.attributes.apply { screenBrightness = 0f }
+        }
+        releaseScreenOnLock()
+    }
+
+    /**
+     * 放手给系统：去掉常亮锁后，盒子会按自己的息屏时间进入待机；HDMI 断流后由电视
+     * 自己决定是否无信号关机。这一步之后应用不再做任何干预。
+     */
+    private fun releaseScreenOnLock() {
+        if (screenOnLockReleased) return
+        screenOnLockReleased = true
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun restoreFromIdle() {
+        if (idleStage != IdleStage.NONE) {
+            idleStage = IdleStage.NONE
+            viewModel.setIdleStage(IdleStage.NONE)
+            runCatching {
+                window.attributes = window.attributes.apply { screenBrightness = -1f }
+            }
+        }
+        if (screenOnLockReleased) {
+            screenOnLockReleased = false
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // 回到前台：无条件复位。不能只看本实例字段——Activity 重建后字段是默认值，
+        // 而 ViewModel 里可能还停在上一个阶段（全黑），两边不同步会让按键唤不醒。
+        lastInteractionAt = SystemClock.elapsedRealtime()
+        idleStage = IdleStage.NONE
+        viewModel.setIdleStage(IdleStage.NONE)
+        runCatching {
+            window.attributes = window.attributes.apply { screenBrightness = -1f }
+        }
+        if (screenOnLockReleased) {
+            screenOnLockReleased = false
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        idleTicking = true
+        idleHandler.removeCallbacks(idleTick)
+        idleHandler.postDelayed(idleTick, IDLE_TICK_MS)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        idleTicking = false
+        idleHandler.removeCallbacks(idleTick)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -48,8 +207,21 @@ class ComposeActivity : ComponentActivity() {
             val uiScale by remember(viewModel) {
                 viewModel.state.map { it.uiScale }.distinctUntilChanged()
             }.collectAsStateWithLifecycle(initialValue = initialUiScale)
-            HongguoTheme(userScale = uiScale / 100f) {
-                HongguoApp(viewModel)
+            // 无人观看三阶段：遮罩放在 Activity 这一层，不受各页面布局（padding/AnimatedContent）
+            // 影响；同时把阶段与唤醒回调提供给公共弹窗（Dialog 是独立 Window，盖不到）。
+            val idleStage by viewModel.idleStage.collectAsStateWithLifecycle()
+            // 固定实例，避免每次重组给 CompositionLocal 塞新 lambda、连带所有弹窗重组。
+            val idleWakeup: () -> Unit = remember { { noteUserInteraction() } }
+            CompositionLocalProvider(
+                LocalIdleStage provides idleStage,
+                LocalIdleWakeup provides idleWakeup,
+            ) {
+                Box(Modifier.fillMaxSize()) {
+                    HongguoTheme(userScale = uiScale / 100f) {
+                        HongguoApp(viewModel)
+                    }
+                    IdleStageOverlay(idleStage)
+                }
             }
         }
     }
@@ -119,5 +291,22 @@ class ComposeActivity : ComponentActivity() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
+    }
+
+    private companion object {
+        /** T1：无操作 10 分钟，进入变暗（画面还在，只是压暗）。 */
+        const val IDLE_DIM_AFTER_MS = 10 * 60_000L
+
+        /** T2：无操作 20 分钟，全黑，同时撤掉常亮锁把息屏/待机/关机交给系统。 */
+        const val IDLE_BLACK_AFTER_MS = IDLE_DIM_AFTER_MS + 10 * 60_000L
+
+        /** 检测粒度：5 秒一次，两个阈值都是分钟级，没必要更密。 */
+        const val IDLE_TICK_MS = 5_000L
+
+        /** 变暗阶段的窗口亮度；全黑阶段压到 0，再叠加 UI 遮罩兜底。 */
+        const val DIM_BRIGHTNESS = 0.25f
+
+        /** 全黑唤醒时吞掉按键的时间窗：覆盖一次按下+抬起，超时自动失效，避免永久吞键。 */
+        const val WAKE_SWALLOW_MS = 800L
     }
 }

@@ -50,6 +50,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.hongguotv.core.AppUpdate
 import com.hongguotv.nativeapp.ui.data.UpdatePhase
 import com.hongguotv.nativeapp.ui.data.UpdateUiState
+import com.hongguotv.nativeapp.ui.idleAware
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
@@ -80,6 +81,8 @@ fun UpdateDialog(
             Modifier
                 .widthIn(min = d(540), max = d(680))
                 .clip(RoundedCornerShape(d(26)))
+                // 无人观看：Dialog 是独立 Window，跟着全局阶段压暗/全黑，并回报按键唤醒。
+                .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF191D27), Color(0xFF0B0E15))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(26)))
                 .padding(horizontal = d(30), vertical = d(26)),

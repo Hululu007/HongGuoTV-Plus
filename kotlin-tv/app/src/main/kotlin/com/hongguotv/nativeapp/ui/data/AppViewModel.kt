@@ -184,6 +184,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _scriptUpdate = MutableStateFlow(ScriptUpdateState())
     val scriptUpdate: StateFlow<ScriptUpdateState> = _scriptUpdate.asStateFlow()
 
+    // ---------------------------------------------------------------- 无人观看
+    // 与定时关闭无关：定时是用户主动下的"N 分钟后暂停/退出"，这里是"没人看了就让位"。
+    // 播放器（含缓冲）处于活动态时，Activity 的空闲检测必须持续刷新计时，绝不推进阶段。
+    private val _playbackActive = MutableStateFlow(false)
+    val playbackActive: StateFlow<Boolean> = _playbackActive.asStateFlow()
+
+    fun setPlaybackActive(active: Boolean) {
+        if (_playbackActive.value != active) _playbackActive.value = active
+    }
+
+    /** 无人观看阶段：正常 → 变暗 → 全黑。只驱动 UI 遮罩与窗口亮度，不参与任何系统电源决策。 */
+    private val _idleStage = MutableStateFlow(IdleStage.NONE)
+    val idleStage: StateFlow<IdleStage> = _idleStage.asStateFlow()
+
+    fun setIdleStage(stage: IdleStage) {
+        if (_idleStage.value != stage) _idleStage.value = stage
+    }
+
     // ---------------------------------------------------------------- 定时关闭
     // 应用级持有，切剧/跨季连播都不重置；播放页只读状态并订阅到点动作。
     private val sleepTimer = SleepTimer { SystemClock.elapsedRealtime() }

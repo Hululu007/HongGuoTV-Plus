@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.hongguotv.nativeapp.ui.idleAware
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -80,6 +81,9 @@ fun AppDialog(
             Modifier
                 .widthIn(min = d(420), max = d(560))
                 .clip(RoundedCornerShape(d(24)))
+                // 无人观看：Dialog 是独立 Window，主窗口遮罩盖不到，跟着全局阶段压暗/全黑；
+                // 全黑时第一下按键只点亮、不交给按钮，避免黑屏下误提交预约。
+                .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
                 .padding(d(30)),
@@ -144,6 +148,8 @@ fun ChoiceDialog(
             Modifier
                 .widthIn(min = d(360), max = d(460))
                 .clip(RoundedCornerShape(d(24)))
+                // 无人观看：独立 Window，跟主窗口一起压暗/全黑，并回报按键唤醒。
+                .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
                 .padding(d(26)),

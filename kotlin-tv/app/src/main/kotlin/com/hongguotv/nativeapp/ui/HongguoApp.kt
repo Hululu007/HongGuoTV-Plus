@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -22,6 +23,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -865,8 +867,17 @@ private fun PlayerRoute(
             startupMode = startupMode,
         )
     }
-    androidx.compose.runtime.DisposableEffect(session) {
+    // 无人观看三阶段：播放中（含缓冲）持续上报活跃，Activity 据此刷新空闲计时；
+    // 播完/暂停/停在预约弹窗都算停下来。用 snapshotFlow 观察而不是直接读状态，
+    // 避免播放状态每次变化都把整个 PlayerRoute 重组一遍。
+    LaunchedEffect(session) {
+        snapshotFlow { session.playing || session.buffering }
+            .collect { vm.setPlaybackActive(it) }
+    }
+    DisposableEffect(session) {
         onDispose {
+            // 离开播放页即视为「停下来」，不必等下一次空闲检测 tick。
+            vm.setPlaybackActive(false)
             // 先落盘再刷新首页：否则「接着看」要等下次启动才出现。
             session.release()
             // 首页栏目重排延后一帧：别和「详情页重新上屏」抢同一帧的主线程。

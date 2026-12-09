@@ -347,6 +347,12 @@ enum class SleepMode { OFF, MINUTES, EPISODES }
 enum class SleepAction { PAUSE, EXIT }
 
 /**
+ * 无人观看的三个阶段：正常 → 变暗 → 全黑。
+ * 全黑时同时撤掉常亮锁，之后息屏/待机/关机交给系统判定。
+ */
+enum class IdleStage { NONE, DIM, BLACKOUT }
+
+/**
  * 定时关闭状态。应用级持有，切剧/跨季连播都不重置；
  * 只有用户主动关闭、到点触发、或切换计时方式时才改变。
  */
