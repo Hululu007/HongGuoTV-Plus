@@ -82,7 +82,7 @@ fun AppDialog(
                 .widthIn(min = d(420), max = d(560))
                 .clip(RoundedCornerShape(d(24)))
                 // 无人观看：Dialog 是独立 Window，主窗口遮罩盖不到，跟着全局阶段压暗/全黑；
-                // 全黑时第一下按键只点亮、不交给按钮，避免黑屏下误提交预约。
+                // 变暗或全黑时第一下按键只点亮、不交给按钮，避免看清前误操作。
                 .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))

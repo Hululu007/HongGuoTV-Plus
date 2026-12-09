@@ -54,8 +54,8 @@ fun IdleStageOverlay(stage: IdleStage, modifier: Modifier = Modifier) {
  * 自绘弹窗（Dialog / ChoiceDialog 等独立 Window）专用修饰符：
  * 跟随全局阶段压暗或全黑，并在任意按键时把交互回报给 Activity。
  *
- * 全黑时的第一下按键在这里被消费，不交给按钮——否则用户看不见画面时按一下确定，
- * 就把预约提交了。变暗阶段画面可见，按键照常生效。
+ * 变暗或全黑时的第一下按键在这里被消费，不交给按钮——画面暗着看不清焦点，
+ * 按一下确定就把预约提交了。这一下只负责点亮，第二次按键才正常生效。
  */
 @Composable
 fun Modifier.idleAware(): Modifier {
@@ -68,9 +68,9 @@ fun Modifier.idleAware(): Modifier {
     )
     return this
         .onPreviewKeyEvent {
-            val wasBlack = stage == IdleStage.BLACKOUT
+            val wasIdle = stage != IdleStage.NONE
             wakeup()
-            wasBlack
+            wasIdle
         }
         .drawWithContent {
             drawContent()

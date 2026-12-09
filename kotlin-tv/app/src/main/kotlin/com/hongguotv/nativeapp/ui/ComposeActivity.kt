@@ -67,8 +67,8 @@ class ComposeActivity : ComponentActivity() {
     /**
      * 遥控器按键统一走这里打点；onUserInteraction 只覆盖触摸，收不到遥控器。
      *
-     * 只有全黑时的第一下按键只用来点亮，不再传给界面：否则用户在看不见画面时按一下返回，
-     * 应用就退出到桌面了。变暗阶段画面还看得见，按键直接生效，只顺带把亮度提回来。
+     * 只要处于变暗或全黑（含已撤常亮锁），第一下按键只用来点亮，不再传给界面：
+     * 画面暗着的时候用户根本看不清焦点在哪，按一下返回可能直接退回桌面，按键一律先亮屏。
      * 长按重复的 DOWN 与随后的 UP 一并吞掉，保证界面收到的是完整事件。
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -81,11 +81,11 @@ class ComposeActivity : ComponentActivity() {
         }
         if (event.action == KeyEvent.ACTION_DOWN) {
             val now = SystemClock.elapsedRealtime()
-            val wasBlack = idleStage == IdleStage.BLACKOUT ||
+            val wasIdle = idleStage != IdleStage.NONE ||
                 screenOnLockReleased ||
                 now <= swallowKeyUpUntil
             noteUserInteraction()
-            if (wasBlack) {
+            if (wasIdle) {
                 swallowKeyUpUntil = now + WAKE_SWALLOW_MS
                 return true
             }
