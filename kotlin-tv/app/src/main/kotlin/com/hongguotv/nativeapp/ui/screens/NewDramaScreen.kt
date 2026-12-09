@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.screens
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
@@ -42,17 +36,12 @@ import androidx.compose.ui.Alignment
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.hongguotv.core.CalendarItem
 import com.hongguotv.core.Series
 import com.hongguotv.core.UpcomingItem
@@ -62,6 +51,8 @@ import com.hongguotv.nativeapp.ui.components.ErrorState
 import com.hongguotv.nativeapp.ui.components.LoadingState
 import com.hongguotv.nativeapp.ui.components.LoadingSweep
 import com.hongguotv.nativeapp.ui.components.PosterCard
+import com.hongguotv.nativeapp.ui.components.ReservePosterOverlay
+import com.hongguotv.nativeapp.ui.components.isReservable
 import com.hongguotv.nativeapp.ui.components.SectionHeader
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.data.AppState
@@ -75,166 +66,6 @@ import com.hongguotv.nativeapp.ui.theme.ui
 internal const val PRELOAD_AHEAD = 8
 
 private val NEW_DRAMA_TABS = listOf("新剧推荐", "上新日历", "新剧预约")
-
-/**
- * 新剧预约海报内嵌标签层（对齐确认的预览）：
- *  - 左上：题材（金边墨底 chip）
- *  - 右上：预约状态（红底呼吸闪烁）
- *  - 底部：剧名 + 预约人数（红金渐变底 + 流光扫过）+ 预计上线（金色小字）
- * 动画：淡入 + 呼吸 + 流光，全部用 rememberInfiniteTransition，切标签离开组合即自动停止，不耗性能。
- */
-@Composable
-private fun androidx.compose.foundation.layout.BoxScope.UpcomingPosterOverlay(item: UpcomingItem) {
-    val infinite = rememberInfiniteTransition(label = "upcoming-overlay")
-    // 淡入：进入组合后 260ms 从 0→1。
-    val appear by animateFloatAsState(
-        targetValue = 1f,
-        animationSpec = tween(260),
-        label = "upcoming-appear",
-    )
-    // 右上状态呼吸：透明度在 0.55~1 之间循环。
-    val breathe by infinite.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(900, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "upcoming-breathe",
-    )
-    // 预约人数标签的流光：横向从 -1.4 扫到 1.4。
-    val sweep by infinite.animateFloat(
-        initialValue = -1.4f,
-        targetValue = 1.4f,
-        animationSpec = infiniteRepeatable(tween(2200)),
-        label = "upcoming-sweep",
-    )
-
-    val subscribed = item.show.subscribed
-    val online = item.show.online
-    // 状态文案必须对应「现在这块牌子点下去会发生什么」：
-    //  - 已预约 → 已预约（既定事实，点开可取消）
-    //  - 可预约但没约 → 立即预约（行动召唤，点开就是预约确认框）
-    //  - 已上线 → 已上线（点开进详情）
-    //  - 连预约凭证都没有 → 待上线（不要许诺一个点了没反应的「立即预约」）
-    // 原来的「预约中」会被读成「已经在走预约流程」，对绝大多数没预约的人是纯误导。
-    val reservable = !online && item.show.reservationId.isNotBlank()
-    val statusText = when {
-        online -> "已上线"
-        subscribed -> "已预约"
-        reservable -> "立即预约"
-        else -> "待上线"
-    }
-    val statusBg = when {
-        online -> Color(0xCC3A4250)
-        subscribed -> Color(0xCC1B8A4C)
-        reservable -> Color(0xE6F2415A)
-        else -> Color(0xCC3A4250)
-    }
-    // 只有「立即预约」需要呼吸来勾人点；已预约/已上线是既定状态，再闪就显得还在等你操作。
-    val statusAlpha = if (reservable && !subscribed) appear * breathe else appear
-
-    // 左上：题材 chip
-    if (item.category.isNotBlank()) {
-        Box(
-            Modifier
-                .align(Alignment.TopStart)
-                .padding(d(8))
-                .graphicsLayer { alpha = appear }
-                .clip(RoundedCornerShape(d(7)))
-                .background(Color(0xB30B0D12))
-                .border(d(1), Gold.Core.copy(0.75f), RoundedCornerShape(d(7)))
-                .padding(horizontal = d(9), vertical = d(4)),
-        ) {
-            Text(
-                item.category,
-                color = Gold.Bright,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = d(11).value.sp),
-                maxLines = 1,
-            )
-        }
-    }
-
-    // 右上：状态 chip（「立即预约」呼吸，其余状态静态）
-    Box(
-        Modifier
-            .align(Alignment.TopEnd)
-            .padding(d(8))
-            .graphicsLayer { alpha = statusAlpha }
-            .clip(RoundedCornerShape(d(7)))
-            .background(statusBg)
-            .padding(horizontal = d(9), vertical = d(4)),
-    ) {
-        Text(
-            statusText,
-            color = Color.White,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = d(11).value.sp),
-            maxLines = 1,
-        )
-    }
-
-    // 底部：剧名 + 预约人数（流光）+ 上线时间
-    Column(
-        Modifier
-            .align(Alignment.BottomStart)
-            .fillMaxWidth()
-            .graphicsLayer { alpha = appear }
-            .padding(horizontal = d(10), vertical = d(10)),
-        verticalArrangement = Arrangement.spacedBy(d(6)),
-    ) {
-        // 剧名
-        Text(
-            item.show.series.title,
-            color = Color.White,
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        // 预约人数：红金渐变底 + 流光扫过（anticipation 非空才显示）
-        val count = item.anticipation
-        if (count.isNotBlank()) {
-            // ui 是 @Composable，只能在组合上下文读取；先取出缩放系数，绘制阶段用 DrawScope.density 换算像素。
-            val uiScale = ui.scale
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(d(6)))
-                    .background(Brush.horizontalGradient(listOf(Rouge.Core, Color(0xFFE8A860))))
-                    // 流光改在绘制阶段画（drawWithContent），完全不参与布局测量。
-                    // 之前用 Box(Modifier.fillMaxSize()) 当第二个子项：fillMaxSize 会按父约束的
-                    // 最大宽度测量，把 wrap-content 的小标签撑满父宽（Column 是 fillMaxWidth=海报宽），
-                    // 红金背景于是铺满整张海报——「一块红色挡住海报」的根因。改用 drawWithContent 后，
-                    // 标签宽度严格贴合文字，流光只在这条小标签内扫过。
-                    .drawWithContent {
-                        drawContent()
-                        val halfPx = 26f * uiScale * density
-                        val x = sweep * size.width
-                        drawRect(
-                            brush = Brush.horizontalGradient(
-                                colors = listOf(Color.Transparent, Color.White.copy(0.55f), Color.Transparent),
-                                startX = x - halfPx,
-                                endX = x + halfPx,
-                            ),
-                        )
-                    }
-                    .padding(horizontal = d(9), vertical = d(3)),
-            ) {
-                Text(
-                    count,
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = d(10).value.sp, fontWeight = FontWeight.Bold),
-                    maxLines = 1,
-                )
-            }
-        }
-        // 预计上线：金色小字（优先官方 sub_info，其次时间戳文案）
-        val release = item.subInfo.ifBlank { item.expectedRelease }
-        if (release.isNotBlank()) {
-            Text(
-                release,
-                color = Gold.Bright,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = d(10).value.sp),
-                maxLines = 1,
-            )
-        }
-    }
-}
 
 /**
  * 「新剧」页：新剧推荐、上新日历、新剧预约三个子标签。
@@ -538,13 +369,14 @@ fun NewDramaScreen(
                 1 -> {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         DateScroller(
-                            days = strip.windowDays,
+                            dates = strip.dates,
                             centerIndex = strip.centerIndex,
-                            windowStart = strip.windowStart,
                             canGoPrev = strip.canGoPrev,
                             canGoNext = strip.canGoNext,
                             onSelectIndex = strip.onSelectIndex,
-                            modifier = Modifier.width(d(480)),
+                            // 504 = 箭头 30×2 + 8×2 + 视窗 404 + 容器内边距 12×2。
+                            // 视窗 404 = 5 格 ×76 + 4 条缝 ×6，滑轨方案加了缝，比原来宽 24。
+                            modifier = Modifier.width(d(504)),
                         )
                     }
                     when {
@@ -563,8 +395,10 @@ fun NewDramaScreen(
                             itemsIndexed(c.items, key = { _, item -> item.series.id }) { _, item ->
                                 CalendarPoster(
                                     item = item,
+                                    signedIn = c.signedIn,
                                     onOpen = { onOpenCalendarItem(item) },
-                                    // 未上线剧：未登录直接弹全局登录框，已登录才弹预约确认框；已上线仍进详情。
+                                    // 未上线的剧：未登录先弹登录框（匿名时接口可能不下发凭证，不能据此判定不可约）；
+                                    // 已登录时只有可预约的才弹确认框，已上线 / 没凭证的走 onOpen 进详情。
                                     onReserveRequest = {
                                         if (!c.signedIn) {
                                             onRequireLogin("预约需要先登录账号，登录后即可同步到手机端。")
@@ -572,7 +406,6 @@ fun NewDramaScreen(
                                             calendarConfirm = item
                                         }
                                     },
-                                    showReserve = item.reservationId.isNotBlank() && !item.online,
                                 )
                             }
                         }
@@ -592,7 +425,7 @@ fun NewDramaScreen(
                         }
                         else -> itemsIndexed(u.items, key = { _, item -> item.show.series.id }) { _, item ->
                             val show = item.show
-                            val canReserve = !show.online && show.reservationId.isNotBlank()
+                            val canReserve = show.isReservable()
                             // 标签全部内嵌进海报（题材/状态/预约人数/上线时间/剧名），海报下方不再有文字行。
                             // 焦点落点仍是 PosterCard 本身，上一轮修好的筛选行/主标签上行链不受影响。
                             PosterCard(
@@ -605,7 +438,15 @@ fun NewDramaScreen(
                                 // 再画一遍剧名，与 overlay 内的剧名重复（第一遍审计发现）。
                                 showTitle = false,
                                 subtitle = null,
-                                overlay = { UpcomingPosterOverlay(item) },
+                                // 与上新日历共用同一套内嵌标签层，版式只有一处实现。
+                                overlay = {
+                                    ReservePosterOverlay(
+                                        show = show,
+                                        category = item.category,
+                                        anticipation = item.anticipation,
+                                        release = item.subInfo.ifBlank { item.expectedRelease },
+                                    )
+                                },
                             )
                         }
                     }

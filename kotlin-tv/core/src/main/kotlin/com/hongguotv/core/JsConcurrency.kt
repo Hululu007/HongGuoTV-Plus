@@ -7,7 +7,7 @@ package com.hongguotv.core
  * 控制同一时刻可借出的 runtime 数（即脚本任务并发上限）：
  *  - 保守：2 路并发，最稳。官方接口被风控、或某分类偶发空数据时用它可以排除并发因素。
  *  - 均衡：4 路并发，默认值，稳定与速度的折中。
- *  - 进阶：6 路并发，前台页面与后台预取能同时进场，线程余量仍有 4 个。
+ *  - 进阶：6 路并发，前台页面与后台预取可同时进场，比均衡更快；线程余量仍有 4 个。
  *  - 极致：8 路并发，首页/搜索/剧场同时拉数据最快，内存与竞态风险略高。
  *
  * 上界受 runtime 池限制：[permits] 超过池内 runtime 数（8）时，多出来的许可拿不到实例，
@@ -21,7 +21,7 @@ enum class JsConcurrency(
 ) {
     CONSERVATIVE("conservative", "保守", "2 路并发 · 最稳", 2),
     BALANCED("balanced", "均衡", "4 路并发 · 默认", 4),
-    ADVANCED("advanced", "进阶", "6 路并发 · 前台优先", 6),
+    ADVANCED("advanced", "进阶", "6 路并发 · 高速", 6),
     EXTREME("extreme", "极致", "8 路并发 · 最快", 8);
 
     companion object {

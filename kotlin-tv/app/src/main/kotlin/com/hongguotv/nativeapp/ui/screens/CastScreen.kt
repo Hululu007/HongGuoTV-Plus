@@ -583,7 +583,7 @@ private fun CandidateDialog(
             Modifier
                 .fillMaxWidth(0.82f)
                 .widthIn(max = d(980))
-                // 无人观看：独立 Window，跟随全局阶段压暗/全黑并吞掉唤醒用的第一下输入。
+                // 无人观看：独立 Window，跟随全局阶段压暗并吞掉唤醒用的第一下输入。
                 .idleAware()
                 .clip(RoundedCornerShape(d(26)))
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0C0F17))))

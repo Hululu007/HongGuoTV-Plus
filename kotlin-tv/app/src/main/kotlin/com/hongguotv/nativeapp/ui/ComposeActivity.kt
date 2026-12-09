@@ -38,9 +38,13 @@ class ComposeActivity : ComponentActivity() {
     private val viewModel: AppViewModel by viewModels()
 
     /**
-     * 无人观看三阶段：正常 → 变暗 → 全黑。全黑的同时撤掉常亮锁，之后是否息屏、待机、关机，
-     * 全部交给盒子系统的休眠策略和电视自身的无操作策略判定：应用不调用任何电源接口、
-     * 不修改系统设置、也不自己退出。
+     * 无人观看两阶段：正常 → 变暗 → 交给系统。
+     *
+     * 无操作 10 分钟画面压暗（内容还在，只是变暗）；再暗 10 分钟仍无操作，只撤掉常亮锁，
+     * 之后是否息屏、待机、关机全部交给盒子系统的休眠策略和电视自身的无操作策略判定。
+     *
+     * 刻意不做「全黑」：整屏纯黑会被当成应用崩了、电视坏了，用户第一反应是拔电源。
+     * 应用不调用任何电源接口、不修改系统设置、也不自己退出。
      *
      * 播放中（含缓冲）绝不介入：只要还在播，就持续刷新计时并保持常亮与正常亮度。
      */
@@ -50,7 +54,7 @@ class ComposeActivity : ComponentActivity() {
     private var screenOnLockReleased = false
     private var idleTicking = false
     /**
-     * 全黑唤醒时已吞掉这次按键的时间窗（elapsedRealtime 毫秒）与「还没等到 UP」标记。
+     * 变暗唤醒时已吞掉这次按键的时间窗（elapsedRealtime 毫秒）与「还没等到 UP」标记。
      *
      * 不用「等 UP 到达再复位」的布尔标记：个别遥控器/系统会把 UP 吞掉，一旦等不到 UP，
      * 标记会永久为真，应用从此再也收不到任何按键。用短时间窗，超时自动失效。
@@ -72,7 +76,7 @@ class ComposeActivity : ComponentActivity() {
     /**
      * 遥控器按键统一走这里打点；onUserInteraction 只覆盖触摸，收不到遥控器。
      *
-     * 变暗或全黑时，第一下按键只用来点亮，不再传给界面：画面暗着的时候用户根本看不清
+     * 变暗时，第一下按键只用来点亮，不再传给界面：画面暗着的时候用户根本看不清
      * 焦点在哪，按一下返回可能直接退回桌面。音量/静音键例外——它们不改界面状态，
      * 点亮的同时照常生效，否则调音量得按两次。
      */
@@ -112,7 +116,7 @@ class ComposeActivity : ComponentActivity() {
     }
 
     /**
-     * 触摸同理：变暗或全黑时的第一下手势只唤醒，不落到界面。
+     * 触摸同理：变暗时的第一下手势只唤醒，不落到界面。
      * 否则画面暗着看不出焦点，鼠标点一下就可能点在「退出」或直接提交预约。
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -152,8 +156,9 @@ class ComposeActivity : ComponentActivity() {
         val idleMs = SystemClock.elapsedRealtime() - lastInteractionAt
         when (idleStage) {
             IdleStage.NONE -> if (idleMs >= IDLE_DIM_AFTER_MS) enterDim()
-            IdleStage.DIM -> if (idleMs >= IDLE_BLACK_AFTER_MS) enterBlackout()
-            IdleStage.BLACKOUT -> Unit
+            // 变暗后维持画面不变，只把常亮锁还回去。releaseScreenOnLock 自带幂等，
+            // 这里每 5 秒调一次也只会真正执行一次。
+            IdleStage.DIM -> if (idleMs >= IDLE_HANDOFF_AFTER_MS) releaseScreenOnLock()
         }
     }
 
@@ -166,19 +171,9 @@ class ComposeActivity : ComponentActivity() {
         }
     }
 
-    /** 第二阶段：全黑，同时撤掉常亮锁——从这一刻起息屏/待机/关机交给系统判定。 */
-    private fun enterBlackout() {
-        idleStage = IdleStage.BLACKOUT
-        viewModel.setIdleStage(IdleStage.BLACKOUT)
-        runCatching {
-            window.attributes = window.attributes.apply { screenBrightness = 0f }
-        }
-        releaseScreenOnLock()
-    }
-
     /**
      * 放手给系统：去掉常亮锁后，盒子会按自己的息屏时间进入待机；HDMI 断流后由电视
-     * 自己决定是否无信号关机。这一步之后应用不再做任何干预。
+     * 自己决定是否无信号关机。画面停在变暗状态不再变化，这一步之后应用不做任何干预。
      */
     private fun releaseScreenOnLock() {
         if (screenOnLockReleased) return
@@ -203,7 +198,7 @@ class ComposeActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         // 回到前台：无条件复位。不能只看本实例字段——Activity 重建后字段是默认值，
-        // 而 ViewModel 里可能还停在上一个阶段（全黑），两边不同步会让按键唤不醒。
+        // 而 ViewModel 里可能还停在变暗阶段，两边不同步会让按键唤不醒。
         lastInteractionAt = SystemClock.elapsedRealtime()
         idleStage = IdleStage.NONE
         viewModel.setIdleStage(IdleStage.NONE)
@@ -340,16 +335,16 @@ class ComposeActivity : ComponentActivity() {
         /** T1：无操作 10 分钟，进入变暗（画面还在，只是压暗）。 */
         const val IDLE_DIM_AFTER_MS = 10 * 60_000L
 
-        /** T2：无操作 20 分钟，全黑，同时撤掉常亮锁把息屏/待机/关机交给系统。 */
-        const val IDLE_BLACK_AFTER_MS = IDLE_DIM_AFTER_MS + 10 * 60_000L
+        /** T2：再暗 10 分钟仍无操作（累计 20 分钟），撤掉常亮锁，把息屏/待机/关机交给系统。 */
+        const val IDLE_HANDOFF_AFTER_MS = IDLE_DIM_AFTER_MS + 10 * 60_000L
 
         /** 检测粒度：5 秒一次，两个阈值都是分钟级，没必要更密。 */
         const val IDLE_TICK_MS = 5_000L
 
-        /** 变暗阶段的窗口亮度；全黑阶段压到 0，再叠加 UI 遮罩兜底。 */
+        /** 变暗阶段的窗口亮度。交给系统后不再改动，也不压到 0——不做全黑。 */
         const val DIM_BRIGHTNESS = 0.25f
 
-        /** 全黑唤醒时吞掉按键的时间窗：覆盖一次按下+抬起，超时自动失效，避免永久吞键。 */
+        /** 变暗唤醒时吞掉按键的时间窗：覆盖一次按下+抬起，超时自动失效，避免永久吞键。 */
         const val WAKE_SWALLOW_MS = 800L
     }
 }

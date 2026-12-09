@@ -194,7 +194,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (_playbackActive.value != active) _playbackActive.value = active
     }
 
-    /** 无人观看阶段：正常 → 变暗 → 全黑。只驱动 UI 遮罩与窗口亮度，不参与任何系统电源决策。 */
+    /** 无人观看阶段：正常 → 变暗。只驱动 UI 遮罩与窗口亮度，不参与任何系统电源决策。 */
     private val _idleStage = MutableStateFlow(IdleStage.NONE)
     val idleStage: StateFlow<IdleStage> = _idleStage.asStateFlow()
 
@@ -4217,7 +4217,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         danmakuSpeed = library.danmakuSpeed,
         danmakuRows = library.danmakuRows,
         danmakuMergeRepeat = library.danmakuMergeRepeat,
-        danmakuFollowRotation = library.danmakuFollowRotation,
+        controlFollowRotation = library.controlFollowRotation,
         danmakuColor = extras.danmakuColorMode,
         blockedWords = extras.blockedWords.sorted(),
         startupTarget = extras.startupTarget,
@@ -4271,10 +4271,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast(if (value) "合并重复弹幕已开启" else "合并重复弹幕已关闭")
     }
 
-    fun setDanmakuFollowRotation(value: Boolean) {
-        library.danmakuFollowRotation = value
+    fun setControlFollowRotation(value: Boolean) {
+        library.controlFollowRotation = value
         touchSettings()
-        toast(if (value) "弹幕跟随画面旋转已开启" else "弹幕跟随画面旋转已关闭")
+        toast(if (value) "播控跟随画面旋转已开启" else "播控跟随画面旋转已关闭")
     }
 
     fun setShowClock(value: Boolean) {
@@ -4430,7 +4430,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.danmakuSpeed = DanmakuPrefs.SPEED_DEFAULT
         library.danmakuRows = DanmakuPrefs.ROWS_DEFAULT
         library.danmakuMergeRepeat = false
-        library.danmakuFollowRotation = true
+        library.controlFollowRotation = true
         extras.danmakuColorMode = 0
         toast("弹幕效果已恢复默认")
     }

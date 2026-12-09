@@ -19,10 +19,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import com.hongguotv.nativeapp.ui.data.IdleStage
 
 /**
- * 无人观看当前阶段（正常 / 变暗 / 全黑）。
+ * 无人观看当前阶段（正常 / 变暗）。
  *
  * 主窗口的遮罩盖不到弹窗：Compose 的 Dialog 是独立 Window，绘制在主窗口之上。
- * 用这个 Local 把阶段带进自绘弹窗，让它们跟着变暗、变黑，整屏观感一致——
+ * 用这个 Local 把阶段带进自绘弹窗，让它们跟着变暗，整屏观感一致——
  * 预约弹窗停在剧终画面时同样会被压暗。
  *
  * 只影响显示，不参与任何电源/休眠决策。
@@ -32,8 +32,8 @@ val LocalIdleStage = compositionLocalOf { IdleStage.NONE }
 /**
  * 弹窗内的按键唤醒回调。
  *
- * 全黑时按键走的是 Dialog 自己的 Window，Activity.dispatchKeyEvent 收不到，
- * 没有这条通道，预约弹窗停在黑屏上按什么都没反应。由 Activity 在 setContent 里提供。
+ * 变暗时按键走的是 Dialog 自己的 Window，Activity.dispatchKeyEvent 收不到，
+ * 没有这条通道，预约弹窗停在暗屏上按什么都没反应。由 Activity 在 setContent 里提供。
  */
 val LocalIdleWakeup = compositionLocalOf<() -> Unit> { {} }
 
@@ -49,7 +49,7 @@ internal val AudioKeyCodes = intArrayOf(
 
 /**
  * 无人观看遮罩：盖在整个应用之上（所有页面），但盖不到 Dialog 自己的 Window。
- * 变暗阶段半透明压暗，全黑阶段整屏纯黑；纯绘制层——不设焦点、不拦按键。
+ * 变暗阶段半透明压暗；纯绘制层——不设焦点、不拦按键。
  *
  * 动画只在自身重组，不带动下面的页面。
  */
@@ -65,9 +65,9 @@ fun IdleStageOverlay(stage: IdleStage, modifier: Modifier = Modifier) {
 
 /**
  * 自绘弹窗（Dialog / ChoiceDialog 等独立 Window）专用修饰符：
- * 跟随全局阶段压暗或全黑，并在任意按键/点击时把交互回报给 Activity。
+ * 跟随全局阶段压暗，并在任意按键/点击时把交互回报给 Activity。
  *
- * 变暗或全黑时的第一下输入在这里被消费，不交给按钮——画面暗着看不清焦点，
+ * 变暗时的第一下输入在这里被消费，不交给按钮——画面暗着看不清焦点，
  * 按一下确定就把预约提交了。这一下只负责点亮，第二次输入才正常生效。
  *
  * 按键和触摸都要拦：Dialog 是自己的 Window，Activity.dispatchKeyEvent 与
@@ -110,5 +110,4 @@ fun Modifier.idleAware(): Modifier {
 private fun IdleStage.maskAlpha(): Float = when (this) {
     IdleStage.NONE -> 0f
     IdleStage.DIM -> 0.55f
-    IdleStage.BLACKOUT -> 1f
 }

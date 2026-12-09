@@ -49,6 +49,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -70,6 +71,12 @@ fun AppDialog(
     dismissText: String? = "取消",
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    /**
+     * 播控旋转角度（0/90/180/270）：播放页把播控整体转向画面时，弹窗是独立 Window，
+     * 不接这个角度就会「主体竖着、弹窗横着」。卡片本身小且居中，绕自身中心转即可，
+     * 不需要像全屏覆盖层那样对调尺寸。
+     */
+    rotation: Int = 0,
     content: (@Composable () -> Unit)? = null,
 ) {
     Dialog(
@@ -79,10 +86,13 @@ fun AppDialog(
         val confirmFocus = remember { FocusRequester() }
         Column(
             Modifier
+                .then(
+                    if (rotation != 0) Modifier.graphicsLayer { rotationZ = rotation.toFloat() } else Modifier
+                )
                 .widthIn(min = d(420), max = d(560))
                 .clip(RoundedCornerShape(d(24)))
-                // 无人观看：Dialog 是独立 Window，主窗口遮罩盖不到，跟着全局阶段压暗/全黑；
-                // 变暗或全黑时第一下按键只点亮、不交给按钮，避免看清前误操作。
+                // 无人观看：Dialog 是独立 Window，主窗口遮罩盖不到，跟着全局阶段压暗；
+                // 变暗时第一下按键只点亮、不交给按钮，避免看清前误操作。
                 .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
@@ -138,6 +148,8 @@ fun ChoiceDialog(
     selected: String,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
+    /** 播控旋转角度，含义同 [AppDialog.rotation]。 */
+    rotation: Int = 0,
 ) {
     // 打开即把焦点落到当前选中项。原来这里是空的 LaunchedEffect，弹窗没有任何选项获焦，
     // 焦点高亮（选项条）要等用户按几次方向键、焦点偶然落到某项才出现，看起来像「卡了一下」。
@@ -146,9 +158,12 @@ fun ChoiceDialog(
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
             Modifier
+                .then(
+                    if (rotation != 0) Modifier.graphicsLayer { rotationZ = rotation.toFloat() } else Modifier
+                )
                 .widthIn(min = d(360), max = d(460))
                 .clip(RoundedCornerShape(d(24)))
-                // 无人观看：独立 Window，跟主窗口一起压暗/全黑，并回报按键唤醒。
+                // 无人观看：独立 Window，跟主窗口一起压暗，并回报按键唤醒。
                 .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
@@ -260,7 +275,7 @@ fun SliderDialog(
             Modifier
                 .widthIn(min = d(360), max = d(480))
                 .clip(RoundedCornerShape(d(24)))
-                // 无人观看：独立 Window，跟随全局阶段压暗/全黑并吞掉唤醒用的第一下输入。
+                // 无人观看：独立 Window，跟随全局阶段压暗并吞掉唤醒用的第一下输入。
                 .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))

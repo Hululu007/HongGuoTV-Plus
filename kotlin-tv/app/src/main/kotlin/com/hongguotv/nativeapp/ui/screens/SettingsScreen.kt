@@ -628,14 +628,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
             onToggle = { vm.setDanmakuMergeRepeat(it) },
         )
     }
-    item {
-        SettingRow(
-            title = "弹幕跟随画面旋转",
-            description = "开启后弹幕与画面同步旋转，文字方向随画面侧躺；关闭则始终横排",
-            toggle = snapshot.danmakuFollowRotation,
-            onToggle = { vm.setDanmakuFollowRotation(it) },
-        )
-    }
 
     item {
         SettingRow(
@@ -860,6 +852,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
                     ) { vm.setScreenRotation(VideoRotation.fromStored(it)) },
                 )
             },
+        )
+    }
+    item {
+        // 紧挨「画面旋转」：两者是同一个显示问题（画面怎么摆、界面跟不跟着摆），
+        // 放一起用户不用在两个分组之间来回找。
+        SettingRow(
+            title = "播控跟随画面旋转",
+            // 说明行 maxLines = 1：这行字在 100% 缩放下有 350px 余量，130% 也放得下；
+            // 再长会在高缩放下被裁掉后半句（而「关闭则只有画面转」正是最需要看到的对比）。
+            description = "开启后播控与弹幕随画面一起转，竖屏操作不必歪头；关闭则只有画面转",
+            toggle = snapshot.controlFollowRotation,
+            onToggle = { vm.setControlFollowRotation(it) },
         )
     }
     item {
@@ -1798,7 +1802,15 @@ private fun SettingRow(
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleSmall, color = Paper.Primary)
             Spacer(Modifier.height(d(3)))
-            Text(description, style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary, maxLines = 1)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = Paper.Tertiary,
+                maxLines = 1,
+                // 默认 overflow 是 Clip，超宽会从字腰切断；高缩放（130% 以上）时
+                // 长说明一定会超，给省略号至少让它读起来是「还有下文」而不是坏掉。
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
         }
         if (toggle != null) {
             TogglePill(toggle, focused)

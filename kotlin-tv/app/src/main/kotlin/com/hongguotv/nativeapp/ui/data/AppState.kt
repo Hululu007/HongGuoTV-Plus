@@ -220,8 +220,8 @@ data class SettingsSnapshot(
     val danmakuRows: Int = 2,
     /** 合并重复弹幕：同一文本 10 秒内只显示一条。 */
     val danmakuMergeRepeat: Boolean = false,
-    /** 弹幕跟随画面旋转：开启时弹幕画布与画面同步旋转，文字方向随画面侧躺；默认开启。 */
-    val danmakuFollowRotation: Boolean = true,
+    /** 播控跟随画面旋转：播控与弹幕一起跟随画面转；关闭则只有画面转。默认开启。 */
+    val controlFollowRotation: Boolean = true,
     val danmakuColor: Int = 0,
     val blockedWords: List<String> = emptyList(),
     // ---- 播放增强 ----
@@ -347,10 +347,13 @@ enum class SleepMode { OFF, MINUTES, EPISODES }
 enum class SleepAction { PAUSE, EXIT }
 
 /**
- * 无人观看的三个阶段：正常 → 变暗 → 全黑。
- * 全黑时同时撤掉常亮锁，之后息屏/待机/关机交给系统判定。
+ * 无人观看的两个视觉阶段：正常 → 变暗。
+ *
+ * 不再有「全黑」这一档：整屏纯黑会被当成应用崩了或电视坏了。
+ * 变暗之后若长时间仍无操作，只把常亮锁还给系统（见 ComposeActivity 的 handOff），
+ * 画面维持变暗不变——息屏、待机、关机都由系统自己判定。
  */
-enum class IdleStage { NONE, DIM, BLACKOUT }
+enum class IdleStage { NONE, DIM }
 
 /**
  * 定时关闭状态。应用级持有，切剧/跨季连播都不重置；

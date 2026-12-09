@@ -317,10 +317,16 @@ class Library(context: Context) {
     var danmakuMergeRepeat: Boolean
         get() = prefs.getBoolean("danmakuMergeRepeat", false)
         set(value) { prefs.edit().putBoolean("danmakuMergeRepeat", value).apply() }
-    /** 弹幕跟随画面旋转：设备本地显示偏好，默认开启。 */
-    var danmakuFollowRotation: Boolean
-        get() = prefs.getBoolean("danmakuFollowRotation", true)
-        set(value) { prefs.edit().putBoolean("danmakuFollowRotation", value).apply() }
+    /**
+     * 播控跟随画面旋转：开启后进度条、剧名、选项行、信息行、面板与弹幕都跟着画面一起转，
+     * 关掉则只有画面转、播控始终横排。设备本地显示偏好，默认开启。
+     *
+     * 老 key（danmakuFollowRotation）只作为回退默认值读一次——早期版本只有「弹幕跟随」这一个
+     * 开关，把它的值直接继承过来，老用户升级后行为不变，不会被重置成默认值。
+     */
+    var controlFollowRotation: Boolean
+        get() = prefs.getBoolean("controlFollowRotation", prefs.getBoolean("danmakuFollowRotation", true))
+        set(value) { prefs.edit().putBoolean("controlFollowRotation", value).apply() }
 
     // ---- 每集观看进度（选集进度环）----------------------------------------------------
     // 历史库按剧只存一条当前集，无法表达「每集看过多少」。这里用独立 prefs key 存一份
@@ -438,7 +444,7 @@ class Library(context: Context) {
         danmakuSpeed = defaults.danmakuSpeed
         danmakuRows = defaults.danmakuRows
         danmakuMergeRepeat = false
-        danmakuFollowRotation = true
+        controlFollowRotation = true
         autoDowngradeNonAligned = false
     }
 
@@ -448,7 +454,8 @@ class Library(context: Context) {
         state().settings = defaults
         prefs.edit().remove("videoInfoMode").remove("showNetworkSpeed")
             .remove("persistentProgress").remove("showScreenBack")
-            .remove("danmakuMergeRepeat").remove("danmakuFollowRotation")
+            .remove("danmakuMergeRepeat")
+            .remove("danmakuFollowRotation").remove("controlFollowRotation")
             .remove("autoDowngradeNonAligned").apply()
         writes.submit(mapOf(
             "quality" to { defaults.quality }, "playbackSpeed" to { defaults.speed },

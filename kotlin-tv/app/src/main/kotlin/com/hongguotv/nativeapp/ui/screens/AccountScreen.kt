@@ -580,7 +580,7 @@ private fun CountryCodePicker(
     AlertDialog(
         onDismissRequest = onDismiss,
         // 无人观看：AlertDialog 是独立 Window，主窗口遮罩盖不到，
-        // 这里跟随全局阶段压暗/全黑，并吞掉唤醒用的第一下输入。
+        // 这里跟随全局阶段压暗，并吞掉唤醒用的第一下输入。
         modifier = Modifier.idleAware(),
         containerColor = Color(0xFF141821),
         title = {

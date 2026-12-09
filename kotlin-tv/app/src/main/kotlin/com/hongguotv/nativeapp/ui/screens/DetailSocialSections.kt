@@ -148,7 +148,7 @@ fun CreatorSheet(
         Box(
             Modifier
                 .fillMaxSize()
-                // 无人观看：跟随全局阶段压暗/全黑，并吞掉唤醒用的第一下输入。
+                // 无人观看：跟随全局阶段压暗，并吞掉唤醒用的第一下输入。
                 .idleAware()
                 .background(Color(0xA8060910)),
             contentAlignment = Alignment.Center,
@@ -291,7 +291,7 @@ fun ReviewSheet(
         Box(
             Modifier
                 .fillMaxSize()
-                // 无人观看：跟随全局阶段压暗/全黑，并吞掉唤醒用的第一下输入。
+                // 无人观看：跟随全局阶段压暗，并吞掉唤醒用的第一下输入。
                 .idleAware()
                 .background(Color(0xA8060910)),
             contentAlignment = Alignment.Center,
