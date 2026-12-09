@@ -97,6 +97,7 @@ import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.data.AccountState
 import com.hongguotv.nativeapp.ui.data.LibraryState
 import com.hongguotv.nativeapp.ui.data.LoginMode
+import com.hongguotv.nativeapp.ui.idleAware
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -578,6 +579,9 @@ private fun CountryCodePicker(
     var editing by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
+        // 无人观看：AlertDialog 是独立 Window，主窗口遮罩盖不到，
+        // 这里跟随全局阶段压暗/全黑，并吞掉唤醒用的第一下输入。
+        modifier = Modifier.idleAware(),
         containerColor = Color(0xFF141821),
         title = {
             Text(
@@ -1177,6 +1181,7 @@ private fun AccountCenter(
         val cloudCount = state.cloudFavorites + state.cloudHistory
         AlertDialog(
             onDismissRequest = { showSyncConfirm = false },
+            modifier = Modifier.idleAware(),
             containerColor = Color(0xFF141821),
             title = {
                 Text("开启云同步", color = Paper.Pure, fontWeight = FontWeight.Bold)
@@ -1233,6 +1238,7 @@ private fun AccountCenter(
     if (showSyncGateTip) {
         AlertDialog(
             onDismissRequest = { showSyncGateTip = false },
+            modifier = Modifier.idleAware(),
             containerColor = Color(0xFF141821),
             title = { Text("需要先开启云同步", color = Paper.Pure, fontWeight = FontWeight.Bold) },
             text = {

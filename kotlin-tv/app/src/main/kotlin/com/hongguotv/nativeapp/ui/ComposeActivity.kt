@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -49,12 +50,16 @@ class ComposeActivity : ComponentActivity() {
     private var screenOnLockReleased = false
     private var idleTicking = false
     /**
-     * 全黑唤醒时已吞掉这次按键的时间窗（elapsedRealtime 毫秒）。
+     * 全黑唤醒时已吞掉这次按键的时间窗（elapsedRealtime 毫秒）与「还没等到 UP」标记。
      *
      * 不用「等 UP 到达再复位」的布尔标记：个别遥控器/系统会把 UP 吞掉，一旦等不到 UP，
      * 标记会永久为真，应用从此再也收不到任何按键。用短时间窗，超时自动失效。
      */
     private var swallowKeyUpUntil = 0L
+    private var swallowKeyPending = false
+
+    /** 触摸（鼠标/触屏遥控器）唤醒时的手势吞掉窗口，同一次手势的 MOVE/UP 一并丢弃。 */
+    private var swallowTouchUntil = 0L
 
     private val idleTick = object : Runnable {
         override fun run() {
@@ -67,30 +72,64 @@ class ComposeActivity : ComponentActivity() {
     /**
      * 遥控器按键统一走这里打点；onUserInteraction 只覆盖触摸，收不到遥控器。
      *
-     * 只要处于变暗或全黑（含已撤常亮锁），第一下按键只用来点亮，不再传给界面：
-     * 画面暗着的时候用户根本看不清焦点在哪，按一下返回可能直接退回桌面，按键一律先亮屏。
-     * 长按重复的 DOWN 与随后的 UP 一并吞掉，保证界面收到的是完整事件。
+     * 变暗或全黑时，第一下按键只用来点亮，不再传给界面：画面暗着的时候用户根本看不清
+     * 焦点在哪，按一下返回可能直接退回桌面。音量/静音键例外——它们不改界面状态，
+     * 点亮的同时照常生效，否则调音量得按两次。
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_UP) {
-            if (SystemClock.elapsedRealtime() <= swallowKeyUpUntil) {
-                swallowKeyUpUntil = 0L
-                return true
+        val now = SystemClock.elapsedRealtime()
+        when (event.action) {
+            KeyEvent.ACTION_UP -> {
+                if (swallowKeyPending) {
+                    swallowKeyPending = false
+                    if (now <= swallowKeyUpUntil) return true
+                }
+                return super.dispatchKeyEvent(event)
             }
-            return super.dispatchKeyEvent(event)
-        }
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            val now = SystemClock.elapsedRealtime()
-            val wasIdle = idleStage != IdleStage.NONE ||
-                screenOnLockReleased ||
-                now <= swallowKeyUpUntil
-            noteUserInteraction()
-            if (wasIdle) {
-                swallowKeyUpUntil = now + WAKE_SWALLOW_MS
-                return true
+
+            KeyEvent.ACTION_DOWN -> {
+                val wasIdle = idleStage != IdleStage.NONE || screenOnLockReleased
+                noteUserInteraction()
+                if (wasIdle) {
+                    if (event.keyCode in AudioKeyCodes) return super.dispatchKeyEvent(event)
+                    swallowKeyUpUntil = now + WAKE_SWALLOW_MS
+                    swallowKeyPending = true
+                    return true
+                }
+                // 长按产生的重复 DOWN 属于刚才那次被吞的按键，一并吞掉；
+                // 但用户松开后立刻又按的一下（repeatCount == 0）必须放行，否则连按会丢键。
+                if (swallowKeyPending) {
+                    if (event.repeatCount > 0) {
+                        swallowKeyUpUntil = now + WAKE_SWALLOW_MS
+                        return true
+                    }
+                    // 新的一次按键：上次那个 UP 大概被系统吞了，先清标记再放行。
+                    swallowKeyPending = false
+                }
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    /**
+     * 触摸同理：变暗或全黑时的第一下手势只唤醒，不落到界面。
+     * 否则画面暗着看不出焦点，鼠标点一下就可能点在「退出」或直接提交预约。
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (idleStage != IdleStage.NONE || screenOnLockReleased) {
+                noteUserInteraction()
+                swallowTouchUntil = now + WAKE_SWALLOW_MS
+                return true
+            }
+            // 新手势开始：上一次唤醒留下的窗口立刻失效，否则会连带吞掉这一次的 MOVE/UP。
+            swallowTouchUntil = 0L
+        } else if (now <= swallowTouchUntil) {
+            // 同一次手势里 DOWN 已被吞，后续 MOVE/UP 也一并丢弃，避免残缺事件进入界面。
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onUserInteraction() {
@@ -168,6 +207,10 @@ class ComposeActivity : ComponentActivity() {
         lastInteractionAt = SystemClock.elapsedRealtime()
         idleStage = IdleStage.NONE
         viewModel.setIdleStage(IdleStage.NONE)
+        // 上一次在前台留下的「已吞一次按键」状态一并清掉，否则回来后第一下按键的 UP 会被误吞。
+        swallowKeyPending = false
+        swallowKeyUpUntil = 0L
+        swallowTouchUntil = 0L
         runCatching {
             window.attributes = window.attributes.apply { screenBrightness = -1f }
         }

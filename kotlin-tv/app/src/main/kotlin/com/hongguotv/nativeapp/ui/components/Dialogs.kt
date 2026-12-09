@@ -260,6 +260,8 @@ fun SliderDialog(
             Modifier
                 .widthIn(min = d(360), max = d(480))
                 .clip(RoundedCornerShape(d(24)))
+                // 无人观看：独立 Window，跟随全局阶段压暗/全黑并吞掉唤醒用的第一下输入。
+                .idleAware()
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
                 .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
                 .padding(d(26)),

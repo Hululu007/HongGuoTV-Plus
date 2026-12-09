@@ -13,6 +13,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import com.hongguotv.nativeapp.ui.data.IdleStage
 
 /**
@@ -35,6 +38,16 @@ val LocalIdleStage = compositionLocalOf { IdleStage.NONE }
 val LocalIdleWakeup = compositionLocalOf<() -> Unit> { {} }
 
 /**
+ * 音量类按键：不属于界面操作，唤醒时点亮的同时照常生效。
+ * 吞掉它们会让「调音量」变成按两次，而屏幕上本来就有系统音量条反馈。
+ */
+internal val AudioKeyCodes = intArrayOf(
+    android.view.KeyEvent.KEYCODE_VOLUME_UP,
+    android.view.KeyEvent.KEYCODE_VOLUME_DOWN,
+    android.view.KeyEvent.KEYCODE_VOLUME_MUTE,
+)
+
+/**
  * 无人观看遮罩：盖在整个应用之上（所有页面），但盖不到 Dialog 自己的 Window。
  * 变暗阶段半透明压暗，全黑阶段整屏纯黑；纯绘制层——不设焦点、不拦按键。
  *
@@ -52,10 +65,13 @@ fun IdleStageOverlay(stage: IdleStage, modifier: Modifier = Modifier) {
 
 /**
  * 自绘弹窗（Dialog / ChoiceDialog 等独立 Window）专用修饰符：
- * 跟随全局阶段压暗或全黑，并在任意按键时把交互回报给 Activity。
+ * 跟随全局阶段压暗或全黑，并在任意按键/点击时把交互回报给 Activity。
  *
- * 变暗或全黑时的第一下按键在这里被消费，不交给按钮——画面暗着看不清焦点，
- * 按一下确定就把预约提交了。这一下只负责点亮，第二次按键才正常生效。
+ * 变暗或全黑时的第一下输入在这里被消费，不交给按钮——画面暗着看不清焦点，
+ * 按一下确定就把预约提交了。这一下只负责点亮，第二次输入才正常生效。
+ *
+ * 按键和触摸都要拦：Dialog 是自己的 Window，Activity.dispatchKeyEvent 与
+ * dispatchTouchEvent 都收不到它的事件，这条通道是弹窗唯一的唤醒路径。
  */
 @Composable
 fun Modifier.idleAware(): Modifier {
@@ -70,7 +86,20 @@ fun Modifier.idleAware(): Modifier {
         .onPreviewKeyEvent {
             val wasIdle = stage != IdleStage.NONE
             wakeup()
-            wasIdle
+            // 音量键与主窗口保持一致：点亮归点亮，音量照常调。
+            wasIdle && it.nativeKeyEvent.keyCode !in AudioKeyCodes
+        }
+        .pointerInput(stage) {
+            if (stage == IdleStage.NONE) return@pointerInput
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (event.type == PointerEventType.Press) {
+                        wakeup()
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
         }
         .drawWithContent {
             drawContent()

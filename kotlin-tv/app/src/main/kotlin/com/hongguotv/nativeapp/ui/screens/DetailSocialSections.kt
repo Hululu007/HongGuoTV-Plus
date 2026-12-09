@@ -71,6 +71,7 @@ import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.data.CreatorState
 import com.hongguotv.nativeapp.ui.data.ReviewState
+import com.hongguotv.nativeapp.ui.idleAware
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -145,7 +146,11 @@ fun CreatorSheet(
                 }
         }
         Box(
-            Modifier.fillMaxSize().background(Color(0xA8060910)),
+            Modifier
+                .fillMaxSize()
+                // 无人观看：跟随全局阶段压暗/全黑，并吞掉唤醒用的第一下输入。
+                .idleAware()
+                .background(Color(0xA8060910)),
             contentAlignment = Alignment.Center,
         ) {
             Column(
@@ -284,7 +289,11 @@ fun ReviewSheet(
                 }
         }
         Box(
-            Modifier.fillMaxSize().background(Color(0xA8060910)),
+            Modifier
+                .fillMaxSize()
+                // 无人观看：跟随全局阶段压暗/全黑，并吞掉唤醒用的第一下输入。
+                .idleAware()
+                .background(Color(0xA8060910)),
             contentAlignment = Alignment.Center,
         ) {
             Column(

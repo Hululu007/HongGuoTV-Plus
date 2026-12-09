@@ -77,6 +77,7 @@ import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.rememberQrImage
 import com.hongguotv.nativeapp.ui.data.CastPhase
 import com.hongguotv.nativeapp.ui.data.CastState
+import com.hongguotv.nativeapp.ui.idleAware
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -582,6 +583,8 @@ private fun CandidateDialog(
             Modifier
                 .fillMaxWidth(0.82f)
                 .widthIn(max = d(980))
+                // 无人观看：独立 Window，跟随全局阶段压暗/全黑并吞掉唤醒用的第一下输入。
+                .idleAware()
                 .clip(RoundedCornerShape(d(26)))
                 .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0C0F17))))
                 .border(d(1f), Gold.Core.copy(alpha = 0.22f), RoundedCornerShape(d(26)))

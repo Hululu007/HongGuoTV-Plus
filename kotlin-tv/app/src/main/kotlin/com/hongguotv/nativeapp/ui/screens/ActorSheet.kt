@@ -55,6 +55,7 @@ import com.hongguotv.nativeapp.ui.components.RoundIconButton
 import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.data.ActorState
+import com.hongguotv.nativeapp.ui.idleAware
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
@@ -136,6 +137,8 @@ fun ActorSheet(
         Box(
             Modifier
                 .fillMaxSize()
+                // 无人观看：跟随全局阶段压暗/全黑，并吞掉唤醒用的第一下输入。
+                .idleAware()
                 // 系统 Dialog 自己还会叠一层 dim，这里只补到「详情页明显退后」的程度，
                 // 拉满会变成纯黑，弹窗看着像换了一页。
                 .background(Color(0xA8060910)),
