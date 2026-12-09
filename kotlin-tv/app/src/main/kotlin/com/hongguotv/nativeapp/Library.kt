@@ -408,6 +408,10 @@ class Library(context: Context) {
     var screenRotation: VideoRotation
         get() = state().settings.rotation
         set(value) { if (value != screenRotation) { state().settings = state().settings.copy(rotation = value); put("screenRotation", value.name) } }
+    /** 旋转范围：设备本地偏好（不进云备份），决定播放页旋转图标可切的角度集合，默认横竖旋转。 */
+    var rotationScope: RotationScope
+        get() = RotationScope.fromStored(prefs.getString("rotationScope", null))
+        set(value) { prefs.edit().putString("rotationScope", value.name).apply() }
     var showClock: Boolean
         get() = state().settings.showClock
         set(value) { if (value != showClock) { state().settings = state().settings.copy(showClock = value); put("showClock", value) } }
@@ -445,6 +449,7 @@ class Library(context: Context) {
         danmakuRows = defaults.danmakuRows
         danmakuMergeRepeat = false
         controlFollowRotation = true
+        rotationScope = RotationScope.HORIZONTAL_VERTICAL
         autoDowngradeNonAligned = false
     }
 
@@ -456,6 +461,7 @@ class Library(context: Context) {
             .remove("persistentProgress").remove("showScreenBack")
             .remove("danmakuMergeRepeat")
             .remove("danmakuFollowRotation").remove("controlFollowRotation")
+            .remove("rotationScope")
             .remove("autoDowngradeNonAligned").apply()
         writes.submit(mapOf(
             "quality" to { defaults.quality }, "playbackSpeed" to { defaults.speed },

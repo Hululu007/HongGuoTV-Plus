@@ -41,6 +41,7 @@ import com.hongguotv.core.TheaterFilterGroup
 import com.hongguotv.nativeapp.SyncStore
 import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
+import com.hongguotv.core.RotationScope
 import com.hongguotv.core.AppUpdate
 import com.hongguotv.core.AppUpdateRepository
 import com.hongguotv.core.DanmakuPrefs
@@ -4212,6 +4213,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         showClock = library.showClock,
         frameMode = library.frameMode.name,
         screenRotation = library.screenRotation.name,
+        rotationScope = library.rotationScope.name,
         danmakuOpacity = library.danmakuOpacity,
         danmakuFont = library.danmakuFont,
         danmakuSpeed = library.danmakuSpeed,
@@ -4288,8 +4290,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setScreenRotation(rotation: VideoRotation) {
-        library.screenRotation = rotation
-        toast("画面旋转 · ${rotation.label}")
+        // 横竖范围下不允许停在 90/180（罗盘置灰项），兜底归 0°。
+        val safe = if (library.rotationScope == RotationScope.HORIZONTAL_VERTICAL &&
+            rotation != VideoRotation.R0 && rotation != VideoRotation.R270) VideoRotation.R0 else rotation
+        library.screenRotation = safe
+        toast("画面旋转 · ${safe.label}")
+    }
+
+    fun setRotationScope(scope: RotationScope) {
+        library.rotationScope = scope
+        // 横竖模式没有 90/180，若当前默认角度落在其中则归 0°。
+        if (scope == RotationScope.HORIZONTAL_VERTICAL &&
+            library.screenRotation != VideoRotation.R0 && library.screenRotation != VideoRotation.R270) {
+            library.screenRotation = VideoRotation.R0
+        }
+        touchSettings()
+        toast("旋转范围 · ${scope.label}")
     }
 
     fun resetPlaybackPreferences() {

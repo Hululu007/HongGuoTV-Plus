@@ -3257,7 +3257,7 @@ class PlayerSession(
     }
 
     /**
-     * 旋转图标单击：0→90→180→270→0（会话内，不写全局设置；退出重进回到设置默认值）。
+     * 旋转图标单击：按旋转范围跳档（横竖 0⇄270，360 为 0→90→180→270→0），会话内不写全局设置。
      *
      * 只有跨 0° 边界（0°↔非0°，usesTexture 变化）才需要重建 surface——
      * 0° 用 SurfaceView、非 0° 用 TextureView，ExoPlayer 不能在这两种 surface 间热切，
@@ -3269,7 +3269,8 @@ class PlayerSession(
     fun rotateScreen() {
         if (released) return
         val previous = screenRotation
-        val next = previous.next()
+        // 按用户设置的旋转范围取下一档：横竖 0⇄270，360 四档循环。
+        val next = previous.next(library.rotationScope)
         val rebuild = !dualVideoLayers && VideoRotation.requiresSurfaceRebuild(previous, next)
         if (rebuild) {
             val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)

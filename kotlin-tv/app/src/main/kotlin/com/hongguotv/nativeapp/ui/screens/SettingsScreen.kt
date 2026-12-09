@@ -97,12 +97,14 @@ import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
+import com.hongguotv.core.RotationScope
 import com.hongguotv.nativeapp.HeroSource
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.ui.components.AppDialog
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.Choice
 import com.hongguotv.nativeapp.ui.components.ChoiceDialog
+import com.hongguotv.nativeapp.ui.components.RotationDialog
 import com.hongguotv.nativeapp.ui.components.SliderDialog
 import com.hongguotv.nativeapp.ui.components.ComponentLicenseDialog
 import com.hongguotv.nativeapp.ui.components.SoftwareInfoDialog
@@ -170,6 +172,7 @@ fun SettingsScreen(
         }
     }
     var choice by remember { mutableStateOf<ChoiceRequest?>(null) }
+    var showRotationDialog by remember { mutableStateOf(false) }
     var slider by remember { mutableStateOf<SliderRequest?>(null) }
     var confirm by remember { mutableStateOf<ConfirmRequest?>(null) }
     var blockEditor by remember { mutableStateOf(false) }
@@ -331,7 +334,7 @@ fun SettingsScreen(
                 when (section) {
                     SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm) { choice = it }
                     SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { blockEditor = true }, { confirm = it })
-                    SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm, { choice = it }) { slider = it }
+                    SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm, { choice = it }, { slider = it }) { showRotationDialog = true }
                     SettingsSection.CONTROL -> controlPanel(snapshot, vm) { choice = it }
                     SettingsSection.LAYOUT -> layoutPanel(
                         snapshot = snapshot,
@@ -371,6 +374,15 @@ fun SettingsScreen(
         }
     }
 
+    if (showRotationDialog) {
+        RotationDialog(
+            scope = RotationScope.fromStored(snapshot.rotationScope),
+            rotation = VideoRotation.fromStored(snapshot.screenRotation),
+            onScope = { vm.setRotationScope(it) },
+            onRotation = { vm.setScreenRotation(it) },
+            onDismiss = { showRotationDialog = false },
+        )
+    }
     choice?.let { request ->
         ChoiceDialog(
             title = request.title,
@@ -747,6 +759,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
     vm: AppViewModel,
     onChoice: (ChoiceRequest) -> Unit,
     onSlider: (SliderRequest) -> Unit,
+    onRotation: () -> Unit,
 ) {
     item {
         SettingRow(
@@ -841,17 +854,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearancePanel(
     item {
         SettingRow(
             title = "画面旋转",
-            description = "播放页画面默认旋转角度，仅作用于播放器",
-            value = VideoRotation.fromStored(snapshot.screenRotation).label,
-            onClick = {
-                onChoice(
-                    ChoiceRequest(
-                        "画面旋转",
-                        VideoRotation.entries.map { Choice(it.name, it.label) },
-                        VideoRotation.fromStored(snapshot.screenRotation).name,
-                    ) { vm.setScreenRotation(VideoRotation.fromStored(it)) },
-                )
-            },
+            description = "旋转范围与播放页默认角度，仅作用于播放器",
+            value = "${RotationScope.fromStored(snapshot.rotationScope).label} · ${VideoRotation.fromStored(snapshot.screenRotation).label}",
+            onClick = onRotation,
         )
     }
     item {

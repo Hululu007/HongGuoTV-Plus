@@ -6,6 +6,16 @@ enum class VideoFrameMode(val label: String) {
     companion object { fun fromStored(value: String?)=entries.firstOrNull { it.name==value } ?: FIT }
 }
 
+/** 旋转范围：决定播放页旋转图标可切换的角度集合。设备本地偏好。 */
+enum class RotationScope(val label: String) {
+    HORIZONTAL_VERTICAL("横竖旋转"), // 只有 0° / 270°
+    FULL("360°旋转");                // 0/90/180/270
+    companion object {
+        /** 默认值横竖旋转 0°：无 key 或非法值（含老用户升级）统一回落到横竖旋转。 */
+        fun fromStored(value: String?) = entries.firstOrNull { it.name == value } ?: HORIZONTAL_VERTICAL
+    }
+}
+
 /** 画面旋转档位：作用于播放页画面的顺时针旋转角度，全局设置，仅在播放页生效。 */
 enum class VideoRotation(val label: String, val degree: Int) {
     R0("0°", 0), R90("90°", 90), R180("180°", 180), R270("270°", 270);
@@ -14,6 +24,20 @@ enum class VideoRotation(val label: String, val degree: Int) {
         fun fromDegree(degree: Int)=entries.firstOrNull { it.degree==degree } ?: R0
         /** 单击循环：0→90→180→270→0。 */
         fun VideoRotation.next()=entries[(ordinal + 1) % entries.size]
+
+        /**
+         * 按旋转范围取下一档。
+         * - FULL：原四档循环；
+         * - HORIZONTAL_VERTICAL：0°⇄270° 一步到位；若当前是 90/180（范围外的历史值），先归 0°。
+         */
+        fun VideoRotation.next(scope: RotationScope)=when (scope) {
+            RotationScope.FULL -> next()
+            RotationScope.HORIZONTAL_VERTICAL -> when (degree) {
+                270 -> R0
+                0 -> R270
+                else -> R0 // 90/180 兜底归横屏
+            }
+        }
 
         /** 非 0° 旋转必须走 TextureView（SurfaceView 的 View.rotation 在部分系统上不可靠）。 */
         fun usesTexture(rotation: VideoRotation)=rotation.degree != 0

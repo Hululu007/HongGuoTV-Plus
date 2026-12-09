@@ -1364,15 +1364,9 @@ fun PlayerScreen(
                             // 旋转态：播控逻辑宽度从 1920 掉到 1080，减掉两侧 gutter 只剩 948。
                             // 10 个 chip 自然宽 859 + 9 个 10dp 间距 = 949，正好卡在边界上，
                             // 字号调大 5% 就会把最后一项顶掉、焦点移到看不见的位置。
-                            // 所以按语义拆两行「看什么 / 怎么播」+「画面与辅助」，
-                            // 并把遥控提示移到选项行上方右对齐——它原来靠 weight(1f) 吃剩余宽度，
-                            // 旋转后剩余是负数，留在行尾只会被压没。
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) { remoteHintText() }
-                            Spacer(Modifier.height(d(8)))
+                            // 所以按语义拆两行「看什么 / 怎么播」+「画面与辅助」。
+                            // 「左/右 快退快进」那行提示在播控非 0° 时整行隐藏（见下方 else 分支同款判断），
+                            // 不再占用旋转态本就紧张的纵向空间。
                             Row(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(d(10)),
@@ -1413,8 +1407,7 @@ fun PlayerScreen(
                                         controlsVisible = false
                                     },
                                 )
-                                FrameBadgeChip(session.frameMode) { frameDialog = true }
-                                RotationBadgeChip(session.screenRotation) { session.rotateScreen() }
+                                // 定时图标紧跟弹幕设置，与横排顺序一致——旋转后不再掉到行尾。
                                 SleepBadgeChip(
                                     on = sleepState.badgeOn,
                                     description = if (sleepState.badgeOn) "定时已开启，${sleepState.summaryText}" else "定时关闭",
@@ -1422,6 +1415,8 @@ fun PlayerScreen(
                                     sleepOpen = true
                                     controlsVisible = false
                                 }
+                                FrameBadgeChip(session.frameMode) { frameDialog = true }
+                                RotationBadgeChip(session.screenRotation) { session.rotateScreen() }
                             }
                         } else {
                             // 横排：一行放得下，提示仍留在行尾，与改动前完全一致。
@@ -1462,8 +1457,12 @@ fun PlayerScreen(
                                     }
                                     FrameBadgeChip(session.frameMode) { frameDialog = true }
                                     RotationBadgeChip(session.screenRotation) { session.rotateScreen() }
-                                    Spacer(Modifier.weight(1f))
-                                    remoteHintText()
+                                    // 「左/右 快退快进」提示只在播控 0° 时显示；非 0°（含 180°）不再显示。
+                                    // 90/270° 由上方 controlSwapped 分支整体隐藏，这里只兜住 180° 这个漏网角度。
+                                    if (controlRotation == 0) {
+                                        Spacer(Modifier.weight(1f))
+                                        remoteHintText()
+                                    }
                                 }
                             }
                         }
@@ -2372,13 +2371,16 @@ private fun RotationBadgeChip(rotation: VideoRotation, onClick: () -> Unit) {
                 tint = if (focused) Color.White else Paper.Secondary,
                 modifier = Modifier.size(d(18)),
             )
+            // 角度是 1~3 位数（0/90/180/270）：固定圆形 d(14) 放不下三位数，会被裁成「18」「27」。
+            // 改成高度固定、宽度由内容撑开的胶囊，与定时角标同款，四种角度都能完整显示。
             Box(
                 Modifier
                     .offset(x = d(9), y = d(9))
-                    .size(d(14))
-                    .clip(CircleShape)
+                    .height(d(13))
+                    .clip(RoundedCornerShape(d(5)))
                     .background(Color(0xE60A0C12))
-                    .border(d(0.8f), Color(0x66FFFFFF), CircleShape),
+                    .border(d(0.8f), Color(0x66FFFFFF), RoundedCornerShape(d(5)))
+                    .padding(horizontal = d(2.5f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(

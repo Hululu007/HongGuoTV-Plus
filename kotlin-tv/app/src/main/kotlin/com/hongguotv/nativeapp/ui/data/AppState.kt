@@ -213,6 +213,8 @@ data class SettingsSnapshot(
     val frameMode: String,
     /** 画面旋转档位名（VideoRotation.name），全局设置。给默认值兼容只构造部分字段的调用点（如预览测试）。 */
     val screenRotation: String = com.hongguotv.core.VideoRotation.R0.name,
+    /** 旋转范围名（RotationScope.name），默认横竖旋转。 */
+    val rotationScope: String = com.hongguotv.core.RotationScope.HORIZONTAL_VERTICAL.name,
     // ---- 弹幕细化 ----
     val danmakuOpacity: Int = 100,
     val danmakuFont: Int = 2,
