@@ -45,6 +45,15 @@ class AppUpdatesTest {
         val o = json(); o.getJSONObject("apk").put("sha256", "invalid")
         assertThrows(IllegalArgumentException::class.java) { AppUpdate.parse(o.toString()) }
     }
+    @Test fun android6ManifestIsAcceptedAndGatesCompatibility() {
+        // 应用最低支持已降到 Android 6（API 23），清单必须允许 23，否则自动更新在解析阶段就失败。
+        val update = AppUpdate.parse(json().put("minSdk", 23).toString())
+        assertEquals(23, update.minSdk)
+        assertTrue(update.newerThan(9, 23))
+        assertFalse(update.newerThan(9, 22))
+        assertThrows(IllegalArgumentException::class.java) { AppUpdate.parse(json().put("minSdk", 22).toString()) }
+    }
+
     @Test fun verifiedDownloadAtomicallyReplacesOldFile() = withFile { file ->
         file.writeText("previous"); val progress = mutableListOf<Int>()
         UpdateFiles.receive(ByteArrayInputStream(bytes), file, update(), progress::add)

@@ -235,8 +235,18 @@ jobs:
             test -s "$APK"
             echo "APK文件检查通过"
           fi
+          AAPT="$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)"
+          test -x "$AAPT"
+          BADGING="$("$AAPT" dump badging "$APK")"
+          MIN_SDK="$(printf '%s\n' "$BADGING" | sed -n "s/^sdkVersion:'\\([0-9][0-9]*\\)'.*/\\1/p")"
+          if [[ ! "$MIN_SDK" =~ ^[0-9]+$ ]]; then
+            echo "::error::无法从正式版APK读取有效的 minSdkVersion"
+            exit 1
+          fi
+          echo "APK实际最低系统版本：$MIN_SDK"
           SIZE="$(stat -c '%s' "$APK")"
           SHA256="$(sha256sum "$APK" | awk '{print $1}')"
+          echo "min_sdk=$MIN_SDK" >> "$GITHUB_OUTPUT"
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
           echo "APK大小：$SIZE 字节"
@@ -252,6 +262,7 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
           APK_SIZE: ${{ steps.apk.outputs.size }}
           APK_SHA256: ${{ steps.apk.outputs.sha256 }}
+          MIN_SDK: ${{ steps.apk.outputs.min_sdk }}
           RELEASE_NOTES: ${{ steps.notes.outputs.release_notes }}
         run: |
           set -euo pipefail
@@ -321,13 +332,14 @@ jobs:
             --arg notes "$RELEASE_NOTES" \
             --argjson versionCode "$VERSION_CODE" \
             --argjson size "$APK_SIZE" \
+            --argjson minSdk "$MIN_SDK" \
             '{
               schema: 1,
               packageName: "com.x.hongguotv",
               sourceCommit: $sourceCommit,
               versionCode: $versionCode,
               versionName: $versionName,
-              minSdk: 26,
+              minSdk: $minSdk,
               tag: $tag,
               apk: {
                 name: $apkName,
@@ -337,6 +349,10 @@ jobs:
               },
               notes: $notes
             }' > hongguoTV/latest.json
+          jq -e --argjson expected "$MIN_SDK" '.minSdk == $expected' hongguoTV/latest.json >/dev/null || {
+            echo "::error::正式版更新清单 minSdk 与 APK 实际最低系统版本不一致"
+            exit 1
+          }
           # Releases API 主线路读取 update.json；Raw 备用线路读取 latest.json，两份内容必须一致。
           cp hongguoTV/latest.json "$RUNNER_TEMP/release/latest.json"
           cp hongguoTV/latest.json "$RUNNER_TEMP/release/update.json"

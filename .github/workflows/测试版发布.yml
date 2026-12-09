@@ -213,8 +213,15 @@ jobs:
           BADGING="$("$AAPT" dump badging "$APK")"
           echo "$BADGING" | grep -F "package: name='com.x.hongguotv.bate' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"
           echo "包名、版本号和签名校验通过"
+          MIN_SDK="$(printf '%s\n' "$BADGING" | sed -n "s/^sdkVersion:'\\([0-9][0-9]*\\)'.*/\\1/p")"
+          if [[ ! "$MIN_SDK" =~ ^[0-9]+$ ]]; then
+            echo "::error::无法从测试版APK读取有效的 minSdkVersion"
+            exit 1
+          fi
+          echo "APK实际最低系统版本：$MIN_SDK"
           SIZE="$(stat -c '%s' "$APK")"
           SHA256="$(sha256sum "$APK" | awk '{print $1}')"
+          echo "min_sdk=$MIN_SDK" >> "$GITHUB_OUTPUT"
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
           echo "APK大小：$SIZE 字节"
@@ -230,6 +237,7 @@ jobs:
           RELEASE_NOTES: ${{ steps.notes.outputs.release_notes }}
           APK_SIZE: ${{ steps.apk.outputs.size }}
           APK_SHA256: ${{ steps.apk.outputs.sha256 }}
+          MIN_SDK: ${{ steps.apk.outputs.min_sdk }}
         run: |
           set -euo pipefail
           APK="$RUNNER_TEMP/test-release/HongguoTV-$VERSION_NAME.apk"
@@ -246,13 +254,14 @@ jobs:
             --arg notes "$RELEASE_NOTES" \
             --argjson versionCode "$VERSION_CODE" \
             --argjson size "$APK_SIZE" \
+            --argjson minSdk "$MIN_SDK" \
             '{
               schema: 1,
               packageName: "com.x.hongguotv.bate",
               sourceCommit: $sourceCommit,
               versionCode: $versionCode,
               versionName: $versionName,
-              minSdk: 26,
+              minSdk: $minSdk,
               tag: $tag,
               apk: {
                 name: $apkName,
@@ -262,6 +271,10 @@ jobs:
               },
               notes: $notes
             }' > test-update/latest.json
+          jq -e --argjson expected "$MIN_SDK" '.minSdk == $expected' test-update/latest.json >/dev/null || {
+            echo "::error::测试版更新清单 minSdk 与 APK 实际最低系统版本不一致"
+            exit 1
+          }
           cp test-update/latest.json "$RUNNER_TEMP/test-release/update.json"
           printf '%s  %s\n' "$APK_SHA256" "HongguoTV-$VERSION_NAME.apk" > "$RUNNER_TEMP/test-release/SHA256SUMS"
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF

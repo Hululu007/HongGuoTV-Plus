@@ -69,7 +69,9 @@ data class AppUpdate(val versionCode: Long, val versionName: String, val minSdk:
             val update = AppUpdate(o.getLong("versionCode"), manifestVersionName, o.getInt("minSdk"),
                 manifestTag, manifestApkName, apk.getLong("size"), apk.getString("sha256").lowercase(), o.optString("notes").take(1500),
                 apk.optString("url").takeIf { it.isNotBlank() } ?: fallbackDownloadUrl)
-            require(update.versionCode in 1..Int.MAX_VALUE.toLong() && update.minSdk in 26..100)
+            // 下限必须与 app/build.gradle.kts 的 minSdk 同步：应用已支持 Android 6（API 23），
+            // 清单写 23 是合法的；写死 26 会把「给 Android 6 的包」判成格式错误，自动更新直接失败。
+            require(update.versionCode in 1..Int.MAX_VALUE.toLong() && update.minSdk in 23..100)
             require(update.versionName.matches(Regex("[0-9][0-9A-Za-z.+-]{0,63}")))
             require(update.tag.matches(Regex(Regex.escape(releaseTagPrefix) + "[0-9][0-9A-Za-z.+-]{0,80}")))
             val expectedGitHubUrl = "https://github.com/$releaseRepository/releases/download/${update.tag}/${update.fileName}"
