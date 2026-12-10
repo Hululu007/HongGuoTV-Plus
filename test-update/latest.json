@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "adafa2a94696c5ea693aa750b5549e862bb57f7a",
-  "versionCode": 154,
-  "versionName": "0.0.154",
+  "sourceCommit": "97f11af6547afe3477771c0de84ae4253acf9685",
+  "versionCode": 155,
+  "versionName": "0.0.155",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.154",
+  "tag": "hongguotv-bate-v0.0.155",
   "apk": {
-    "name": "HongguoTV-0.0.154.apk",
-    "size": 6425169,
-    "sha256": "3f9b8a9592772c16d2234d2eb88e78146bfe3c7dc9b9fa5ea9bab9937fa5eabb",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.154/HongguoTV-0.0.154.apk"
+    "name": "HongguoTV-0.0.155.apk",
+    "size": 6425175,
+    "sha256": "0e6f94a2b19f4562e00a7e0126115ecb0d83642832b4afa34d0295aac1fdc3cd",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.155/HongguoTV-0.0.155.apk"
   },
-  "notes": "【其他功能与问题修复】\n- feat: 弹幕合并×N动效与默认开启、海报角标/剧种编码/完成态等系列优化\n- feat(同步): 本地上行落盘队列（outbox），看过的进度能可靠推到云端\n- fix(日历): 海报左上角「真人剧 / 漫剧」标签纠正"
+  "notes": "【焦点与遥控器】\n- feat: 焦点弹幕×1→×N递增、热度框统一、账号页横滑跟随列数+焦点边界"
 }
