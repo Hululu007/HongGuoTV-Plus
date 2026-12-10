@@ -1134,6 +1134,7 @@ private fun MainTabContent(
         Tab.ACCOUNT -> AccountScreen(
             state = state.account,
             library = state.library,
+            posterColumns = snapshot?.posterColumns ?: 0,
             onLogin = vm::startQrLogin,
             onSignOut = vm::signOut,
             onSwitchMode = vm::switchLoginMode,

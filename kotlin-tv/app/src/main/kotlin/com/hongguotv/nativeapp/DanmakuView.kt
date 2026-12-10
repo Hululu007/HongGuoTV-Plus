@@ -5,7 +5,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
@@ -72,6 +75,19 @@ class DanmakuView(
 
     /** 排程中间数据：正文 + 合并条数。repeat=1 表示未合并。 */
     private data class Prepared(val text: String, val color: Int, val at: Long, val repeat: Int)
+
+    /**
+     * 焦点弹幕：合并条数达到 [HOT_REPEAT_MIN] 的组，从滚动轨道里摘出来单独居中定格。
+     * [holdMs] 是按倍数算好的定格时长，[color]/[text] 沿用合并组的正文与颜色。
+     */
+    private data class Hot(
+        val text: String,
+        val color: Int,
+        val repeat: Int,
+        val at: Long,
+        val holdMs: Long,
+        val cacheKey: TextKey,
+    )
 
     // 描边衬底 + 纯色填充，只在烤位图时用；每帧绘制走 bitmapPaint。
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
@@ -143,8 +159,51 @@ class DanmakuView(
     private var cachedTextSize = 0f
     private var cachedStrokeWidth = 0f
 
+    // ---- 焦点弹幕绘制资源：金边红底胶囊 + 放大文字，独立字号与缓存 ----
+    private val hotFill = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val hotOutline = Paint(hotFill).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        color = Color.BLACK
+    }
+    /** 胶囊底：红金渐变，横向；焦点弹幕升格感来自它和普通滚动白字的对比。shader 在 updateMetrics 里建。 */
+    private val hotCapsule = Paint(Paint.ANTI_ALIAS_FLAG)
+    /** 胶囊金边。 */
+    private val hotCapsuleBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.rgb(255, 215, 130)
+    }
+    /** 焦点弹幕正文位图缓存（放大字号）；key=正文+颜色，与普通正文缓存分开。 */
+    private val hotTextCache = object : LinkedHashMap<TextKey, Bitmap>(HOT_CACHE_MAX, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TextKey, Bitmap>): Boolean =
+            size > HOT_CACHE_MAX
+    }
+    /**
+     * 焦点弹幕 ×N 后缀位图缓存（放大字号）。递增动效每帧换的是已烤好的后缀位图，
+     * 数字种类极少（×1..×N × 颜色），绝不挤占正文缓存、绝不逐帧烤字。
+     */
+    private val hotSuffixCache = object : LinkedHashMap<TextKey, Bitmap>(HOT_CACHE_MAX, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TextKey, Bitmap>): Boolean =
+            size > HOT_CACHE_MAX
+    }
+
     /** 当前这一集实际用到几条轨道；清屏只清到这里，比整块 lanes 省很多。 */
     private var contentRows = 0
+
+    // ---- 焦点弹幕（≥×10 居中定格，排队一次一条）----
+    /** 待播队列：本排程窗口内所有热点组，按 at 升序；不占滚动轨道。 */
+    private var hotQueue: List<Hot> = emptyList()
+    /**
+     * 已播水位线：记录已激活过的最后一条的媒体时间。用时间而非下标，重排/分批加载
+     * 换了队列对象也不会把播过的焦点重新播一遍；seek 后退时由 seekTo 清零。
+     */
+    private var hotPlayedThroughMs = Long.MIN_VALUE
+    /** 正在定格的那条，null 表示当前没有焦点弹幕。 */
+    private var hotActive: Hot? = null
+    /** 焦点弹幕开始显示的媒体时间；用它算定格时长与淡出，暂停时自然冻结。 */
+    private var hotStartMs = 0L
 
     // ---- 驱动：Handler 无条件自维持 ----
     private val main = Handler(Looper.getMainLooper())
@@ -238,6 +297,24 @@ class DanmakuView(
         lineHeightPx = maxOf(textHeightPx, textSize * 1.55f)
         val availableLanes = if (height <= 0) 0 else (height / lineHeightPx).toInt()
         lanes = availableLanes.coerceAtMost(maxRows).coerceAtLeast(0)
+
+        // 焦点弹幕：字号在正文基础上放大，描边按比例；胶囊渐变按实测高度居中铺满。
+        val hotSize = textSize * HOT_TEXT_SCALE
+        val hotStroke = ceil(hotSize / 12f).coerceAtLeast(1f)
+        hotFill.textSize = hotSize
+        hotOutline.textSize = hotSize
+        hotOutline.strokeWidth = hotStroke
+        hotFill.alpha = opacityAlpha
+        hotOutline.alpha = opacityAlpha
+        hotCapsuleBorder.strokeWidth = ceil(hotSize / 14f).coerceAtLeast(1.5f)
+        hotCapsuleBorder.alpha = opacityAlpha
+        val half = (height / 2f).coerceAtLeast(1f)
+        hotCapsule.shader = LinearGradient(
+            0f, 0f, width.coerceAtLeast(1).toFloat(), 0f,
+            intArrayOf(Color.rgb(150, 24, 34), Color.rgb(214, 74, 48), Color.rgb(232, 168, 96)),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP,
+        )
+        hotCapsule.alpha = opacityAlpha
     }
 
     /**
@@ -285,13 +362,34 @@ class DanmakuView(
             prepared
         }
 
+        // 焦点弹幕：合并条数达到阈值的组不进滚动轨道，单独进定格队列。
+        // 这一步是「全量统计」的关键——热点组的计数在合并阶段已完成，且不再经过下面
+        // 「轨道挤不下就 continue 丢弃」那道门，所以哪怕只显示 2 行、同屏看不见，
+        // 这 N 条也照样统计进去并升格为焦点弹幕。
+        val hot = ArrayList<Hot>()
+        val scrolling = ArrayList<Prepared>(effective.size)
+        for (p in effective) {
+            if (p.repeat >= HOT_REPEAT_MIN) {
+                hot += Hot(p.text, p.color, p.repeat, p.at, hotHoldMs(p.repeat), TextKey(p.text, p.color))
+            } else {
+                scrolling += p
+            }
+        }
+        hot.sortBy { it.at }
+        hotQueue = hot
+        // 水位线未初始化时（首次 bind/切集），把当前时间之前已过期的焦点跳过，
+        // 不补播历史热点。之后靠 advanceHot 推进水位线，重排不再改它。
+        if (hotPlayedThroughMs == Long.MIN_VALUE) {
+            for (h in hot) if (h.at + h.holdMs <= anchor) hotPlayedThroughMs = h.at
+        }
+
         val lastOnLane = arrayOfNulls<Scheduled>(lanes)
         val clearanceMs = LongArray(lanes)
-        val output = ArrayList<Scheduled>(effective.size)
+        val output = ArrayList<Scheduled>(scrolling.size)
         var maxLane = -1
         // 后缀最大宽度（" ×99"）只测一次缓存，用于轨道间距预留；数字位数再多也盖不住它。
         val suffixReserve = textWidthCache.getOrPut(SUFFIX_MEASURE_KEY) { fill.measureText(SUFFIX_MEASURE_TEXT) }
-        for ((text, color, at, repeat) in effective) {
+        for ((text, color, at, repeat) in scrolling) {
             // measureText 是 native 调用，同一文本（宽度与颜色无关）跨重排复用。
             val bodyWidthPx = textWidthCache.getOrPut(text) { fill.measureText(text) }
             if (bodyWidthPx <= 0f) continue
@@ -325,6 +423,42 @@ class DanmakuView(
         if (maxLane >= 0) contentRows = maxOf(contentRows, maxLane + 1)
     }
 
+    /**
+     * 焦点弹幕定格时长：随倍数增长，×10=2s、×20=3s、×30 起封顶 4s。
+     * 每多 10 条加 1 秒，够把 N 看清又不长时间挡画面。
+     */
+    private fun hotHoldMs(repeat: Int): Long =
+        (HOT_HOLD_BASE_MS + (repeat - HOT_REPEAT_MIN) / 10 * HOT_HOLD_STEP_MS)
+            .coerceAtMost(HOT_HOLD_MAX_MS)
+
+    /** 焦点弹幕剩余定格时间比例（1→0），末尾 [HOT_FADE_MS] 内淡出。 */
+    private fun hotFade(now: Long): Float {
+        val remain = hotStartMs + (hotActive?.holdMs ?: 0L) - now
+        return if (remain >= HOT_FADE_MS) 1f else (remain.toFloat() / HOT_FADE_MS).coerceIn(0f, 1f)
+    }
+
+    /**
+     * 推进焦点弹幕队列：没有正在显示、且下一条已到播放时间就激活它；
+     * 当前这条定格时间到（含淡出）就释放，让下一条接上。一次只显示一条。
+     * 用 at 水位线判断"播过没有"，重排/分批加载换队列对象也不会重播。
+     */
+    private fun advanceHot(now: Long) {
+        val cur = hotActive
+        if (cur != null) {
+            if (now < hotStartMs + cur.holdMs) return
+            hotActive = null
+        }
+        // 队首按 at 升序；跳过已播水位线之前的，找出第一条"已到播放时间"的焦点。
+        for (next in hotQueue) {
+            if (next.at <= hotPlayedThroughMs) continue
+            if (next.at > now) break
+            hotPlayedThroughMs = next.at
+            hotActive = next
+            hotStartMs = now
+            return
+        }
+    }
+
     private fun colorOf(comment: Danmaku): Int = when {
         colorMode == COLOR_MODE_COLORFUL -> {
             val seed = if (comment.id.isNotEmpty()) comment.id.hashCode()
@@ -352,11 +486,11 @@ class DanmakuView(
      */
     private fun drawFrame(canvas: Canvas, now: Long) {
         if (width <= 0 || height <= 0) return
+        advanceHot(now)
 
         val from = now - travelMs
         val first = firstStartingAfter(from)
         val end = firstStartingAfter(now)
-        if (first >= end) return
 
         // 只裁不画底：普通 View 每帧由系统重建 display list，上一帧内容不会残留；
         // 绝不能 drawColor(CLEAR)——会打穿下层视频合成露出黑底。
@@ -380,6 +514,10 @@ class DanmakuView(
             }
         }
         canvas.restore()
+
+        // 焦点弹幕画在滚动区之上、不受轨道 clip 限制：居中偏上定格，金边红底胶囊。
+        val hot = hotActive
+        if (hot != null) drawHot(canvas, hot, now)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -424,6 +562,90 @@ class DanmakuView(
             .also { textCache[item.cacheKey] = it }
 
     /**
+     * 画一条焦点弹幕：居中偏上、金边红底胶囊 + 放大文字。
+     * 定格期间文字 ×1→×N 递增（与普通弹幕同口径：200ms/步、N 大压缩到定格时长）；
+     * 胶囊按最终 ×N 宽度定宽，递增时只换右下角后缀位图，整条不抖、不位移。
+     * 最后 [HOT_FADE_MS] 淡出，整条（含胶囊）用同一 fade 系数。
+     */
+    private fun drawHot(canvas: Canvas, hot: Hot, now: Long) {
+        val fade = hotFade(now)
+        if (fade <= 0f) return
+        val body = hotBodyBitmap(hot)
+        // 胶囊按最终值定宽：递增时短数字右边留白、不把框顶来顶去，视觉重心稳定。
+        val finalSuffix = hotSuffixBitmap(hot.repeat, hot.color)
+        val padX = (hotFill.textSize * 0.5f).roundToInt()
+        val padY = (hotFill.textSize * 0.28f).roundToInt()
+        val capW = body.width + finalSuffix.width + padX * 2f
+        val capH = maxOf(body.height, finalSuffix.height) + padY * 2f
+        val left = (width - capW) / 2f
+        // 偏上居中：视觉重心落在画面上方三分之一，不压住字幕与下方主角。
+        val top = (height * HOT_VERTICAL_RATIO - capH / 2f).coerceAtLeast(0f)
+        val radius = capH / 2f
+        val rect = RectF(left, top, left + capW, top + capH)
+
+        val alpha = (opacityAlpha * fade).toInt().coerceIn(0, 255)
+        hotCapsule.alpha = alpha
+        hotCapsuleBorder.alpha = alpha
+        canvas.drawRoundRect(rect, radius, radius, hotCapsule)
+        canvas.drawRoundRect(rect, radius, radius, hotCapsuleBorder)
+        // bitmapPaint 携带整体透明度；淡出时让文字与胶囊同步消失。
+        bitmapPaint.alpha = alpha
+        canvas.drawBitmap(body, left + padX, top + padY, bitmapPaint)
+        // ×N 递增：起步就显示 ×1（与普通弹幕一致），当前数字的后缀位图从缓存取，
+        // 每帧只多一次 blit，不烤字。
+        val n = hotRepeatAt(now, hot)
+        canvas.drawBitmap(
+            hotSuffixBitmap(n, hot.color),
+            left + padX + body.width,
+            top + padY,
+            bitmapPaint,
+        )
+    }
+
+    /**
+     * 焦点弹幕 ×N 递增：按定格时间驱动，与普通弹幕 [Scheduled.repeatAt] 同口径。
+     * 每步 [REPEAT_STEP_MS]（200ms），N 太大时压缩步长以在定格时长内跳完；
+     * 起步显示 ×1，递增到 ×N 后稳定展示到淡出。
+     */
+    private fun hotRepeatAt(now: Long, hot: Hot): Int {
+        if (hot.repeat <= 1) return hot.repeat
+        val steps = hot.repeat - 1
+        val elapsed = now - hotStartMs
+        if (elapsed <= 0L) return 1
+        val growMs = (steps * REPEAT_STEP_MS).coerceAtMost(hot.holdMs)
+        if (elapsed >= growMs) return hot.repeat
+        return 1 + (elapsed * steps / growMs).toInt().coerceIn(0, steps)
+    }
+
+    /** 焦点弹幕正文位图（放大字号，含描边）；独立缓存，跨重排复用。 */
+    private fun hotBodyBitmap(hot: Hot): Bitmap =
+        hotTextCache[hot.cacheKey] ?: bakeHot(hot.text, hot.color)
+            .also { hotTextCache[hot.cacheKey] = it }
+
+    /** 焦点弹幕 ×N 后缀位图（放大字号）；递增每帧换的是这张已烤好的位图。 */
+    private fun hotSuffixBitmap(n: Int, color: Int): Bitmap {
+        val label = suffixLabel(n)
+        val key = TextKey(label, color)
+        return hotSuffixCache[key] ?: bakeHot(label, color).also { hotSuffixCache[key] = it }
+    }
+
+    /** 用放大的 hotFill/hotOutline 烤字；局部 Paint 不碰共享状态。 */
+    private fun bakeHot(text: String, color: Int): Bitmap {
+        val stroke = hotOutline.strokeWidth
+        val fill = Paint(hotFill).apply { this.color = color; alpha = 255 }
+        val outline = Paint(hotOutline).apply { alpha = 255 }
+        val metrics = fill.fontMetrics
+        val w = ceil(fill.measureText(text) + stroke).toInt().coerceAtLeast(1)
+        val h = ceil(metrics.descent - metrics.ascent + stroke).toInt().coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val baseline = -metrics.ascent + stroke / 2f
+        canvas.drawText(text, stroke / 2f, baseline, outline)
+        canvas.drawText(text, stroke / 2f, baseline, fill)
+        return bitmap
+    }
+
+    /**
      * 取（或烤）×N 后缀位图。独立小缓存，key=文本+颜色；数字种类极少（×2..×N），
      * 递增动效每帧只是换一个已烤好的位图，避免在 60fps 路径里 drawText。
      */
@@ -450,6 +672,21 @@ class DanmakuView(
                 for (n in 2..item.repeat) suffixBitmap(suffixLabel(n), item.color)
             }
         }
+        // 焦点弹幕：预热即将定格的热点的正文 + ×2..×N 全部后缀，
+        // 递增时每帧只是换一张已烤好的后缀位图，onDraw 全程零烤字。
+        for (hot in hotQueue) {
+            if (hot.at > horizon) break
+            hotBodyBitmap(hot)
+            for (n in 1..hot.repeat) hotSuffixBitmap(n, hot.color)
+        }
+    }
+
+    /** 清掉正在定格的焦点弹幕（切集/关开关时调用）。 */
+    private fun resetHot() {
+        hotQueue = emptyList()
+        hotPlayedThroughMs = Long.MIN_VALUE
+        hotActive = null
+        hotStartMs = 0L
     }
 
     /** 字号/描边变化会让位图与测得宽度都失真，整体重建；换集时也调用，尽早释放。 */
@@ -457,6 +694,8 @@ class DanmakuView(
         textCache.clear()
         suffixCache.clear()
         textWidthCache.clear()
+        hotTextCache.clear()
+        hotSuffixCache.clear()
     }
 
     // ---------------------------------------------------------------- 对外接口（保持兼容）
@@ -482,6 +721,7 @@ class DanmakuView(
     override fun setMergeRepeat(enabled: Boolean) {
         if (mergeRepeat == enabled) return
         mergeRepeat = enabled
+        resetHot()
         reschedule()
         invalidate()
     }
@@ -513,6 +753,7 @@ class DanmakuView(
         running = playingProvider()
         visibility = VISIBLE
         contentRows = 0
+        resetHot()
         updateMetrics()
         reschedule()
         needMore(position().coerceAtLeast(0L))
@@ -526,9 +767,13 @@ class DanmakuView(
         invalidate()
     }
 
-    /** 位置按绝对媒体时间计算，seek 后自然落到正确位置，无需清空。 */
+    /** 位置按绝对媒体时间计算，seek 后自然落到正确位置。 */
     override fun seekTo(positionMs: Long) {
         lastPumpAt = 0L
+        // 焦点弹幕按媒体时间播：水位线移到落点，落点之前的历史焦点不补播，
+        // 落点之后的新焦点照常播（seek 前进后退都对，不会连播一串历史热点）。
+        hotPlayedThroughMs = positionMs
+        hotActive = null
         invalidate()
     }
 
@@ -545,6 +790,7 @@ class DanmakuView(
         scheduleAnchorMs = 0L
         positionProvider = { 0L }
         contentRows = 0
+        resetHot()
         clearTextCache()
         // 不设 GONE：仅清空数据、running=false，tick 照常跑，重新 bind 后下一帧即恢复。
         invalidate()
@@ -579,6 +825,23 @@ class DanmakuView(
         private const val REPEAT_START_PCT = 38L
         /** 递增终点（行程百分比）。最晚此处跳到 ×N，留 10% 行程稳定展示最终值。 */
         private const val REPEAT_END_PCT = 90L
+
+        // ---- 焦点弹幕（≥×10 居中定格）----
+        /** 升格为焦点弹幕的合并条数阈值。 */
+        private const val HOT_REPEAT_MIN = 10
+        /** 定格基准：×10=2 秒；每多 10 条加 1 秒，×30 起封顶 4 秒。 */
+        private const val HOT_HOLD_BASE_MS = 2_000L
+        private const val HOT_HOLD_STEP_MS = 1_000L
+        private const val HOT_HOLD_MAX_MS = 4_000L
+        /** 定格末尾这段做淡出。 */
+        private const val HOT_FADE_MS = 500L
+        /** 焦点字号放大倍数（相对普通弹幕）。 */
+        private const val HOT_TEXT_SCALE = 1.5f
+        /** 垂直位置：画面高度的这个比例处居中（偏上，不压字幕）。 */
+        private const val HOT_VERTICAL_RATIO = 0.38f
+        /** 焦点文字位图缓存上限。 */
+        private const val HOT_CACHE_MAX = 48
+
         /** 后缀位图缓存上限。种类极少（×2..×N × 颜色），给 64 足够且不挤占内存。 */
         private const val SUFFIX_CACHE_MAX = 64
         /** 后缀宽度预留的测量文本/缓存 key。key 带 NUL 前缀，绝不与真实弹幕文本撞。 */

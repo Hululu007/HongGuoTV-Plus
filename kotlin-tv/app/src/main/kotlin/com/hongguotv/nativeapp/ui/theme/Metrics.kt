@@ -34,3 +34,21 @@ val ui: UiMetrics
 @Composable
 @ReadOnlyComposable
 fun d(value: Number): Dp = ui.dp(value.toFloat())
+
+/**
+ * 横滑货架的卡片宽度：按「每行几部」把父容器实测宽度等分铺满。
+ *
+ * 全站横滑货架（首页热播、剧场、账号页继续观看/收藏/预约）都走这一份算法，
+ * 保证同一台设备上同一个「海报列数」设置下，卡宽处处一致。
+ *
+ * [availableWidth] 必须传 BoxWithConstraints 的 maxWidth 实测值，不能用
+ * screenWidthDp（取整整数，与缩放后的 gutter/gap 混算会多露一条）。
+ * 自动（0）跟随屏幕：compact 屏 5 列、大屏 6 列；手动沿用所选 3~8 列。
+ */
+@Composable
+@ReadOnlyComposable
+fun shelfCardWidth(columns: Int, availableWidth: Dp): Dp {
+    val effective = if (columns in 3..8) columns else if (ui.compact) 5 else 6
+    val gap = d(16)
+    return (availableWidth - ui.gutter * 2 - gap * (effective - 1)) / effective
+}

@@ -288,10 +288,10 @@ fun HeatChip(
 @Composable
 private fun StaticHeatChip(text: String, modifier: Modifier, topTrim: Dp) {
     val trimPx = with(LocalDensity.current) { topTrim.toPx() }
-    val radiusPx = with(LocalDensity.current) { d(6).toPx() }
+    val radiusPx = with(LocalDensity.current) { d(7).toPx() }
     Box(
         modifier
-            .clip(RoundedCornerShape(d(6)))
+            .clip(RoundedCornerShape(d(7)))
             // 背景顶部内缩 topTrim，padding 不变 → 字与框底原位，只有框顶下降。
             .drawBehind {
                 drawRoundRect(
@@ -301,7 +301,7 @@ private fun StaticHeatChip(text: String, modifier: Modifier, topTrim: Dp) {
                     cornerRadius = CornerRadius(radiusPx),
                 )
             }
-            .padding(horizontal = d(7), vertical = d(2)),
+            .padding(horizontal = d(8), vertical = d(3)),
     ) {
         HeatText(text)
     }
@@ -312,10 +312,10 @@ private fun ShimmeringHeatChip(text: String, modifier: Modifier, topTrim: Dp) {
     val uiScale = ui.scale
     val sweep = rememberShimmerSweep()
     val trimPx = with(LocalDensity.current) { topTrim.toPx() }
-    val radiusPx = with(LocalDensity.current) { d(6).toPx() }
+    val radiusPx = with(LocalDensity.current) { d(7).toPx() }
     Box(
         modifier
-            .clip(RoundedCornerShape(d(6)))
+            .clip(RoundedCornerShape(d(7)))
             // 背景顶部内缩 topTrim，padding 不变 → 字与框底原位，只有框顶下降。
             .drawBehind {
                 drawRoundRect(
@@ -342,7 +342,7 @@ private fun ShimmeringHeatChip(text: String, modifier: Modifier, topTrim: Dp) {
                     size = Size(size.width, size.height - trimPx),
                 )
             }
-            .padding(horizontal = d(7), vertical = d(2)),
+            .padding(horizontal = d(8), vertical = d(3)),
     ) {
         HeatText(text)
     }
@@ -353,11 +353,10 @@ private fun HeatText(text: String) {
     Text(
         text,
         color = Color.White,
-        // 9sp + 更紧的内距：追剧页是 8 列窄卡，热度 chip 与「共 N 集」并排时，
-        // 原来的 10sp/8dp 内距会把整行顶出卡宽，chip 被裁掉一截，看着就是「挡住」。
-        // 热度是第二顺位信息，宁可在窄卡上缩小，也不能压住剧名和集数。
-        // 用 ui.sp(9) 而非写死 9.sp：字号随界面缩放一起放大，窄卡是同比例放大、不会撑破。
-        style = MaterialTheme.typography.labelSmall.copy(fontSize = ui.sp(9f), fontWeight = FontWeight.Bold),
+        // 与官方角标（爆剧/新剧）完全同一套尺寸：labelSmall 字号、d(8)/d(3) 内距、d(7) 圆角。
+        // 此前热度用 9sp/7dp/2dp、圆角 6dp，比官方角标小一圈，同一张卡上两枚标签一大一小很丑。
+        // 现在两枚 chip 只差配色与文案，视觉重量一致；字体仍随界面缩放（labelSmall 内含 scale）。
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
         maxLines = 1,
         // 必须显式省略：默认 Clip 会在 Row 的剩余宽度里把「8965万」裁成「896」，
         // 数字缺一位比缩小一号更难读。

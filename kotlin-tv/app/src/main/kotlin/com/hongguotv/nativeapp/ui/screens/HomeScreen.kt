@@ -86,6 +86,7 @@ import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
 import com.hongguotv.nativeapp.ui.theme.d
+import com.hongguotv.nativeapp.ui.theme.shelfCardWidth
 import com.hongguotv.nativeapp.ui.theme.ui
 import coil.imageLoader
 import coil.request.ImageRequest
@@ -609,14 +610,3 @@ private fun ShelfBlock(
     }
 }
 
-/** 按「每行几部」把父容器实测宽度等分铺满（与剧场页 GridCells.Fixed 同口径）。
- *  [availableWidth] 必须传 BoxWithConstraints 的 maxWidth 实测值，不能用 screenWidthDp
- *  （后者是取整整数，与缩放后的 gutter/gap 混算会漏出下一条海报）。
- *  自动（0）跟随屏幕：compact 屏 5 列、大屏 6 列；手动沿用所选 3~8 列。 */
-@Composable
-@androidx.compose.runtime.ReadOnlyComposable
-private fun shelfCardWidth(columns: Int, availableWidth: androidx.compose.ui.unit.Dp): androidx.compose.ui.unit.Dp {
-    val effective = if (columns in 3..8) columns else if (ui.compact) 5 else 6
-    val gap = d(16)
-    return (availableWidth - ui.gutter * 2 - gap * (effective - 1)) / effective
-}

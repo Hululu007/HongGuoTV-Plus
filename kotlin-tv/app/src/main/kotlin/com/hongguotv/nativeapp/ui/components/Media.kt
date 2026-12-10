@@ -83,6 +83,12 @@ fun PosterCard(
     onLongClick: (() -> Unit)? = null,
     focusRequester: FocusRequester? = null,
     upFocus: FocusRequester? = null,
+    /**
+     * 把「左」方向钉在指定节点上。横滑货架的第一张卡传自身 requester，
+     * 按左键就停在原地，不会被几何搜索抓到相邻栏（如账号页左栏的「立即同步」）。
+     * 不传时保持默认几何搜索，不影响其它页面。
+     */
+    leftFocus: FocusRequester? = null,
     completed: Boolean = false,
     /** 多选勾选态：null=不显示勾选框；true/false=显示已勾选/未勾选圆圈（右上角）。 */
     selection: Boolean? = null,
@@ -131,6 +137,7 @@ fun PosterCard(
                 // 焦点属性放在 clickable 之前（官方推荐顺序），方向定义与 requester 绑定更稳。
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
                 .focusUpTo(upFocus)
+                .then(if (leftFocus != null) Modifier.focusProperties { left = leftFocus } else Modifier)
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
                 .then(

@@ -33,12 +33,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridScope
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -111,6 +107,7 @@ import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
 import com.hongguotv.nativeapp.ui.theme.Signal
 import com.hongguotv.nativeapp.ui.theme.d
+import com.hongguotv.nativeapp.ui.theme.shelfCardWidth
 import com.hongguotv.nativeapp.ui.theme.ui
 
 /**
@@ -121,6 +118,8 @@ import com.hongguotv.nativeapp.ui.theme.ui
 fun AccountScreen(
     state: AccountState,
     library: LibraryState,
+    /** 设置里的「每行海报数」（0=自动）；与首页热播/剧场/追剧页同口径。 */
+    posterColumns: Int = 0,
     onLogin: () -> Unit,
     onSignOut: () -> Unit,
     onSwitchMode: (LoginMode) -> Unit,
@@ -143,6 +142,7 @@ fun AccountScreen(
         AccountCenter(
             state = state,
             library = library,
+            posterColumns = posterColumns,
             onSignOut = onSignOut,
             onOpenLibrary = onOpenLibrary,
             onDetail = onDetail,
@@ -1010,6 +1010,7 @@ private fun SyncSwitchEntry(
 private fun AccountCenter(
     state: AccountState,
     library: LibraryState,
+    posterColumns: Int = 0,
     onSignOut: () -> Unit,
     onOpenLibrary: (LibraryTab) -> Unit,
     onDetail: (Series) -> Unit,
@@ -1110,87 +1111,111 @@ private fun AccountCenter(
             Spacer(Modifier.weight(1f))
         }
 
-        // 右栏三排海报：继续观看 / 我的收藏 / 我的预约。海报用固定大尺寸，不随排数缩小；
-        // 整栏可上下滚动（verticalScroll），三排放不下时往下滚即可，海报始终保持大图。
-        // 右栏：三段（继续观看 / 我的收藏 / 我的预约）各是一组网格。
+        // 右栏三段货架：继续观看 / 我的收藏 / 我的预约，每段各自横滑（LazyRow）。
+        // 整栏上下滚动（verticalScroll），左右在段内横滑——这是遥控器最直觉的方向分工：
+        // 上下换「哪一类」，左右换「这一类里的哪一部」。
         //
-        // 原来是三条独立横滑（verticalScroll + 三个 LazyRow）：一屏能扫到 15~18 部，但每张偏小。
-        // 改成单一 LazyVerticalGrid 后单张放大约四成，代价是一屏只能看到 6~9 部；
-        // 账户页每段上限 10 部、本来就是「概览」，这个交换是值的。
+        // 卡宽走全站公共的 shelfCardWidth(postColumns, 实测宽度)：与首页热播、剧场、追剧
+        // 同一口径，跟随设置里的「海报列数」。此前这里写死 d(190)，改列数时账号页不动；
+        // 更早还并成过一个纵向大网格（海报又大、一屏只剩 6~9 部）。现在三者一并修正。
+        // 三段仍各自独立：同一部剧可能既在看又在收藏，合一段会出现两张一样的卡。
         //
-        // 不合并成一个大网格：同一部剧可能既在「继续观看」又在「收藏」里，
-        // 合并后会出现两张一模一样的卡，看着像数据重复；分组标题同时充当滚动锚点。
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(if (ui.compact) 2 else 3),
-            modifier = Modifier.weight(1f).fillMaxHeight(),
-            contentPadding = PaddingValues(start = d(32), end = d(32), top = d(6), bottom = d(28)),
-            horizontalArrangement = Arrangement.spacedBy(d(16)),
-            verticalArrangement = Arrangement.spacedBy(d(18)),
+        // 焦点：每段首卡的 left 钉在自身，横滑到最左再按左键不会跳到左栏的「立即同步」。
+        // 首页热播首卡左边是屏幕边缘、天然停住；账号页左边有左栏，必须显式钉住。
+        val historyFirst = remember { FocusRequester() }
+        val favoritesFirst = remember { FocusRequester() }
+        val reservationsFirst = remember { FocusRequester() }
+        BoxWithConstraints(
+            Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .verticalScroll(rememberScrollState()),
         ) {
-            accountSectionHeader("继续观看", mirrorHistory.size, first = true)
-            if (mirrorHistory.isEmpty()) {
-                accountSectionEmpty("目前还没有观看记录哦", Icons.Rounded.History, "history")
-            } else {
-                items(mirrorHistory.take(10), key = { "h:${it.series.id}" }) { progress ->
-                    PosterCard(
-                        series = progress.series,
-                        onClick = { onResume(progress.series) },
-                        fillWidth = true,
-                        // 已看完就不画进度条：位置已归零，剩下的只有一条空槽，还容易被读成「没看」。
-                        progress = if (progress.completed) {
-                            null
-                        } else if (progress.duration > 0) {
-                            (progress.position.toFloat() / progress.duration).coerceIn(0f, 1f)
-                        } else {
-                            null
-                        },
-                        // 剧名下第二行是「标签 + 共 N 集」，这里只讲「看到哪」；
-                        // 整部剧看完时第三行留空，右上角的状态牌已经说过了。
-                        genre = progress.series.genreLabel(),
-                        episodeTotal = progress.episodeCount,
-                        subtitle = if (com.hongguotv.core.WatchState.isSeriesFinished(progress)) null
-                        else ProgressText.position(
-                            progress.episodeIndex,
-                            progress.position,
-                            progress.completed,
-                        ),
-                        completed = com.hongguotv.core.WatchState.isSeriesFinished(progress),
-                    )
+            val posterW = shelfCardWidth(posterColumns, maxWidth)
+            Column(verticalArrangement = Arrangement.spacedBy(d(22))) {
+                AccountShelf(
+                    title = "继续观看",
+                    caption = if (mirrorHistory.isEmpty()) "" else "共 ${mirrorHistory.size} 部",
+                    empty = mirrorHistory.isEmpty(),
+                    emptyTitle = "这里很干净",
+                    emptyHint = "目前还没有观看记录哦",
+                    emptyIcon = Icons.Rounded.History,
+                ) {
+                    items(mirrorHistory.take(10), key = { "h:${it.series.id}" }) { progress ->
+                        PosterCard(
+                            series = progress.series,
+                            onClick = { onResume(progress.series) },
+                            width = posterW,
+                            focusRequester = historyFirst.takeIf { progress.series.id == mirrorHistory.firstOrNull()?.series?.id },
+                            leftFocus = historyFirst.takeIf { progress.series.id == mirrorHistory.firstOrNull()?.series?.id },
+                            // 已看完就不画进度条：位置已归零，剩下的只有一条空槽，还容易被读成「没看」。
+                            progress = if (progress.completed) {
+                                null
+                            } else if (progress.duration > 0) {
+                                (progress.position.toFloat() / progress.duration).coerceIn(0f, 1f)
+                            } else {
+                                null
+                            },
+                            // 剧名下第二行是「标签 + 共 N 集」，这里只讲「看到哪」；
+                            // 整部剧看完时第三行留空，右上角的状态牌已经说过了。
+                            genre = progress.series.genreLabel(),
+                            episodeTotal = progress.episodeCount,
+                            subtitle = if (com.hongguotv.core.WatchState.isSeriesFinished(progress)) null
+                            else ProgressText.position(
+                                progress.episodeIndex,
+                                progress.position,
+                                progress.completed,
+                            ),
+                            completed = com.hongguotv.core.WatchState.isSeriesFinished(progress),
+                        )
+                    }
+                }
+                AccountShelf(
+                    title = "我的收藏",
+                    caption = if (mirrorFavorites.isEmpty()) "" else "共 ${mirrorFavorites.size} 部",
+                    empty = mirrorFavorites.isEmpty(),
+                    emptyTitle = "这里很干净",
+                    emptyHint = "目前还没有收藏作品哦",
+                    emptyIcon = Icons.Rounded.FavoriteBorder,
+                ) {
+                    items(mirrorFavorites.take(10), key = { "f:${it.id}" }) { series ->
+                        PosterCard(
+                            series = series,
+                            onClick = { onDetail(series) },
+                            width = posterW,
+                            focusRequester = favoritesFirst.takeIf { series.id == mirrorFavorites.firstOrNull()?.id },
+                            leftFocus = favoritesFirst.takeIf { series.id == mirrorFavorites.firstOrNull()?.id },
+                            // 同追剧页：左上只放题材，追更文案（更新至 N 集）挂第三行。
+                            genre = series.genreLabel(),
+                            episodeTotal = series.episodes.size,
+                            subtitle = library.favoriteLabels[series.id].takeIf { !it.isNullOrBlank() },
+                            completed = series.id in mirrorCompletedIds,
+                        )
+                    }
+                }
+                AccountShelf(
+                    title = "我的预约",
+                    caption = if (mirrorReservations.isEmpty()) "" else "共 ${mirrorReservations.size} 部",
+                    empty = mirrorReservations.isEmpty(),
+                    emptyTitle = "这里很干净",
+                    emptyHint = "目前还没有预约作品哦",
+                    emptyIcon = Icons.Rounded.BookmarkBorder,
+                ) {
+                    items(mirrorReservations.take(10), key = { "r:${it.series.id}" }) { reservation ->
+                        PosterCard(
+                            series = reservation.series,
+                            onClick = { onDetail(reservation.series) },
+                            width = posterW,
+                            focusRequester = reservationsFirst.takeIf { reservation.series.id == mirrorReservations.firstOrNull()?.series?.id },
+                            leftFocus = reservationsFirst.takeIf { reservation.series.id == mirrorReservations.firstOrNull()?.series?.id },
+                            genre = reservation.series.genreLabel(),
+                            episodeTotal = reservation.series.episodes.size,
+                            subtitle = reservation.publishText.ifBlank { "即将上线" },
+                        )
+                    }
                 }
             }
-            accountSectionHeader("我的收藏", mirrorFavorites.size)
-            if (mirrorFavorites.isEmpty()) {
-                accountSectionEmpty("目前还没有收藏作品哦", Icons.Rounded.FavoriteBorder, "favorite")
-            } else {
-                items(mirrorFavorites.take(10), key = { "f:${it.id}" }) { series ->
-                    PosterCard(
-                        series = series,
-                        onClick = { onDetail(series) },
-                        fillWidth = true,
-                        // 同追剧页：左上只放题材，追更文案（更新至 N 集）挂第三行。
-                        genre = series.genreLabel(),
-                        episodeTotal = series.episodes.size,
-                        subtitle = library.favoriteLabels[series.id].takeIf { !it.isNullOrBlank() },
-                        completed = series.id in mirrorCompletedIds,
-                    )
-                }
-            }
-            accountSectionHeader("我的预约", mirrorReservations.size)
-            if (mirrorReservations.isEmpty()) {
-                accountSectionEmpty("目前还没有预约作品哦", Icons.Rounded.BookmarkBorder, "reservation")
-            } else {
-                items(mirrorReservations.take(10), key = { "r:${it.series.id}" }) { reservation ->
-                    PosterCard(
-                        series = reservation.series,
-                        onClick = { onDetail(reservation.series) },
-                        fillWidth = true,
-                        genre = reservation.series.genreLabel(),
-                        episodeTotal = reservation.series.episodes.size,
-                        subtitle = reservation.publishText.ifBlank { "即将上线" },
-                    )
-                }
-            }
-        } // LazyVerticalGrid
+        } // BoxWithConstraints
     }
 
     if (showSyncConfirm) {
@@ -1575,13 +1600,25 @@ private fun AccountStatEntry(
 }
 
 /**
- * 网格分组标题：占满一行，与海报左对齐。
- * 有数据时才跟「共 N 部」，空分组只留标题，避免「共 0 部」这种废话。
+ * 右侧内容架：标题 + 说明 + 横向海报（LazyRow），空数据时给一张引导卡。
+ *
+ * 三段（继续观看/收藏/预约）各用一个 Shelf，横向滚动、上下换段。标题与海报左对齐；
+ * 横滑列表外包一层内缩 32dp 的 clipToBounds，滚出边界的卡片立刻裁掉，不压到标题对齐线。
  */
-private fun LazyGridScope.accountSectionHeader(title: String, count: Int, first: Boolean = false) {
-    item(span = { GridItemSpan(maxLineSpan) }, key = "hdr:$title") {
+@Composable
+private fun AccountShelf(
+    title: String,
+    caption: String,
+    empty: Boolean,
+    emptyTitle: String,
+    emptyHint: String,
+    emptyIcon: ImageVector = Icons.Rounded.BookmarkBorder,
+    modifier: Modifier = Modifier,
+    content: LazyListScope.() -> Unit,
+) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(d(8))) {
         Row(
-            Modifier.padding(top = if (first) d(2) else d(12)),
+            Modifier.padding(horizontal = d(32)),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -1590,38 +1627,48 @@ private fun LazyGridScope.accountSectionHeader(title: String, count: Int, first:
                 color = Paper.Pure,
                 fontWeight = FontWeight.SemiBold,
             )
-            if (count > 0) {
+            if (caption.isNotBlank()) {
                 Spacer(Modifier.width(d(10)))
-                Text("共 $count 部", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+                Text(caption, style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
             }
         }
-    }
-}
-
-/**
- * 网格分组空态：占满一行。
- * 标题行已经承担了「这里很干净」的语义，这里只留一句具体原因，高度也从 140dp 收到 96dp。
- */
-private fun LazyGridScope.accountSectionEmpty(hint: String, icon: ImageVector, key: String) {
-    item(span = { GridItemSpan(maxLineSpan) }, key = "empty:$key") {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(d(96))
-                .clip(RoundedCornerShape(d(16)))
-                .background(Color(0x05FFFFFF))
-                .border(d(1f), Color(0x14FFFFFF), RoundedCornerShape(d(16)))
-                .padding(horizontal = d(24)),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier.size(d(40)).clip(CircleShape).background(Rouge.Veil),
-                contentAlignment = Alignment.Center,
+        if (empty) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(d(140))
+                    .clip(RoundedCornerShape(d(16)))
+                    .background(Color(0x05FFFFFF))
+                    .border(d(1f), Color(0x14FFFFFF), RoundedCornerShape(d(16)))
+                    .padding(horizontal = d(24)),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(icon, null, tint = Rouge.Bright, modifier = Modifier.size(d(18)))
+                Box(
+                    Modifier.size(d(44)).clip(CircleShape).background(Rouge.Veil),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(emptyIcon, null, tint = Rouge.Bright, modifier = Modifier.size(d(20)))
+                }
+                Spacer(Modifier.width(d(16)))
+                Column {
+                    Text(emptyTitle, style = MaterialTheme.typography.titleSmall, color = Paper.Secondary)
+                    Spacer(Modifier.height(d(4)))
+                    Text(emptyHint, style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+                }
             }
-            Spacer(Modifier.width(d(14)))
-            Text(hint, style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
+        } else {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = d(32))
+                    .clipToBounds(),
+            ) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(vertical = d(10)),
+                    horizontalArrangement = Arrangement.spacedBy(d(14)),
+                ) { content() }
+            }
         }
     }
 }
