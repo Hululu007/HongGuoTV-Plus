@@ -72,6 +72,7 @@ import com.hongguotv.nativeapp.ui.components.LoadingState
 import com.hongguotv.nativeapp.ui.components.LoadingSweep
 import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.SelectChip
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.data.TheaterState
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -244,7 +245,10 @@ fun TheaterScreen(
                         series = series,
                         onClick = { onDetail(series) },
                         fillWidth = true,
-                        subtitle = series.tags.take(14).ifBlank { series.badge },
+                        // 题材从副标题挪到剧名下方那枚黑金 chip：整串 tags 塞一行会被截成半句话，
+                        // 只留主类型正好。集数能从 feed 的 episodes 拿到就显示「共 N 集」。
+                        genre = series.genreLabel(),
+                        episodeTotal = series.episodes.size,
                     )
                 }
                 // 加载中的占位直接铺一行「灰海报」，比一行「正在加载更多…」更像内容、

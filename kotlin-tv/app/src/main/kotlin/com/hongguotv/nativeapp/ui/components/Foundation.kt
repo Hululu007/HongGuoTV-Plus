@@ -527,7 +527,15 @@ fun CornerBadge(
             .background(background)
             .padding(horizontal = d(8), vertical = d(3)),
     ) {
-        Text(text, style = MaterialTheme.typography.labelSmall, color = contentColor, fontWeight = FontWeight.Bold)
+        Text(
+            text,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            fontWeight = FontWeight.Bold,
+            // 官方 remark 可能是「更新至第 12 集」这类长文本，加单行省略避免把海报撑变宽。
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

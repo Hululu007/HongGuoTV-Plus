@@ -77,6 +77,7 @@ import com.hongguotv.nativeapp.ui.components.SectionHeader
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.components.ButtonTone
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.data.HomeState
 import com.hongguotv.nativeapp.ui.data.Shelf
 import com.hongguotv.nativeapp.ui.data.ShelfStyle
@@ -354,10 +355,20 @@ fun HomeScreen(
                                     if (series.badge.isNotBlank()) add(series.badge)
                                 },
                                 summary = series.description.ifBlank { "全网热播短剧，打开即看。" },
-                                progressPercent = progress?.let {
+                                // 已看完的剧：不画进度（位置已归零），文案直接报状态，
+                                // 否则首屏会出现「一条空进度条 + 看至第 24 集」的错位组合。
+                                progressPercent = progress?.takeIf { !it.completed && it.position > 0L }?.let {
                                     if (it.duration > 0) (it.position.toFloat() / it.duration).coerceIn(0f, 1f) else null
                                 },
-                                resumeLabel = progress?.let { "看到第 ${it.episodeIndex + 1} 集" },
+                                // Hero 上不显示总集数：这一行只回答「从哪接着看」，
+                                // 措辞与全站统一成「看至第 N 集」；整部剧看完则说「已看完 · 共 N 集」。
+                                resumeLabel = progress?.let {
+                                    if (com.hongguotv.core.WatchState.isSeriesFinished(it)) {
+                                        com.hongguotv.core.ProgressText.finished(it.episodeCount)
+                                    } else {
+                                        com.hongguotv.core.ProgressText.position(it.episodeIndex, it.position, it.completed)
+                                    }
+                                },
                                 onPlay = { onPlay(series) },
                                 onDetail = { onDetail(series) },
                                 onFavorite = { onFavorite(series) },
@@ -557,7 +568,7 @@ private fun ShelfBlock(
                     ResumeCard(
                         series = entry.series,
                         label = entry.label.orEmpty(),
-                        progress = entry.progress ?: 0f,
+                        progress = entry.progress,
                         onClick = { onResume(entry.series) },
                         focusRequester = if (index == 0) firstFocus else null,
                         upFocus = upFocus,
@@ -579,9 +590,14 @@ private fun ShelfBlock(
                         PosterCard(
                             series = entry.series,
                             onClick = { onDetail(entry.series) },
-                            subtitle = entry.label,
+                            // 竖卡第三行用 posterLabel：剧名下方已有「共 N 集」，
+                            // 再用带总集数的 label 会在一张卡上写两遍集数。
+                            subtitle = entry.posterLabel,
+                            genre = entry.series.genreLabel(),
+                            episodeTotal = entry.series.episodes.size,
                             progress = entry.progress,
                             rank = entry.rank,
+                            completed = entry.completed,
                             width = cardWidth,
                             focusRequester = if (index == 0) firstFocus else null,
                             upFocus = upFocus,

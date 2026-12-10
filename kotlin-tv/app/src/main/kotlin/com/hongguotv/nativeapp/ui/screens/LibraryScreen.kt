@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.ContentType
+import com.hongguotv.core.ProgressText
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.ui.components.EmptyState
 import com.hongguotv.nativeapp.ui.components.LoadingSweep
@@ -47,6 +48,7 @@ import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.ButtonTone
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.data.LibraryState
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -150,11 +152,12 @@ fun LibraryScreen(
     var favoriteFilter by remember { mutableIntStateOf(FavoriteFilter.entries.indexOf(FavoriteFilter.ALL)) }
     var reservationFilter by remember { mutableIntStateOf(ReservationFilter.entries.indexOf(ReservationFilter.ALL)) }
 
-    // 按分区 + 筛选得到最终列表。
+    // 按分区 + 筛选得到最终列表。历史筛选与卡片右上角的「已看完」同一口径（整剧看完），
+    // 否则会出现「筛选说已看完、卡片却没有已看完角标」。
     val shownHistory = when (HistoryFilter.entries[historyFilter.coerceIn(0, HistoryFilter.entries.lastIndex)]) {
         HistoryFilter.ALL -> history
-        HistoryFilter.UNFINISHED -> history.filterNot { it.completed }
-        HistoryFilter.FINISHED -> history.filter { it.completed }
+        HistoryFilter.UNFINISHED -> history.filterNot { com.hongguotv.core.WatchState.isSeriesFinished(it) }
+        HistoryFilter.FINISHED -> history.filter { com.hongguotv.core.WatchState.isSeriesFinished(it) }
     }
     val shownFavorites = when (FavoriteFilter.entries[favoriteFilter.coerceIn(0, FavoriteFilter.entries.lastIndex)]) {
         FavoriteFilter.ALL -> favorites
@@ -209,7 +212,7 @@ fun LibraryScreen(
                         false
                     }
                 },
-            contentPadding = PaddingValues(start = ui.gutter, end = ui.gutter, top = d(96), bottom = d(60)),
+            contentPadding = PaddingValues(start = ui.gutter, end = ui.gutter, top = d(96), bottom = d(72)),
             horizontalArrangement = Arrangement.spacedBy(d(16)),
             verticalArrangement = Arrangement.spacedBy(d(24)),
         ) {
@@ -348,7 +351,11 @@ fun LibraryScreen(
                                     }
                                 },
                                 fillWidth = true,
-                                subtitle = state.favoriteLabels[series.id],
+                                // 左上角只放题材（tags 的主类型）。favoriteLabels 是「更新至 24 集」
+                                // 这类追更信息，塞进黑金 chip 会变成一句半截话，改挂第三行。
+                                genre = series.genreLabel(),
+                                episodeTotal = series.episodes.size,
+                                subtitle = state.favoriteLabels[id].takeIf { !it.isNullOrBlank() },
                                 completed = series.id in state.completedIds,
                                 selection = if (selectMode) id in selectedIds else null,
                             )
@@ -387,13 +394,20 @@ fun LibraryScreen(
                                     }
                                 },
                                 fillWidth = true,
-                                progress = playPercent,
-                                subtitle = if (progress.completed) {
-                                    "看到第 ${progress.episodeIndex + 1} 集 · 已看完"
-                                } else {
-                                    "看到第 ${progress.episodeIndex + 1} 集 · ${formatSeconds(progress.position)}"
-                                },
-                                completed = progress.completed,
+                                // 已看完的卡不画进度条：一截满格红线配右上角「已看完」自相矛盾，
+                                // 用户会以为「还有一点没看」。
+                                progress = if (progress.completed) null else playPercent,
+                                genre = progress.series.genreLabel(),
+                                episodeTotal = progress.episodeCount,
+                                // 剧名下第二行已经是「标签 + 共 N 集」，这里只讲「看到哪」。
+                                // 整部剧看完时第三行留空：右上角已有绿色状态牌，再说一遍是重复。
+                                subtitle = if (com.hongguotv.core.WatchState.isSeriesFinished(progress)) null
+                                else ProgressText.position(
+                                    progress.episodeIndex,
+                                    progress.position,
+                                    progress.completed,
+                                ),
+                                completed = com.hongguotv.core.WatchState.isSeriesFinished(progress),
                                 selection = if (selectMode) id in selectedIds else null,
                             )
                         }
@@ -424,6 +438,8 @@ fun LibraryScreen(
                                     }
                                 },
                                 fillWidth = true,
+                                genre = reservation.series.genreLabel(),
+                                episodeTotal = reservation.series.episodes.size,
                                 subtitle = if (reservation.online) "已上线 · 点击观看"
                                     else if (reservation.publishText.isNotBlank()) reservation.publishText
                                     else "未上线 · 已预约",
@@ -438,7 +454,5 @@ fun LibraryScreen(
     }
 }
 
-fun formatSeconds(ms: Long): String {
-    val total = (ms / 1000).coerceAtLeast(0)
-    return "%02d:%02d".format(total / 60, total % 60)
-}
+/** 时长格式化已统一到 [com.hongguotv.core.ProgressText.clock]，这里保留旧入口给同包调用方。 */
+fun formatSeconds(ms: Long): String = com.hongguotv.core.ProgressText.clock(ms)

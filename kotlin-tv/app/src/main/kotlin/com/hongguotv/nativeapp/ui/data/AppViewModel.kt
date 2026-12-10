@@ -15,6 +15,7 @@ import com.hongguotv.core.ActorRankBoard
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.CloudFavorite
 import com.hongguotv.core.CloudProfile
+import com.hongguotv.core.CalendarItem
 import com.hongguotv.core.CloudProgress
 import com.hongguotv.core.CloudReservation
 import com.hongguotv.core.Creator
@@ -956,10 +957,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         style = ShelfStyle.RESUME,
                         // 本片单只展示第一页的少量条目，「查看全部」按钮已去掉（collection 留空）。
                         entries = history.take(10).map {
+                            val done = com.hongguotv.core.WatchState.isSeriesFinished(it)
                             ShelfEntry(
                                 series = it.series,
-                                label = "第 ${it.episodeIndex + 1} 集 · " + if (it.completed) "看下一集" else formatPosition(it.position),
-                                progress = progressOf(it),
+                                label = com.hongguotv.core.ProgressText.line(it.episodeIndex, it.episodeCount, it.position, it.completed),
+                                // 竖卡的剧名下方已经有「共 N 集」，第三行只留「看至第 N 集」；
+                                // 整部剧看完时第三行留空，状态交给右上角的绿牌。
+                                posterLabel = if (done) null else com.hongguotv.core.ProgressText.position(it.episodeIndex, it.position, it.completed),
+                                // 已看完的剧没有「看到哪」：不传进度，卡底就不会留一条满格红线。
+                                progress = if (it.completed) null else progressOf(it),
+                                completed = done,
                             )
                         },
                     ),
@@ -1043,13 +1050,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun progressOf(progress: BackupProgress): Float =
         if (progress.duration > 0) (progress.position.toFloat() / progress.duration).coerceIn(0f, 1f) else 0f
 
-    fun formatPosition(ms: Long): String {
-        val total = (ms / 1000).coerceAtLeast(0)
-        val minutes = total / 60
-        val seconds = total % 60
-        return String.format(Locale.CHINA, "%02d:%02d", minutes, seconds)
-    }
-
     // ---------------------------------------------------------------- 收藏 / 进度
 
     fun toggleFavorite(series: Series): Boolean {
@@ -1080,8 +1080,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         episodeIndex = episodeIndex,
         position = position,
         duration = duration,
-        completed = duration > 0 && position >= duration * 0.95,
+        // 云端没有 completed 字段，按全站同一套「片尾余量」判据补出来。
+        completed = com.hongguotv.core.WatchState.isFinished(position, duration),
         updatedAt = updatedAt,
+        episodeCount = episodeCount,
     )
 
     // ---- 云端缓存落盘 ----
@@ -1107,6 +1109,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .put("duration", p.duration)
                     .put("completed", p.completed)
                     .put("updatedAt", p.updatedAt)
+                    .put("episodeCount", p.episodeCount)
             })
             val res = JSONArray(a.cloudCacheReservations.map { r ->
                 JSONObject()
@@ -1156,6 +1159,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             o.optLong("duration"),
                             o.optBoolean("completed"),
                             o.optLong("updatedAt"),
+                            o.optInt("episodeCount"),
                         )
                     }.getOrNull()
                 }
@@ -1522,6 +1526,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { st ->
                     if (generation != newSeriesGeneration) st
                     else st.copy(newDrama = st.newDrama.copy(
+                        // 新剧推荐接口不下发热度，按账本补（历史/详情里见过的同 id 剧）。
                         loading = false, items = page.items, page = 1,
                         hasMore = page.hasMore, error = null, everLoaded = true,
                     ))
@@ -1580,6 +1585,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val signedIn = credentials.cookie.isNotBlank()
         val current = _state.value.calendar
         if (!force && current.loading && current.selectedDate == targetDate) return
+        // 日历已上线剧没有 contentType/tags，左上角剧种靠账本按 id 回填——
+        // 用户可能直接进日历，这里也确保账本预热跑起来（榜单/新剧带剧种）。
         val generation = ++calendarGeneration
         _state.update {
             it.copy(calendar = current.copy(loading = true, error = null, selectedDate = targetDate))
@@ -1599,6 +1606,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         loading = false,
                         // 日期条只在首次/切日期时随响应刷新；空则沿用旧值，避免闪一下空白。
                         days = page.days.ifEmpty { st.calendar.days },
+                        // 已上线剧没有 contentType/tags，剧种先按 id 从账本回填（可能预热还没跑完，
                         items = page.items,
                         selectedDate = targetDate,
                         nextOffset = page.nextOffset,
@@ -2077,11 +2085,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         // 上传进度（云端缺失或本机更新）。
                         merged.progressToUpload.forEach { cp ->
-                            val episodeCount = library.progress(cp.series.id)?.let { p ->
-                                // episodeCount 云端无法反查，用本机历史条数无法得到集数；
-                                // 这里用当前进度索引 + 1 作为保守值，避免 0 被接口判为无效。
-                                (cp.episodeIndex + 1).coerceAtLeast(1)
-                            } ?: (cp.episodeIndex + 1).coerceAtLeast(1)
+                            // 优先用本机落盘的总集数（播放时由 PlayerSession 写入）；
+                            // 旧备份或从未在本机播过的记录没有这个值，退回「当前集 + 1」，
+                            // 避免 0 被接口判为无效导致整条进度上传失败。
+                            val storedCount = library.progress(cp.series.id)?.episodeCount ?: 0
+                            val episodeCount = storedCount.takeIf { it > 0 }
+                                ?: (cp.episodeIndex + 1).coerceAtLeast(1)
                             runCatching { jsAccount.uploadProgress(credentials, cp, episodeCount) }
                         }
                         // LOCAL_WINS 覆盖：云端有、本机没有的历史 → 软删除，保证账号端与本机一致。
@@ -2361,8 +2370,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     duration = op.duration,
                                     updatedAt = op.updatedAt,
                                 ),
-                                // episodeCount 云端无法反查，用「当前集 + 1」保守值，与 runSync 口径一致。
-                                (op.episodeIndex + 1).coerceAtLeast(1),
+                                // 队列里带着播放时拿到的真实总集数；旧队列项没有该值时退回「当前集 + 1」。
+                                op.episodeCount.takeIf { it > 0 } ?: (op.episodeIndex + 1).coerceAtLeast(1),
                             )
                         }
                     }
@@ -2448,9 +2457,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 seriesId = progress.series.id,
                 episodeId = progress.episodeId,
                 episodeIndex = progress.episodeIndex,
-                position = progress.position,
+                // 云端没有 completed 字段，只能按位置推断；本机看完会把位置归零，
+                // 直接上行等于告诉别的设备「这一集一帧没看」。补成片尾，
+                // 与 SyncEngine.toCloudProgress 同一口径，两条上行路径不再分叉。
+                position = if (progress.completed && progress.duration > 0L) progress.duration else progress.position,
                 duration = progress.duration,
                 updatedAt = progress.updatedAt,
+                episodeCount = progress.episodeCount,
             ),
         )
     }
@@ -2513,11 +2526,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val seen = favoriteRows.mapTo(HashSet()) { row -> row.id }
             val favorites = favoriteRows + library.later().filter { seen.add(it.id) }
             val history = library.history()
-            // 同一部剧可能有多条进度，取最新一条的 completed 作为整剧「已看完」状态。
+            // 同一部剧可能有多条进度，取最新一条判断整剧是否看完。
+            // 判据用「最后一集已看完」而不是「这一集看完了」：第 5 集看完就收藏页挂「已看完」是错的。
             val completedIds = history
                 .sortedByDescending { it.updatedAt }
                 .distinctBy { it.series.id }
-                .filter { it.completed }
+                .filter { com.hongguotv.core.WatchState.isSeriesFinished(it) }
                 .mapTo(HashSet()) { it.series.id }
             it.copy(
                 library = LibraryState(
@@ -2601,31 +2615,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     resumeIndex = progress?.episodeIndex?.coerceIn(0, (episodes - 1).coerceAtLeast(0)) ?: s.detail.resumeIndex,
                     resumePosition = progress?.position ?: s.detail.resumePosition,
                     resumeProgress = progress?.let { progressOf(it) } ?: s.detail.resumeProgress,
+                    // 播完最后一集返回时进度是 completed=true、位置 0：这里必须把「这一集看完了」
+                    // 一起带出来，否则主按钮还写着「继续第 N 集」。
+                    resumeCompleted = progress?.let { com.hongguotv.core.WatchState.isFinished(it) }
+                        ?: s.detail.resumeCompleted,
                     episodeProgress = perEpisode,
                 ),
             )
         }
     }
 
-    fun collectionItems(kind: CollectionKind): List<ShelfEntry> = when (kind) {
-        CollectionKind.RESUME -> library.history().filterNot { library.watched(it.series.id) }.map {
-            ShelfEntry(
-                it.series,
-                "第 ${it.episodeIndex + 1} 集 · " + if (it.completed) "看下一集" else formatPosition(it.position),
-                progressOf(it),
-            )
+    fun collectionItems(kind: CollectionKind): List<ShelfEntry> {
+        // 历史类卡片（查看全部用的网格）口径：整部剧看完时右上角已经有绿色状态牌，
+        // 第三行再写一句「已看完」是同一张卡说两遍；没看完才写「看至第 N 集」。
+        // 进度条同理——看完的记录位置已归零，画出来只有一条空槽。
+        fun resumeEntry(p: com.hongguotv.core.BackupProgress) = ShelfEntry(
+            p.series,
+            if (com.hongguotv.core.WatchState.isSeriesFinished(p)) null
+            else com.hongguotv.core.ProgressText.position(p.episodeIndex, p.position, p.completed),
+            if (p.completed) null else progressOf(p),
+        )
+        return when (kind) {
+            CollectionKind.RESUME -> library.history().filterNot { library.watched(it.series.id) }.map(::resumeEntry)
+            CollectionKind.UPDATES -> library.favorites()
+                .filter { library.favoriteUpdate(it.id)?.hasUpdate == true }
+                .map { ShelfEntry(it, library.favoriteLabel(it.id)) }
+            CollectionKind.LATER -> library.later().map { ShelfEntry(it, it.badge.ifBlank { "待看" }) }
+            CollectionKind.FAVORITES -> library.favorites().map { ShelfEntry(it, library.favoriteLabel(it.id)) }
+            CollectionKind.HISTORY -> library.history().map(::resumeEntry)
+            CollectionKind.HOT_SHORT -> homeShort.map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) }
+            CollectionKind.HOT_COMIC -> homeComic.map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) }
+            CollectionKind.HOT_AI -> homeAi.map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) }
         }
-        CollectionKind.UPDATES -> library.favorites()
-            .filter { library.favoriteUpdate(it.id)?.hasUpdate == true }
-            .map { ShelfEntry(it, library.favoriteLabel(it.id)) }
-        CollectionKind.LATER -> library.later().map { ShelfEntry(it, it.badge.ifBlank { "待看" }) }
-        CollectionKind.FAVORITES -> library.favorites().map { ShelfEntry(it, library.favoriteLabel(it.id)) }
-        CollectionKind.HISTORY -> library.history().map {
-            ShelfEntry(it.series, "第 ${it.episodeIndex + 1} 集 · ${formatPosition(it.position)}", progressOf(it))
-        }
-        CollectionKind.HOT_SHORT -> homeShort.map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) }
-        CollectionKind.HOT_COMIC -> homeComic.map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) }
-        CollectionKind.HOT_AI -> homeAi.map { ShelfEntry(it, it.badge.ifBlank { it.tags.take(12) }) }
     }
 
     // ---------------------------------------------------------------- 详情
@@ -2752,6 +2773,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             resumeIndex = resumeIndex,
                             resumePosition = progress?.position ?: 0L,
                             resumeProgress = progress?.let { p -> progressOf(p) },
+                            resumeCompleted = progress?.let { com.hongguotv.core.WatchState.isFinished(it) } ?: false,
                             episodeProgress = library.episodeProgress(series.id),
                             reserved = isReserved(data.series.id),
                             reserveId = data.series.id.substringAfterLast(':'),
@@ -3485,6 +3507,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(theater = it.theater.copy(loading = false)) }
             return
         }
+        // 剧场接口不下发热度，用户可能不经过首页直接进剧场——这里也确保账本预热跑起来。
         val current = _state.value.theater
         val nextType = type ?: current.type
         val selection = if (reset) emptyMap() else current.selection
@@ -3608,7 +3631,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (generation != theaterGeneration || state.theater.type != s.type ||
                         state.theater.selection != s.selection || state.theater.page != s.page
                     ) state else state.copy(theater = state.theater.copy(
-                        items = (state.theater.items + page.catalog.items).distinctBy { item -> item.id },
+                    items = (state.theater.items + page.catalog.items).distinctBy { item -> item.id },
                         hasMore = page.catalog.hasMore && theaterEmptyPages < 2,
                         loadingMore = false, page = next, error = null,
                     ))
@@ -4493,7 +4516,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setDanmakuMergeRepeat(value: Boolean) {
         library.danmakuMergeRepeat = value
         touchSettings()
-        toast(if (value) "合并重复弹幕已开启" else "合并重复弹幕已关闭")
+        toast(if (value) "合并弹幕已开启" else "合并弹幕已关闭")
     }
 
     fun setControlFollowRotation(value: Boolean) {
@@ -4668,7 +4691,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.danmakuFont = DanmakuPrefs.FONT_DEFAULT
         library.danmakuSpeed = DanmakuPrefs.SPEED_DEFAULT
         library.danmakuRows = DanmakuPrefs.ROWS_DEFAULT
-        library.danmakuMergeRepeat = false
+        library.danmakuMergeRepeat = true
         library.controlFollowRotation = true
         extras.danmakuColorMode = 0
         toast("弹幕效果已恢复默认")

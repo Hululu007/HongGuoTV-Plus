@@ -37,6 +37,15 @@ data class ShelfEntry(
     val label: String? = null,
     val progress: Float? = null,
     val rank: Int? = null,
+    /**
+     * 竖版海报第三行的文案；为 null 时退回 [label]。
+     *
+     * [label] 是「看至第 3 集/共 24 集 · 03:20」这种一整句，装在横向「接着看」卡上正合适，
+     * 但竖卡的剧名下方已经固定有一行「共 N 集」，第三行再来一遍就是一卡说两遍。
+     */
+    val posterLabel: String? = null,
+    /** 整部剧是否已看完：竖卡右上角据此显示「已看完」，与追剧页/账户页同口径。 */
+    val completed: Boolean = false,
 )
 
 data class Shelf(
@@ -115,6 +124,13 @@ data class DetailState(
     val resumeIndex: Int = 0,
     val resumePosition: Long = 0L,
     val resumeProgress: Float? = null,
+    /**
+     * 上次看的那一集是否已看完（含「片尾最后几秒退出」，判据见 WatchState）。
+     *
+     * 详情页据此把「继续第 N 集」换成「继续第 N+1 集 / 从头观看」，
+     * 否则看完一整部剧回到详情页，按钮还写着「继续第 24 集」。
+     */
+    val resumeCompleted: Boolean = false,
     /** 每集观看进度（集号 -> 0..1），供选集格子显示进度；从本地持久化读取。 */
     val episodeProgress: Map<Int, Float> = emptyMap(),
     val seasons: List<SeasonEntry> = emptyList(),
@@ -195,7 +211,7 @@ data class LibraryState(
     val history: List<BackupProgress> = emptyList(),
     val later: List<Series> = emptyList(),
     val favoriteLabels: Map<String, String> = emptyMap(),
-    // 每部剧最新一集是否已看完（history.completed），供收藏页显示「已看完」角标。
+    // 已「整部剧看完」的剧 id：最后一集已看完才算，第 5 集看完不算。供收藏页显示「已看完」角标。
     val completedIds: Set<String> = emptySet(),
     /** 预约列表来自云端账号片单；未登录时为空。 */
     val reservations: List<CloudReservation> = emptyList(),
@@ -220,8 +236,8 @@ data class SettingsSnapshot(
     val danmakuFont: Int = 2,
     val danmakuSpeed: Int = 2,
     val danmakuRows: Int = 2,
-    /** 合并重复弹幕：同一文本 10 秒内只显示一条。 */
-    val danmakuMergeRepeat: Boolean = false,
+    /** 合并弹幕：同一文本 10 秒内的重复合并为一条并显示 ×N。默认开启。 */
+    val danmakuMergeRepeat: Boolean = true,
     /** 播控跟随画面旋转：播控与弹幕一起跟随画面转；关闭则只有画面转。默认开启。 */
     val controlFollowRotation: Boolean = true,
     val danmakuColor: Int = 0,

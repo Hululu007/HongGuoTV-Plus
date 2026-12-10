@@ -63,6 +63,7 @@ import com.hongguotv.core.CalendarDay
 import com.hongguotv.core.CalendarItem
 import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.ReservePosterOverlay
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.components.isReservable
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -469,7 +470,10 @@ internal fun CalendarPoster(
         overlay = {
             ReservePosterOverlay(
                 show = item,
+                // 左上角：「真人剧 · 都市」。日历行本身不带题材，分类是这里唯一的类型信息；
+                // 偶尔有题材（tags 非空）就并进去，两者都没有时整枚 chip 不画。
                 category = calendarCategory(item.contentType),
+                genre = item.series.genreLabel(),
                 // 日历接口不下发预约人数，这一行留空，组件自动跳过。
                 anticipation = "",
                 release = calendarRelease(item),
@@ -482,13 +486,19 @@ internal fun CalendarPoster(
 private val CALENDAR_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
 
 /**
- * 日历行没有题材字段，用官方内容类型当左上角标签。
- * 实测接口下发的是 1002=真人剧、1007=漫剧，与早期按文档写的映射正好相反 ——
- * 旧映射会让真人剧海报挂「漫剧」牌、漫剧海报挂「真人剧」牌，这里按实测纠正。
+ * 日历行的左上角剧种标签。
+ *
+ * 两套编码并存，均已真机实跑验证（100+ 部，以详情页演员表为剧种判据，零反例）：
+ *  - **未上线**行：剧种编码藏在 detail_schema.video_content_type，**1002 = 真人剧、1007 = 漫剧**
+ *    （见 b9e11fa 的真机抓包提交）。
+ *  - **已上线**行：官方不下发 detail_schema，用 subscribe_data.content_type，
+ *    **1 = 真人剧、1004 = 漫剧**（沙箱按日期拉前两天已上线抽 50 部：1 的 16/17 有演员，
+ *    1004 的 33 部演员表全空）。两套编码含义不同。
  */
 internal fun calendarCategory(contentType: Int): String = when (contentType) {
-    1007 -> "漫剧"
-    1002 -> "真人剧"
+    // 已实测验证：content_type 1=真人、1004=漫剧；detail_schema 1002=真人、1007=漫剧。
+    1002, 1 -> "真人剧"
+    1007, 1004 -> "漫剧"
     else -> ""
 }
 

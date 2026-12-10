@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,7 +41,7 @@ import com.hongguotv.nativeapp.ui.theme.ui
 /**
  * 预约类海报的通用内嵌标签层（新剧预约、上新日历共用同一套版式）。
  *
- *  - 左上：题材 chip（金边墨底，空则不画）
+ *  - 左上：分类 chip + 题材 chip（金边墨底，各一枚，空则不画）
  *  - 右上：状态 chip —— 已上线/已预约/立即预约/待上线，只有「立即预约」呼吸
  *  - 底部：剧名 → 预约人数（红金渐变 + 流光，空则不画）→ 上线时间（金色小字，空则不画）
  *
@@ -51,7 +52,8 @@ import com.hongguotv.nativeapp.ui.theme.ui
  * 正是要消灭的东西，别再往这里加可点元素。
  *
  * @param show 剧集与预约状态（两页同源模型）
- * @param category 左上题材，空则不画
+ * @param category 左上分类（真人剧 / 漫剧），空则不画
+ * @param genre 题材（都市 / 玄幻仙侠），排在分类右边成为第二枚 chip；窄卡时自动省略
  * @param anticipation 预约人数文案，空则不画
  * @param release 底部上线时间文案，空则不画
  */
@@ -61,6 +63,7 @@ fun BoxScope.ReservePosterOverlay(
     category: String,
     anticipation: String,
     release: String,
+    genre: String = "",
 ) {
     val online = show.online
     val subscribed = show.subscribed
@@ -80,10 +83,11 @@ fun BoxScope.ReservePosterOverlay(
         else -> Color(0xCC3A4250)
     }
 
-    // 顶部一行：左题材、右状态。
+    // 顶部一行：左题材（黑金）、右状态。
     //
-    // 必须用 Row 布局而不是两个各自 align 的 Box：窄卡（设置里 6~8 列）时两枚 chip 会顶在一起，
-    // 状态 chip 被题材压住就看不出这剧现在能不能约。Row 里左侧用 weight 拿剩余宽度，
+    // 题材回到左上角，和全站其它海报卡保持一致——它是作品的长期属性，位置不该跟着页面变。
+    // 必须用 Row 而不是两个各自 align 的 Box：窄卡（设置里 6~8 列）时两枚 chip 会顶在一起，
+    // 状态被题材压住就看不出这剧现在能不能约。Row 里题材用 weight 拿剩余宽度，
     // 状态 chip 先按自身宽度测量，题材再长也只会被省略号截断，绝不重叠。
     // 这一层只画不拦：Row 不接收点击，事件仍落到整张海报上。
     val statusAlpha = if (reservable && !subscribed) rememberBreathingAlpha() else 1f
@@ -95,25 +99,16 @@ fun BoxScope.ReservePosterOverlay(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.Top,
     ) {
-        // 左槽：占住剩余宽度，题材 chip 在其中靠左；没有题材时留空，状态 chip 仍贴右。
-        Box(Modifier.weight(1f), contentAlignment = Alignment.TopStart) {
-            if (category.isNotBlank()) {
-                Box(
-                    Modifier
-                        .padding(end = d(6))
-                        .clip(RoundedCornerShape(d(7)))
-                        .background(Color(0xB30B0D12))
-                        .border(d(1), Gold.Core.copy(0.75f), RoundedCornerShape(d(7)))
-                        .padding(horizontal = d(9), vertical = d(4)),
-                ) {
-                    Text(
-                        category,
-                        color = Gold.Bright,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = d(11).value.sp),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+        // 左槽：占住剩余宽度，两枚 chip 在其中靠左；没有标签时留空，状态仍贴右。
+        BoxWithConstraints(Modifier.weight(1f), contentAlignment = Alignment.TopStart) {
+            // 分类 + 题材是两枚独立 chip，不做「真人剧 · 都市」那种合体字符串：
+            // 合起来读不出是两个维度，窄卡时还会被截成「真人…」。
+            // 并排要多占约 10dp，所以这一层用紧凑 chip，并按可用宽度决定要不要带上题材——
+            // 分类是这一页唯一的类型信息，必须留住；题材是锦上添花，放不下就下次再说。
+            val showGenre = genre.isNotBlank() && maxWidth >= d(84)
+            Row(horizontalArrangement = Arrangement.spacedBy(d(5))) {
+                if (category.isNotBlank()) GenreChip(category, compact = true)
+                if (showGenre) GenreChip(genre, Modifier.weight(1f, fill = false), compact = true)
             }
         }
         // 右侧状态 chip：只有「立即预约」需要呼吸来勾人点，其余是既定状态，再闪显得还在等你操作。
@@ -133,7 +128,7 @@ fun BoxScope.ReservePosterOverlay(
         }
     }
 
-    // 底部：剧名 + 预约人数（流光）+ 上线时间
+    // 底部：剧名 → 预约人数（流光）→ 上线时间
     Column(
         Modifier
             .align(Alignment.BottomStart)
@@ -150,7 +145,8 @@ fun BoxScope.ReservePosterOverlay(
         )
         if (anticipation.isNotBlank()) {
             val uiScale = ui.scale
-            val sweep = rememberSweep()
+            // 流光与海报卡上的热度 chip 共用同一份实现，免得两处参数各调各的、闪得不一样快。
+            val sweep = rememberShimmerSweep()
             Box(
                 Modifier
                     .clip(RoundedCornerShape(d(6)))
@@ -211,19 +207,6 @@ private fun rememberBreathingAlpha(): Float {
         label = "reserve-breathe-alpha",
     )
     return alpha
-}
-
-/** 预约人数标签的流光位置（-1.4 → 1.4）。同样只在有这个标签时才建动画。 */
-@Composable
-private fun rememberSweep(): Float {
-    val infinite = rememberInfiniteTransition(label = "reserve-sweep")
-    val sweep by infinite.animateFloat(
-        initialValue = -1.4f,
-        targetValue = 1.4f,
-        animationSpec = infiniteRepeatable(tween(2200)),
-        label = "reserve-sweep-x",
-    )
-    return sweep
 }
 
 /**

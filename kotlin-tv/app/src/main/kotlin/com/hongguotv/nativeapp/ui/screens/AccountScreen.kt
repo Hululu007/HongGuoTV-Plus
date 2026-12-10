@@ -34,6 +34,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -86,6 +91,7 @@ import androidx.compose.ui.platform.LocalContext
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.hongguotv.core.BackupProgress
+import com.hongguotv.core.ProgressText
 import com.hongguotv.core.Series
 import com.hongguotv.core.SyncMode
 import com.hongguotv.nativeapp.ui.components.ButtonTone
@@ -94,6 +100,7 @@ import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.PulseDots
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.data.AccountState
 import com.hongguotv.nativeapp.ui.data.LibraryState
 import com.hongguotv.nativeapp.ui.data.LoginMode
@@ -1028,10 +1035,11 @@ private fun AccountCenter(
     val mirrorFavorites = if (useLocalData) library.favorites else state.cloudCacheFavorites
     val mirrorReservations = if (useLocalData) library.reservations else state.cloudCacheReservations
     // remember 必须无条件调用，缓存的已看完集合单独算；同步开时直接用本机库现成的 completedIds。
+    // 云端没有 completed 字段，按全站同一套判据推出来，且要求「最后一集已看完」。
     val cloudCompletedIds = remember(state.cloudCacheHistory) {
         state.cloudCacheHistory.sortedByDescending { it.updatedAt }
             .distinctBy { it.series.id }
-            .filter { it.completed }
+            .filter { com.hongguotv.core.WatchState.isSeriesFinished(it) }
             .mapTo(HashSet()) { it.series.id }
     }
     val mirrorCompletedIds = if (useLocalData) library.completedIds else cloudCompletedIds
@@ -1104,76 +1112,85 @@ private fun AccountCenter(
 
         // 右栏三排海报：继续观看 / 我的收藏 / 我的预约。海报用固定大尺寸，不随排数缩小；
         // 整栏可上下滚动（verticalScroll），三排放不下时往下滚即可，海报始终保持大图。
-        Column(
-            Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(d(22)),
+        // 右栏：三段（继续观看 / 我的收藏 / 我的预约）各是一组网格。
+        //
+        // 原来是三条独立横滑（verticalScroll + 三个 LazyRow）：一屏能扫到 15~18 部，但每张偏小。
+        // 改成单一 LazyVerticalGrid 后单张放大约四成，代价是一屏只能看到 6~9 部；
+        // 账户页每段上限 10 部、本来就是「概览」，这个交换是值的。
+        //
+        // 不合并成一个大网格：同一部剧可能既在「继续观看」又在「收藏」里，
+        // 合并后会出现两张一模一样的卡，看着像数据重复；分组标题同时充当滚动锚点。
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(if (ui.compact) 2 else 3),
+            modifier = Modifier.weight(1f).fillMaxHeight(),
+            contentPadding = PaddingValues(start = d(32), end = d(32), top = d(6), bottom = d(28)),
+            horizontalArrangement = Arrangement.spacedBy(d(16)),
+            verticalArrangement = Arrangement.spacedBy(d(18)),
         ) {
-            // 固定大尺寸海报：与两排时的大图一致，不因新增预约排而缩小。
-            val posterW = d(190)
-            AccountShelf(
-                title = "继续观看",
-                caption = if (mirrorHistory.isEmpty()) "" else "共 ${mirrorHistory.size} 部",
-                empty = mirrorHistory.isEmpty(),
-                emptyTitle = "这里很干净",
-                emptyHint = "目前还没有观看记录哦",
-                emptyIcon = Icons.Rounded.History,
-            ) {
-                items(mirrorHistory.take(10), key = { it.series.id }) { progress ->
+            accountSectionHeader("继续观看", mirrorHistory.size, first = true)
+            if (mirrorHistory.isEmpty()) {
+                accountSectionEmpty("目前还没有观看记录哦", Icons.Rounded.History, "history")
+            } else {
+                items(mirrorHistory.take(10), key = { "h:${it.series.id}" }) { progress ->
                     PosterCard(
                         series = progress.series,
                         onClick = { onResume(progress.series) },
-                        width = posterW,
-                        progress = if (progress.duration > 0) {
+                        fillWidth = true,
+                        // 已看完就不画进度条：位置已归零，剩下的只有一条空槽，还容易被读成「没看」。
+                        progress = if (progress.completed) {
+                            null
+                        } else if (progress.duration > 0) {
                             (progress.position.toFloat() / progress.duration).coerceIn(0f, 1f)
                         } else {
                             null
                         },
-                        // 「看至第N集 · 已看时间」：集数与已看时间都来自观看进度本身，
-                        // 不依赖云端可能缺失的总集数（badge/episodes），始终能稳定显示。
-                        subtitle = "看至第 ${progress.episodeIndex + 1} 集 · ${formatSeconds(progress.position)}",
-                        completed = progress.completed,
+                        // 剧名下第二行是「标签 + 共 N 集」，这里只讲「看到哪」；
+                        // 整部剧看完时第三行留空，右上角的状态牌已经说过了。
+                        genre = progress.series.genreLabel(),
+                        episodeTotal = progress.episodeCount,
+                        subtitle = if (com.hongguotv.core.WatchState.isSeriesFinished(progress)) null
+                        else ProgressText.position(
+                            progress.episodeIndex,
+                            progress.position,
+                            progress.completed,
+                        ),
+                        completed = com.hongguotv.core.WatchState.isSeriesFinished(progress),
                     )
                 }
             }
-            AccountShelf(
-                title = "我的收藏",
-                caption = if (mirrorFavorites.isEmpty()) "" else "共 ${mirrorFavorites.size} 部",
-                empty = mirrorFavorites.isEmpty(),
-                emptyTitle = "这里很干净",
-                emptyHint = "目前还没有收藏作品哦",
-                emptyIcon = Icons.Rounded.FavoriteBorder,
-            ) {
-                items(mirrorFavorites.take(10), key = { it.id }) { series ->
+            accountSectionHeader("我的收藏", mirrorFavorites.size)
+            if (mirrorFavorites.isEmpty()) {
+                accountSectionEmpty("目前还没有收藏作品哦", Icons.Rounded.FavoriteBorder, "favorite")
+            } else {
+                items(mirrorFavorites.take(10), key = { "f:${it.id}" }) { series ->
                     PosterCard(
                         series = series,
                         onClick = { onDetail(series) },
-                        width = posterW,
-                        subtitle = library.favoriteLabels[series.id],
+                        fillWidth = true,
+                        // 同追剧页：左上只放题材，追更文案（更新至 N 集）挂第三行。
+                        genre = series.genreLabel(),
+                        episodeTotal = series.episodes.size,
+                        subtitle = library.favoriteLabels[series.id].takeIf { !it.isNullOrBlank() },
                         completed = series.id in mirrorCompletedIds,
                     )
                 }
             }
-            AccountShelf(
-                title = "我的预约",
-                caption = if (mirrorReservations.isEmpty()) "" else "共 ${mirrorReservations.size} 部",
-                empty = mirrorReservations.isEmpty(),
-                emptyTitle = "这里很干净",
-                emptyHint = "目前还没有预约作品哦",
-                emptyIcon = Icons.Rounded.BookmarkBorder,
-            ) {
-                items(mirrorReservations.take(10), key = { it.series.id }) { reservation ->
+            accountSectionHeader("我的预约", mirrorReservations.size)
+            if (mirrorReservations.isEmpty()) {
+                accountSectionEmpty("目前还没有预约作品哦", Icons.Rounded.BookmarkBorder, "reservation")
+            } else {
+                items(mirrorReservations.take(10), key = { "r:${it.series.id}" }) { reservation ->
                     PosterCard(
                         series = reservation.series,
                         onClick = { onDetail(reservation.series) },
-                        width = posterW,
+                        fillWidth = true,
+                        genre = reservation.series.genreLabel(),
+                        episodeTotal = reservation.series.episodes.size,
                         subtitle = reservation.publishText.ifBlank { "即将上线" },
                     )
                 }
             }
-        } // Column
+        } // LazyVerticalGrid
     }
 
     if (showSyncConfirm) {
@@ -1557,22 +1574,14 @@ private fun AccountStatEntry(
     }
 }
 
-/** 右侧内容架：标题 + 说明 + 横向海报，空数据时给一张引导卡。 */
-@Composable
-private fun AccountShelf(
-    title: String,
-    caption: String,
-    empty: Boolean,
-    emptyTitle: String,
-    emptyHint: String,
-    emptyIcon: ImageVector = Icons.Rounded.BookmarkBorder,
-    modifier: Modifier = Modifier,
-    content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit,
-) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(d(8))) {
-        // 标题与海报左右对齐：海报区加了 contentPadding 留出放大缓冲，标题同步缩进。
+/**
+ * 网格分组标题：占满一行，与海报左对齐。
+ * 有数据时才跟「共 N 部」，空分组只留标题，避免「共 0 部」这种废话。
+ */
+private fun LazyGridScope.accountSectionHeader(title: String, count: Int, first: Boolean = false) {
+    item(span = { GridItemSpan(maxLineSpan) }, key = "hdr:$title") {
         Row(
-            Modifier.padding(horizontal = d(32)),
+            Modifier.padding(top = if (first) d(2) else d(12)),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -1581,51 +1590,38 @@ private fun AccountShelf(
                 color = Paper.Pure,
                 fontWeight = FontWeight.SemiBold,
             )
-            Spacer(Modifier.width(d(10)))
-            Text(caption, style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+            if (count > 0) {
+                Spacer(Modifier.width(d(10)))
+                Text("共 $count 部", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
+            }
         }
-        if (empty) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .height(d(140))
-                    .clip(RoundedCornerShape(d(16)))
-                    .background(Color(0x05FFFFFF))
-                    .border(d(1f), Color(0x14FFFFFF), RoundedCornerShape(d(16)))
-                    .padding(horizontal = d(24)),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    Modifier.size(d(44)).clip(CircleShape).background(Rouge.Veil),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(emptyIcon, null, tint = Rouge.Bright, modifier = Modifier.size(d(20)))
-                }
-                Spacer(Modifier.width(d(16)))
-                Column {
-                    Text(emptyTitle, style = MaterialTheme.typography.titleSmall, color = Paper.Secondary)
-                    Spacer(Modifier.height(d(4)))
-                    Text(emptyHint, style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
-                }
-            }
-        } else {
-            // 焦点右移时列表左滚，滚出左边的海报不能越过标题对齐线压到左栏。
-            // 关键：contentPadding 只让内容「可以滚进 padding 区」而不裁，所以此前在
-            // LazyRow 上加 clipToBounds 仍会在左边缘露出半张海报。改为外层 Box 内缩
-            // 32dp + clipToBounds：LazyRow 填满 Box 剩余宽度，卡片一旦滚出 Box 边界
-            // 立刻被裁，左滑/右滑都不越界；纵向 10dp 缓冲仍由 contentPadding 提供。
+    }
+}
+
+/**
+ * 网格分组空态：占满一行。
+ * 标题行已经承担了「这里很干净」的语义，这里只留一句具体原因，高度也从 140dp 收到 96dp。
+ */
+private fun LazyGridScope.accountSectionEmpty(hint: String, icon: ImageVector, key: String) {
+    item(span = { GridItemSpan(maxLineSpan) }, key = "empty:$key") {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(d(96))
+                .clip(RoundedCornerShape(d(16)))
+                .background(Color(0x05FFFFFF))
+                .border(d(1f), Color(0x14FFFFFF), RoundedCornerShape(d(16)))
+                .padding(horizontal = d(24)),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = d(32))
-                    .clipToBounds(),
+                Modifier.size(d(40)).clip(CircleShape).background(Rouge.Veil),
+                contentAlignment = Alignment.Center,
             ) {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(vertical = d(10)),
-                    horizontalArrangement = Arrangement.spacedBy(d(14)),
-                ) { content() }
+                Icon(icon, null, tint = Rouge.Bright, modifier = Modifier.size(d(18)))
             }
+            Spacer(Modifier.width(d(14)))
+            Text(hint, style = MaterialTheme.typography.bodySmall, color = Paper.Tertiary)
         }
     }
 }

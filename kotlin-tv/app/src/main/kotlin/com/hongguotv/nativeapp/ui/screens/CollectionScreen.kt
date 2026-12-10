@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.ui.components.EmptyState
 import com.hongguotv.nativeapp.ui.components.PosterCard
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.data.ShelfEntry
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.d
@@ -61,6 +62,8 @@ fun CollectionScreen(
                 onClick = { onDetail(entry.series) },
                 fillWidth = true,
                 subtitle = entry.label,
+                genre = entry.series.genreLabel(),
+                episodeTotal = entry.series.episodes.size,
                 progress = entry.progress,
             )
         }

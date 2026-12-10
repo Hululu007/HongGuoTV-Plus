@@ -176,14 +176,19 @@ object SyncEngine {
                     downloadedHist++
                 }
                 cloud != null && local != null -> {
-                    if (cloud.updatedAt > local.updatedAt) {
+                    // 修复「片尾退出不算看完」之前，本机把看完的位置归零后才上行，云端于是
+                    // 存着 position=0 的记录。那不是「一帧没看」：若按 updatedAt 让云端覆盖，
+                    // 用户刚修好的已看完状态会被拉回未看完（历史页又挂上「看至第 24 集」）。
+                    // 这类记录一律以本机为准，并立刻补传一次（toCloudProgress 会补成片尾）。
+                    val staleCloudZero = cloud.position <= 0L && local.completed
+                    if (cloud.updatedAt > local.updatedAt && !staleCloudZero) {
                         // 云端更新 → 用云端覆盖本机。
                         mergedHist[id] = cloud.toLocalProgress()
                         downloadedHist++
                     } else {
                         // 本机更新或相同 → 保留本机；仅本机明显更新时上行。
                         mergedHist[id] = local
-                        if (local.updatedAt > cloud.updatedAt) {
+                        if (local.updatedAt > cloud.updatedAt || staleCloudZero) {
                             progressToUpload += local.toCloudProgress()
                             uploadedHist++
                         }
@@ -209,7 +214,10 @@ object SyncEngine {
         series = series,
         episodeId = episodeId,
         episodeIndex = episodeIndex,
-        position = position,
+        // 云端没有 completed 字段，只能按「位置/时长」推断看完；而本地看完会把位置归零，
+        // 直接上行会让别的设备以为这一集一帧没看（进度条空、也不显示已看完）。
+        // 这里补成片尾，云端与本机口径才对得上。
+        position = if (completed && duration > 0L) duration else position,
         duration = duration,
         updatedAt = updatedAt,
     )
@@ -220,8 +228,10 @@ object SyncEngine {
         episodeIndex = episodeIndex,
         position = position,
         duration = duration,
-        // 云端没有 completed 概念：播到接近结尾视为已看完，与本机口径一致。
-        completed = duration > 0 && position >= duration * 0.95,
+        // 云端没有 completed 概念：与本地同一套「片尾余量」判据，口径不会再分叉。
+        completed = WatchState.isFinished(position, duration),
         updatedAt = updatedAt,
+        // 云端进度自带总集数，下行时带上，海报卡才能显示「共 N 集」。
+        episodeCount = episodeCount,
     )
 }

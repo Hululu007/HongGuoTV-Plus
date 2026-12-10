@@ -39,7 +39,8 @@ import java.util.LinkedHashMap
  *
  * 关键约定：
  *  - 剧集 ID 用官方数字 ID（drama.sourceId），与原生 Series.id 一致；
- *  - 搜索类型过滤：官方响应 content_type 1004=短剧、1=漫剧（AI 剧归漫剧口径，与原生一致）；
+ *  - 搜索类型过滤：官方响应 content_type 1=真人短剧、1004=漫剧（真机 100+ 部以详情页演员表
+ *    为判据实跑验证：有演员全是 1，无演员全是 1004，零反例；AI 剧归漫剧口径，与原生一致）；
  *  - 榜单：(RankBoard 内容类型 × RankKind 榜单口径) 经固定 id 表映射到官方榜单，
  *    查不到时按「分组 + 榜名」兜底，不再按 id 后缀猜（官方命名不统一）。
  */
@@ -308,10 +309,12 @@ class HongguoJsContent(
         /** 搜索结果 60 秒内复用，重复提交同一个关键词不再等一次完整请求。 */
         private const val SEARCH_TTL_MS = 60 * 1000L
 
-        internal const val CONTENT_TYPE_SHORT = 1004L
-        internal const val CONTENT_TYPE_COMIC = 1L
+        // 官方 content_type 编码：真机实跑 100+ 部、以详情页演员表为判据——
+        // 有演员=真人剧，其 content_type 全是 1；无演员=漫剧，全是 1004。零反例。
+        internal const val CONTENT_TYPE_SHORT = 1L
+        internal const val CONTENT_TYPE_COMIC = 1004L
 
-        /** 官方 content_type：1004=短剧，1=漫剧；null=不过滤（综合搜索）。 */
+        /** 官方 content_type：1=真人短剧，1004=漫剧；null=不过滤（综合搜索）。 */
         internal fun expectedContentType(type: ContentType?): Long? = when (type) {
             null -> null
             ContentType.SHORT -> CONTENT_TYPE_SHORT
@@ -319,23 +322,49 @@ class HongguoJsContent(
         }
 
         /**
+         * 从 tags 里的分类词推断剧种：接口没给 contentType（值为 0）时唯一的线索。
+         *
+         * 认不出来一律按真人剧——货架上绝大多数是真人剧，宁可漏标一部漫剧，
+         * 也不要把真人剧整片塞进漫剧 tab。
+         */
+        private fun typeFromTagWords(tags: List<String>): ContentType {
+            val joined = tags.joinToString(" ")
+            if (joined.contains("AI剧") || joined.contains("AI短剧") || joined.contains("AI生成")) return ContentType.AI
+            if (listOf("漫剧", "漫画剧", "漫画", "动漫", "动画", "二次元").any { joined.contains(it) }) return ContentType.COMIC
+            return ContentType.SHORT
+        }
+
+        /**
          * drama JSON → core Series；ID 取官方数字 ID（sourceId），与原生一致。
          * [typeOverride] 为调用入口已知的内容类型（如 home 传入的 SHORT/COMIC/AI），
-         * 优先于 drama 字段——官方 contentType 把漫剧与 AI 剧都报成 1，无法自行区分。
+         * 优先于 drama 字段——官方 contentType 只有 1(真人)/1004(漫剧) 两值，AI 剧也报漫剧编码，
+         * 无法从数字单独区分 AI，需调用方 override。
          */
         internal fun dramaToSeries(drama: JSONObject, typeOverride: ContentType? = null): Series? {
             val id = drama.optString("sourceId")
                 .ifBlank { drama.optString("id").substringAfterLast(':') }
             if (!id.matches(Regex("[0-9]{1,30}"))) return null
-            val tags = drama.optJSONArray("tags") ?: JSONArray()
-            // 官方 contentType：1004=真人短剧，1=漫剧/AI（二者共用 1，靠调用方 typeOverride 区分）。
-            // 旧实现拿 searchTab(11/19/——) 去匹配官方 contentType(1004/1)，永远匹配不上，
-            // 于是 feed 混合流里所有剧都被 fallback 成 SHORT，补位时把 AI/漫剧塞进真人剧池。
-            // 这里按官方值直接映射：无 override 时 1004→SHORT、1→COMIC，未知才兜底 SHORT。
+            // tags 的两种形态都要吃：官方是数组，脚本透传时常常已经是「都市 · 逆袭」字符串。
+            // 只读数组时字符串会被当成空——首页热门、剧场整排海报的题材 chip 就是这么空的。
+            val tagsValue = drama.opt("tags")
+            val tagList: List<String> = when (tagsValue) {
+                is JSONArray -> (0 until tagsValue.length())
+                    .map { tagsValue.optString(it).trim() }
+                    .filter { it.isNotBlank() }
+                is String -> tagsValue.split(Regex("[\\s/·・‧•,，、|]+"))
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                else -> emptyList()
+            }
+            // 官方 contentType（真机 100+ 部实跑、以演员表为判据）：1=真人短剧，1004=漫剧。
+            // 这里按官方值直接映射：无 override 时 1→SHORT、1004→COMIC，未知才兜底 SHORT。
             val resolvedType = typeOverride ?: when (drama.optLong("contentType")) {
                 CONTENT_TYPE_SHORT -> ContentType.SHORT
-                CONTENT_TYPE_COMIC -> ContentType.COMIC
-                else -> ContentType.SHORT
+                CONTENT_TYPE_COMIC ->
+                    if (tagList.any { it.contains("AI", ignoreCase = true) }) ContentType.AI else ContentType.COMIC
+                // 新剧推荐、部分发现流不下发 contentType（恒为 0），全落进 else → 整屏都标「真人剧」。
+                // 这些接口里唯一的类型线索是 tags 的分类词，只能据此认。
+                else -> typeFromTagWords(tagList)
             }
             // feed 直出的分集 vid（启动选剧层拿剧即可起播）。其他来源无此字段，得到空集。
             val episodesJson = drama.optJSONArray("episodes") ?: JSONArray()
@@ -354,15 +383,18 @@ class HongguoJsContent(
                 )
             } ?: DramaBadge()
             val rank = drama.optInt("rank", 0).coerceAtLeast(0)
-            val heat = drama.optString("heat").take(24)
+            // 三个字段名都见过：脚本透传 heat，部分接口叫 heatValue / hotValue。
+            val heat = drama.optString("heat")
+                .ifBlank { drama.optString("heatValue") }
+                .ifBlank { drama.optString("hotValue") }
+                .take(24)
             return Series(
                 id = id,
                 title = drama.optString("title").ifBlank { drama.optString("name") },
                 cover = drama.optString("cover").ifBlank { drama.optString("coverUrl") },
                 description = drama.optString("intro").ifBlank { drama.optString("desc") },
                 badge = drama.optString("remark").ifBlank { drama.optString("badge") },
-                tags = (0 until tags.length()).map { tags.optString(it) }.filter { it.isNotBlank() }
-                    .joinToString(" · "),
+                tags = tagList.joinToString(" · "),
                 contentType = resolvedType,
                 episodes = episodes,
                 badgeInfo = badgeInfo,
@@ -568,14 +600,31 @@ class HongguoJsContent(
                 val row = rows.optJSONObject(i) ?: continue
                 val id = row.optString("id")
                 if (!id.matches(Regex("[0-9]{1,30}"))) continue
+                // tags 有两种下发形态：字符串（脚本拼好的「都市 · 逆袭」）和数组。
+                // 只读字符串时数组会退化成 ""，剧场整页的题材 chip 就全空。
+                val tagsRaw = row.opt("tags")
+                val tags = if (tagsRaw is JSONArray) {
+                    (0 until tagsRaw.length()).map { tagsRaw.optString(it).trim() }
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · ")
+                } else {
+                    row.optString("tags")
+                }
                 items.add(Series(
                     id = id,
                     title = row.optString("title"),
                     cover = row.optString("cover"),
                     description = row.optString("description"),
                     badge = row.optString("badge"),
-                    tags = row.optString("tags"),
+                    tags = tags,
                     contentType = typeOverride ?: ContentType.SHORT,
+                    // 剧场是「多少万」最该出现的地方，但脚本这条链路原来只映射了
+                    // id/title/cover/badge/tags，heat 白白丢掉。补上，脚本没给就是空串。
+                    heat = row.optString("heat")
+                        .ifBlank { row.optString("heatValue") }
+                        .ifBlank { row.optString("hotValue") }
+                        .take(24),
+                    rank = row.optInt("rank", 0).coerceAtLeast(0),
                 ))
             }
             val hasMore = page.optBoolean("hasMore")

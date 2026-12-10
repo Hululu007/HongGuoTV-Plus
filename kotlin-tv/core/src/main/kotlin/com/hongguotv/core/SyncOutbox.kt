@@ -40,6 +40,8 @@ sealed class SyncOp {
         val position: Long,
         val duration: Long,
         val updatedAt: Long,
+        /** 总集数。播放时拿得到，随队列一起走，避免上传时只能拿「当前集 + 1」凑数。 */
+        val episodeCount: Int = 0,
     ) : SyncOp() {
         override val key: String get() = "p:$seriesId"
         override val at: Long get() = updatedAt
@@ -69,6 +71,7 @@ sealed class SyncOp {
             .put("idx", episodeIndex)
             .put("pos", position)
             .put("dur", duration)
+            .put("cnt", episodeCount)
             .put("at", updatedAt)
 
         is HistoryDelete -> JSONObject()
@@ -91,6 +94,7 @@ sealed class SyncOp {
                     position = obj.optLong("pos"),
                     duration = obj.optLong("dur"),
                     updatedAt = obj.optLong("at"),
+                    episodeCount = obj.optInt("cnt"),
                 )
                 "history_delete" -> HistoryDelete(id, obj.optString("vid"), obj.optLong("at"))
                 else -> null

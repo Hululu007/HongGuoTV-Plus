@@ -9,6 +9,7 @@ import com.hongguotv.core.CloudReservation
 import com.hongguotv.core.CalendarDay
 import com.hongguotv.core.CalendarItem
 import com.hongguotv.core.CalendarPage
+import com.hongguotv.core.ContentType
 import com.hongguotv.core.UpcomingItem
 import com.hongguotv.core.UpcomingOption
 import com.hongguotv.core.UpcomingPage
@@ -549,6 +550,17 @@ class HongguoJsAccount(
     private fun JSONObject.toSeries(): Series? {
         val id = optString("id")
         if (!id.matches(Regex("[0-9]{1,30}"))) return null
+        // 日历/预约/收藏这些行同样带 tags 与 contentType，旧实现只取了标题和封面，
+        // 于是左上角两枚标签全空。这一页没有真人剧/漫剧 tab 兜底，空着就等于什么都没标。
+        val tagsRaw = opt("tags")
+        val tags = when (tagsRaw) {
+            is JSONArray -> (0 until tagsRaw.length())
+                .map { tagsRaw.optString(it).trim() }
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+            is String -> tagsRaw
+            else -> ""
+        }
         return Series(
             id = id,
             title = optString("title"),
@@ -558,6 +570,36 @@ class HongguoJsAccount(
             cover = ImageUrls.normalize(optString("cover")),
             description = optString("description"),
             badge = if (optInt("episodes") > 0) "全 ${optInt("episodes")} 集" else "",
+            tags = tags,
+            // 两套编码别混用（真机 100+ 部以详情页演员表为判据实跑验证，零反例）：
+            //   未上线 detail_schema：1002=真人剧、1007=漫剧（见 b9e11fa 提交说明）
+            //   详情/发现/日历已上线 content_type：1=真人剧、1004=漫剧（AI 归漫剧）
+            // 编码缺失（0）时退回 tags 里的剧种词，认不出就留给 UI 不画。
+            contentType = contentTypeOf(optLong("contentType"), tags),
+            heat = optString("heat").take(24),
         )
+    }
+}
+
+/**
+ * 日历 / 预约 / 收藏行的剧种判定。
+ *
+ * 编码口径两套，别混用：
+ *  - 日历链路（subscribe/list）的 detail_schema 实测 **1002=真人剧、1007=漫剧**（见 b9e11fa）；
+ *  - 详情 / 发现 / 日历已上线链路的 content_type：真机 100+ 部以演员表为判据实跑，
+ *    **1=真人剧、1004=漫剧**（有演员全是 1，无演员全是 1004，零反例）。
+ * 编码为 0（接口没给）时退回 tags 里的剧种词——脚本已把 sub_title_list 的
+ * data_type=32 拼进 tags，那是接口明说的剧种，比按 0 默认真人剧可靠。
+ */
+private fun contentTypeOf(rawCode: Long, tags: String): ContentType = when (rawCode) {
+    1002L, 1L -> ContentType.SHORT
+    1007L, 1004L -> ContentType.COMIC
+    else -> {
+        val words = tags.split(" ", "/", "·", "・", "‧", "•", ",", "，", "、", "|")
+        when {
+            words.any { it == "AI剧" || it == "AI短剧" || it == "AI生成" } -> ContentType.AI
+            words.any { it == "漫剧" || it == "漫画剧" || it == "漫画" || it == "动漫" || it == "动画" } -> ContentType.COMIC
+            else -> ContentType.SHORT
+        }
     }
 }

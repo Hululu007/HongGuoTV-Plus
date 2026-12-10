@@ -95,7 +95,7 @@ data class CalendarItem(
     /** 是否已预约（用于按钮状态）。 */
     val subscribed: Boolean = false,
     val note: String = "",
-    /** 官方日历类型编码（detail_schema.video_content_type）：1007=真人短剧，1002=漫剧；0=未标注（归入「全部」）。 */
+    /** 官方日历类型编码（detail_schema.video_content_type）：实测 1002=真人剧，1007=漫剧；0=未标注。 */
     val contentType: Int = 0,
 )
 

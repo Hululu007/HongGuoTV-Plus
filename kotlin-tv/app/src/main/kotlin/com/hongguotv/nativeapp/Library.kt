@@ -313,9 +313,9 @@ class Library(context: Context) {
     var danmakuRows: Int
         get() = state().settings.danmakuRows
         set(value) { val next = DanmakuPrefs.rows(value); if (next != danmakuRows) { state().settings = state().settings.copy(danmakuRows = next); put("danmakuRows", next) } }
-    /** 合并重复弹幕：同一文本 10 秒内只显示一条。设备本地显示偏好，默认关闭。 */
+    /** 合并弹幕：同一文本 10 秒内的重复合并为一条并显示 ×N。设备本地显示偏好，默认开启。 */
     var danmakuMergeRepeat: Boolean
-        get() = prefs.getBoolean("danmakuMergeRepeat", false)
+        get() = prefs.getBoolean("danmakuMergeRepeat", true)
         set(value) { prefs.edit().putBoolean("danmakuMergeRepeat", value).apply() }
     /**
      * 播控跟随画面旋转：开启后进度条、剧名、选项行、信息行、面板与弹幕都跟着画面一起转，
@@ -447,7 +447,7 @@ class Library(context: Context) {
         danmakuFont = defaults.danmakuFont
         danmakuSpeed = defaults.danmakuSpeed
         danmakuRows = defaults.danmakuRows
-        danmakuMergeRepeat = false
+        danmakuMergeRepeat = true
         controlFollowRotation = true
         rotationScope = RotationScope.HORIZONTAL_VERTICAL
         autoDowngradeNonAligned = false

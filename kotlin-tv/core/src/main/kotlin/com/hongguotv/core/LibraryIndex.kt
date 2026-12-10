@@ -67,9 +67,12 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
     }
     /** A paused player's identical checkpoint does not refresh its timestamp or trigger a write. */
     fun save(progress: BackupProgress): Boolean {
-        val previous = progressById[progress.series.id]
-        if (previous != null && previous.copy(updatedAt = progress.updatedAt) == progress) return false
-        historyRows = (listOf(progress) + historyRows.filterNot { it.series.id == progress.series.id }).take(200).sortedByDescending { it.updatedAt }
+        // 落盘前先按「片尾余量」收敛一次：最后几秒退出 / 片源时长高报时播放器收不到 ENDED，
+        // 只有在这里补判，历史与详情才不会留下一条 99% 的未看完记录。
+        val settled = WatchState.settle(progress)
+        val previous = progressById[settled.series.id]
+        if (previous != null && previous.copy(updatedAt = settled.updatedAt) == settled) return false
+        historyRows = (listOf(settled) + historyRows.filterNot { it.series.id == settled.series.id }).take(200).sortedByDescending { it.updatedAt }
         progressById.clear()
         historyRows.forEach { progressById[it.series.id] = it }
         return true
@@ -125,7 +128,8 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
      * 签名含进度字段：播放位置/集数变了必须落盘，但热度等运营字段不参与。
      */
     fun replaceHistory(rows: List<BackupProgress>): Boolean {
-        val next = rows.sortedByDescending { it.updatedAt }.distinctBy { it.series.id }.take(200)
+        // 云端没有 completed 字段，合并进来的进度一律重新判一次「看完」，与本机口径统一。
+        val next = rows.map(WatchState::settle).sortedByDescending { it.updatedAt }.distinctBy { it.series.id }.take(200)
         val same = next.size == historyRows.size && next.indices.all { i ->
             val a = next[i]
             val b = historyRows[i]
@@ -168,9 +172,13 @@ object LibraryDisk {
             (0 until rows.length()).mapNotNull { i -> runCatching {
                 val o = rows.getJSONObject(i)
                 BackupProgress(Series.fromJson(o.getJSONObject("series")), o.getString("episodeId"), o.getInt("episodeIndex"),
-                    o.getLong("position"), o.getLong("duration"), o.optBoolean("completed"), o.getLong("updatedAt"))
+                    o.getLong("position"), o.getLong("duration"), o.optBoolean("completed"), o.getLong("updatedAt"),
+                    // 旧备份没有这个字段，optInt 给 0；UI 侧 0 视为未知。
+                    o.optInt("episodeCount"))
             }.getOrNull() }
-        }
+            // 旧版本只靠 ENDED 标记看完，盘上存着大量「99% 未看完」的记录：读盘时统一补判一次，
+            // 用户升级后历史页/详情页立刻就是对的，不必等下一次播放。
+        }.map(WatchState::settle)
         val rawUpdates = runCatching { JSONObject(values["favoriteUpdates"] as? String ?: "{}") }.getOrDefault(JSONObject())
         val updates = rawUpdates.keys().asSequence().mapNotNull { id -> FavoriteUpdate.decode(rawUpdates.optJSONObject(id))?.let { id to it } }.toMap()
         val settings = BackupSettings(PlaybackQuality.normalize((values["quality"] as? Number)?.toInt() ?: PlaybackQuality.AUTO_HIGH),
@@ -192,6 +200,7 @@ object LibraryDisk {
     fun history(rows: List<BackupProgress>) = JSONArray(rows.map { p ->
         JSONObject().put("series", p.series.toJson()).put("episodeId", p.episodeId).put("episodeIndex", p.episodeIndex)
             .put("position", p.position).put("duration", p.duration).put("completed", p.completed).put("updatedAt", p.updatedAt)
+            .put("episodeCount", p.episodeCount)
     }).toString()
     fun updates(rows: Map<String, FavoriteUpdate>) = JSONObject().also { result -> rows.forEach { (id, update) -> result.put(id, update.json()) } }.toString()
     fun groups(rows: Map<String, String>) = JSONObject().also { result -> rows.forEach { (id, name) -> result.put(id, name) } }.toString()

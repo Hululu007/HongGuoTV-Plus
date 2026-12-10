@@ -17,6 +17,7 @@ import com.hongguotv.core.ActorRankBoard
 import com.hongguotv.core.ActorRankEntry
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.ContentType
+import com.hongguotv.core.ProgressText
 import com.hongguotv.core.Detail
 import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RecentSearch
@@ -82,7 +83,7 @@ class RenderPreviewTest {
                     style = ShelfStyle.RESUME,
                     collection = CollectionKind.RESUME,
                     entries = all.take(6).mapIndexed { index, item ->
-                        ShelfEntry(item, "第 ${index + 3} 集 · 03:2$index", 0.35f + index * 0.07f)
+                        ShelfEntry(item, ProgressText.line(index + 2, 24, 200_000L + index * 61_000, false), 0.35f + index * 0.07f)
                     },
                 ),
                 Shelf(
@@ -221,6 +222,33 @@ class RenderPreviewTest {
     }
 
     @Test
+    fun detailFinished() {
+        // 看完整部剧回到详情页：不能再说「继续第 24 集」，也不该再画一条空进度条。
+        val series = all[1]
+        val episodes = (1..24).map { "第 $it 集" }
+        val state = DetailState(
+            loading = false,
+            series = series,
+            detail = Detail(
+                series = series,
+                episodes = episodes,
+                related = all.take(4),
+                social = SeriesSocial(9.1, "8.2万人评分", "60.1万收藏", "8077万热度"),
+            ),
+            resumeIndex = 23,
+            resumePosition = 0L,
+            resumeProgress = 0f,
+            resumeCompleted = true,
+        )
+        render("10-detail-finished") {
+            DetailScreen(
+                state = state, onBack = {}, onPlay = { _, _ -> }, onNextEpisode = {}, onFavorite = {},
+                onSeries = {}, onActor = {}, onExpandSynopsis = {},
+            )
+        }
+    }
+
+    @Test
     fun search() {
         val state = SearchState(
             query = "闪婚",
@@ -244,10 +272,19 @@ class RenderPreviewTest {
         val state = LibraryState(
             favorites = all.drop(3).take(8),
             history = all.take(5).mapIndexed { index, item ->
-                BackupProgress(item, "ep-$index", index + 1, 30_000L + index * 60_000, 120_000, false, 0)
+                // 最后一条标记「整剧看完」：必须落在最后一集（第 24 集）上，
+                // 判定口径是 isSeriesFinished——第 5 集看完只是这一集看完，不算整剧。
+                val done = index == 4
+                BackupProgress(
+                    // episodeIndex 是 0 起：第 1 条从第 1 集（索引 0）开始看，最后一条落在第 24 集。
+                    item, "ep-$index", if (done) 23 else index,
+                    if (done) 0L else 30_000L + index * 60_000,
+                    120_000, done, 0, 24,
+                )
             },
             later = all.drop(10).take(4),
             favoriteLabels = all.drop(3).take(8).associate { it.id to "追剧中" },
+            completedIds = setOf(all[4].id),
             version = 3,
         )
         render("06-library", chrome = Tab.LIBRARY) {
@@ -371,23 +408,26 @@ object PreviewData {
                 "一场意外的重逢，让两个原本毫无交集的人被命运重新绑在一起。她想逃，他却步步紧逼，直到所有秘密被揭开。",
                 parts[3],
                 parts[4],
+                // 预览数据没有热度列，按序号造一个，好让剧场/首页的热度 chip 有东西可画。
+                // 用接口的原始格式（带「红果热度值」前缀）验证 PosterCard 会不会剥前缀。
+                heat = "红果热度值${9000 - index * 37}万",
             )
         }.ifEmpty { fallback() }
     }
 
     // 预览数据文件缺失时的兜底：条数要够 home/theater 的 take/drop 用，否则索引越界。
     private fun fallback() = listOf(
-        Series("1", "测试剧集 A", "", "一场意外的重逢", "都市 爱情", "都市"),
-        Series("2", "测试剧集 B", "", "悬疑", "悬疑 推理", "悬疑"),
-        Series("3", "测试剧集 C", "", "古装", "古装 权谋", "古装"),
-        Series("4", "测试剧集 D", "", "甜宠", "甜宠 逆袭", "甜宠"),
-        Series("5", "测试剧集 E", "", "萌宝", "萌宝 家庭", "萌宝"),
-        Series("6", "测试剧集 F", "", "逆袭", "逆袭 热血", "逆袭"),
-        Series("7", "测试剧集 G", "", "都市", "都市 职场", "都市"),
-        Series("8", "测试剧集 H", "", "悬疑", "悬疑 罪案", "悬疑"),
-        Series("9", "测试剧集 I", "", "古装", "古装 宫斗", "古装"),
-        Series("10", "测试剧集 J", "", "甜宠", "甜宠 校园", "甜宠"),
-        Series("11", "测试剧集 K", "", "萌宝", "萌宝 治愈", "萌宝"),
-        Series("12", "测试剧集 L", "", "逆袭", "逆袭 商战", "逆袭"),
+        Series("1", "测试剧集 A", "", "一场意外的重逢", "全 64 集", "都市", heat = "红果热度值8963万"),
+        Series("2", "测试剧集 B", "", "悬疑", "全 68 集", "悬疑", heat = "红果热度值8926万"),
+        Series("3", "测试剧集 C", "", "古装", "全 72 集", "古装", heat = "红果热度值8889万"),
+        Series("4", "测试剧集 D", "", "甜宠", "全 76 集", "甜宠", heat = "红果热度值8852万"),
+        Series("5", "测试剧集 E", "", "萌宝", "全 80 集", "萌宝", heat = "红果热度值8815万"),
+        Series("6", "测试剧集 F", "", "逆袭", "全 84 集", "逆袭", heat = "红果热度值8778万"),
+        Series("7", "测试剧集 G", "", "都市", "全 88 集", "都市", heat = "红果热度值8741万"),
+        Series("8", "测试剧集 H", "", "悬疑", "全 92 集", "悬疑", heat = "红果热度值8704万"),
+        Series("9", "测试剧集 I", "", "古装", "全 96 集", "古装", heat = "红果热度值8667万"),
+        Series("10", "测试剧集 J", "", "甜宠", "全 100 集", "甜宠", heat = "红果热度值8630万"),
+        Series("11", "测试剧集 K", "", "萌宝", "全 104 集", "萌宝", heat = "红果热度值8593万"),
+        Series("12", "测试剧集 L", "", "逆袭", "全 108 集", "逆袭", heat = "红果热度值8556万"),
     )
 }

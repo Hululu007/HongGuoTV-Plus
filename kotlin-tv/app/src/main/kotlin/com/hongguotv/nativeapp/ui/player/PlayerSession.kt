@@ -310,7 +310,7 @@ class PlayerSession(
     private val danmakuSource = HongguoJsDanmaku(HongguoJsStore.get(context, repository.http))
     private var danmakuView: DanmakuRenderer? = null
     private var danmakuLoader: DanmakuLoader? = null
-    /** 合并重复弹幕；镜像成 Compose state，切换后立刻下发给渲染器重排。 */
+    /** 合并弹幕（10 秒内相同文本合并并显示 ×N）；镜像成 Compose state，切换后立刻下发给渲染器重排。 */
     var danmakuMergeRepeat by mutableStateOf(library.danmakuMergeRepeat)
         private set
     /** 当前绑定的「集 + 时长」，避免同一集被 READY/接管/刷新重复重建 loader。 */
@@ -2549,7 +2549,7 @@ class PlayerSession(
         applyDanmakuPrefs()
     }
 
-    /** 合并重复弹幕开关，切换后立刻下发渲染器重排当前窗口。 */
+    /** 合并弹幕开关（相同文本合并并显示 ×N），切换后立刻下发渲染器重排当前窗口。 */
     fun changeDanmakuMergeRepeat(value: Boolean) {
         danmakuMergeRepeat = value
         library.danmakuMergeRepeat = value
@@ -3345,11 +3345,30 @@ class PlayerSession(
      */
     fun save(completed: Boolean, report: Boolean = false) {
         if (episodes.isEmpty()) return
+        // 用播放器的实时位置，而不是 400ms 心跳缓存的 position：片尾最后一两秒的误差
+        // 正好压在「算不算看完」的边界上。只在播放器确实停在当前集时取值，
+        // 避免播放列表已自动过渡到下一集时，把下一集的几秒钟记到上一集头上。
+        // 整个访问包在 runCatching 里：save() 会在 onCleared/退出播放时调用，
+        // 那时 ExoPlayer 可能已经 release，读任何成员都会抛 IllegalStateException。
+        val live = player
+        if (live != null) {
+            runCatching {
+                if (live.currentMediaItem?.mediaId != currentEpisodeId) return@runCatching
+                val at = live.currentPosition
+                if (at > 0L) position = at
+                val total = live.duration
+                if (total > 0L) duration = total
+            }
+        }
         if (position <= 0 && !completed) return
+        // STATE_ENDED 不是唯一信号：用户在片尾最后几秒按返回、或片源时长比实际画面长，
+        // 都收不到 ENDED，只靠事件标记会留下「99% 未看完」的记录（历史页挂着进度条、
+        // 详情页写着「继续第 N 集」）。这里统一按「片尾余量」补判，口径见 WatchState。
+        val finished = completed || com.hongguotv.core.WatchState.isFinished(position, duration)
         // 每集进度环：会话内 Map 供本次选集抽屉即时显示；同时落盘到本地，退出再进、详情页选集
         // 也能看到。completed 记满。这是「按集」的观看痕迹，不进接着看/历史列表，放映模式照写。
         if (duration > 0L) {
-            val ratio = if (completed) 1f else (position.toFloat() / duration).coerceIn(0f, 1f)
+            val ratio = if (finished) 1f else (position.toFloat() / duration).coerceIn(0f, 1f)
             episodeProgress[index] = ratio
             runCatching { library.saveEpisodeProgress(series.id, index, ratio) }
         }
@@ -3357,15 +3376,18 @@ class PlayerSession(
         // saveLeavingEpisode/心跳都会以 completed=false 进来，这里直接跳过剧级历史写入与云端上报，
         // 避免刷一屏就在「接着看」里堆一堆只看开头的新剧。播完的集照常落盘，作为续播锚点。
         // 详情页/点播（startupMode=false）完全走原逻辑：看一半退出也会写续播。
-        if (startupMode && !completed) return
+        if (startupMode && !finished) return
         val progress = com.hongguotv.core.BackupProgress(
             series = series,
             episodeId = currentEpisodeId,
             episodeIndex = index,
-            position = if (completed) 0L else position,
+            position = if (finished) 0L else position,
             duration = duration,
-            completed = completed,
+            completed = finished,
             updatedAt = System.currentTimeMillis(),
+            // 播放会话里 episodes 一定非空（上面已判空），这是全站唯一能稳定拿到总集数的地方。
+            // 落盘后海报卡才能显示「共 N 集」，云端上报也不必再用「当前集 + 1」凑数。
+            episodeCount = episodes.size,
         )
         runCatching { library.save(progress) }
         if (report) onProgressReport?.invoke(progress)

@@ -634,8 +634,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.danmakuPanel(
     }
     item {
         SettingRow(
-            title = "合并重复弹幕",
-            description = "十秒内重复的弹幕只显示一条",
+            title = "合并弹幕",
+            description = "十秒内相同的弹幕合并为一条，显示 ×N 条数",
             toggle = snapshot.danmakuMergeRepeat,
             onToggle = { vm.setDanmakuMergeRepeat(it) },
         )

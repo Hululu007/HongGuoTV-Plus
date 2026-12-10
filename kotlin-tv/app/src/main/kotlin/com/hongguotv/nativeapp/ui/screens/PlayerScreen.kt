@@ -1703,7 +1703,7 @@ fun PlayerScreen(
                     Spacer(Modifier.height(d(6)))
                     Text("左右键调整，调完立即生效", style = MaterialTheme.typography.labelSmall, color = Paper.Tertiary)
                     Spacer(Modifier.height(d(12)))
-                    // 高度只封顶不写死：6 行内容约 408dp，写死 500dp 会在「合并重复弹幕」和
+                    // 高度只封顶不写死：6 行内容约 408dp，写死 500dp 会在「合并弹幕」和
                     // 底部按钮之间留出近 90dp 的空档，看起来像少了一行。heightIn + verticalScroll
                     // 的尺寸取「内容高度」与上限的较小值——内容短就贴合，行数变多（字号放大导致
                     // 换行、以后加行）才滚动。）
@@ -1754,8 +1754,8 @@ fun PlayerScreen(
                             onDown = { danmakuRowFocus[5].tryRequestFocus() },
                         )
                         DanmakuStepperRow(
-                            title = "合并重复弹幕",
-                            description = "十秒内重复的字幕只显示一条",
+                            title = "合并弹幕",
+                            description = "十秒内相同的弹幕合并为一条，显示 ×N 条数",
                             value = if (session.danmakuMergeRepeat) "开启" else "关闭",
                             focusRequester = danmakuRowFocus[5],
                             onLeft = { session.changeDanmakuMergeRepeat(!session.danmakuMergeRepeat) },

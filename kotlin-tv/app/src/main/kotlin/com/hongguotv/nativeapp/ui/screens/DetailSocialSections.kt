@@ -69,6 +69,7 @@ import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.RoundIconButton
 import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.data.CreatorState
 import com.hongguotv.nativeapp.ui.data.ReviewState
 import com.hongguotv.nativeapp.ui.idleAware
@@ -223,7 +224,8 @@ fun CreatorSheet(
                                         series = series,
                                         onClick = { onWork(series) },
                                         fillWidth = true,
-                                        subtitle = series.tags.take(14).ifBlank { series.badge },
+                                        genre = series.genreLabel(),
+                                        episodeTotal = series.episodes.size,
                                         focusRequester = firstItemFocus.takeIf { series.id == state.works.firstOrNull()?.id },
                                     )
                                 }

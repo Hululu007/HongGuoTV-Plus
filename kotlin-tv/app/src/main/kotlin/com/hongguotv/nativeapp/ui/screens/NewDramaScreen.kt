@@ -52,7 +52,10 @@ import com.hongguotv.nativeapp.ui.components.LoadingState
 import com.hongguotv.nativeapp.ui.components.LoadingSweep
 import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.ReservePosterOverlay
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.components.isReservable
+import com.hongguotv.nativeapp.ui.components.categoryFromTags
+import com.hongguotv.nativeapp.ui.components.posterCategoryLabel
 import com.hongguotv.nativeapp.ui.components.SectionHeader
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.data.AppState
@@ -351,19 +354,31 @@ fun NewDramaScreen(
             }
 
             when (subTab) {
-                // ---- 新剧推荐：默认「全部」口径的剧网格 ----
-                0 -> {
-                    when {
-                        // 切到本标签而数据还没到位：页头红线已在转，这里只留空占位，不再整页「正在整理」。
-                        s.loading && s.items.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) { Spacer(Modifier.height(d(80))) }
-                        s.error != null && s.items.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
-                            ErrorState(s.error, onRetry)
-                        }
-                        else -> itemsIndexed(s.items, key = { _, item -> item.id }) { _, item ->
-                            PosterCard(series = item, onClick = { onDetail(item) }, fillWidth = true)
-                        }
-                    }
-                }
+                                // ---- 新剧推荐：默认「全部」口径的剧网格 ----
+                                0 -> {
+                                    when {
+                                        // 切到本标签而数据还没到位：页头红线已在转，这里只留空占位，不再整页「正在整理」。
+                                        s.loading && s.items.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) { Spacer(Modifier.height(d(80))) }
+                                        s.error != null && s.items.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
+                                            ErrorState(s.error, onRetry)
+                                        }
+                                        else -> itemsIndexed(s.items, key = { _, item -> item.id }) { _, item ->
+                                            PosterCard(
+                                                series = item,
+                                                onClick = { onDetail(item) },
+                                                fillWidth = true,
+                                                // 左上角两枚 chip：先「真人剧/漫剧」再题材（用户要的固定版式）。
+                                                // 分类优先认 tags 里接口明说的剧种词；这条链路的 tags 往往只有题材，
+                                                // 认不出就用 App 已经按 contentType 算好的剧种兜底——
+                                                // 这是全站统一口径（剧场/收藏同用），不在展示层二次猜编码，
+                                                // 也保住真人/漫剧区分（不能像早期那样整屏兜底成真人剧）。
+                                                category = item.categoryFromTags()
+                                                    .ifBlank { item.contentType.posterCategoryLabel() },
+                                                genre = item.genreLabel(),
+                                            )
+                                        }
+                                    }
+                                }
 
                 // ---- 上新日历：日期条 + 当日剧 ----
                 1 -> {
@@ -442,7 +457,14 @@ fun NewDramaScreen(
                                 overlay = {
                                     ReservePosterOverlay(
                                         show = show,
-                                        category = item.category,
+                                        // 这一页顶部就是「新剧预约」，进到这里的全是待上线的剧，
+                                        // 再给每张卡挂一枚「真人剧/漫剧」只是把 tab 抄一遍，
+                                        // 而这条链路普遍不下发 content_type，抄出来的还常常是错的
+                                        // （排排「真人剧」）。分类位留空，只在题材那枚上标真东西。
+                                        category = "",
+                                        // 官方 category 是题材串（玄幻仙侠/都市/现代…）；
+                                        // 它为空时才退回 tags 里的题材词。
+                                        genre = item.category.ifBlank { show.series.genreLabel() },
                                         anticipation = item.anticipation,
                                         release = item.subInfo.ifBlank { item.expectedRelease },
                                     )

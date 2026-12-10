@@ -31,19 +31,47 @@ class DanmakuView(
 ) : View(context), DanmakuRenderer {
 
     private data class Scheduled(
-        val text: String,
+        val text: String,          // 纯正文，不含 ×N；位图 key 也用正文，跨重排复用率更高
         val color: Int,
         val startMs: Long,
         val endMs: Long,
         val lane: Int,
-        val widthPx: Float,
+        val widthPx: Float,        // 正文 + 数字后缀的最大宽度，用于轨道间距与入场位置
+        val bodyWidthPx: Float,    // 正文宽度，数字后缀贴在其右侧
+        val repeat: Int,           // 合并条数 N；<=1 表示无后缀
         // 每帧查缓存用的 key 在排程时算一次，避免 onDraw 逐条 new TextKey 制造 GC 抖动。
         val cacheKey: TextKey,
     ) {
         /** 从左边缘进入、完全出屏的线性位置；分母恒为 travelMs。 */
         fun xAt(timeMs: Long, viewportWidth: Int): Float =
             viewportWidth - (viewportWidth + widthPx) * (timeMs - startMs).toFloat() / (endMs - startMs).toFloat()
+
+        /**
+         * ×N 递增动效，按弹幕行程进度驱动（与速度自适应）：
+         * 入场后先保持 ×1 不动，等滚到行程 REPEAT_START_PCT%（快到屏幕中间、进入中央凹视觉区）
+         * 才开始递增，每个数字停留 REPEAT_STEP_MS；最晚 REPEAT_END_PCT% 处跳到 ×N，
+         * 留一段行程稳定展示最终值。纯整数运算。
+         */
+        fun repeatAt(timeMs: Long): Int {
+            if (repeat <= 1) return repeat
+            val steps = repeat - 1
+            val travel = endMs - startMs
+            if (travel <= 0L) return repeat
+            // 起点/终点都按行程百分比，倍速越快绝对时间越短，动效自然跟上。
+            val delay = travel * REPEAT_START_PCT / 100
+            // 动效窗口 = 起点到终点的行程时间；N 太大时压缩步长以在终点前跳完。
+            val window = travel * (REPEAT_END_PCT - REPEAT_START_PCT) / 100
+            val growMs = (steps * REPEAT_STEP_MS).coerceAtMost(window)
+            val elapsed = timeMs - startMs - delay
+            if (elapsed <= 0L) return 1
+            if (elapsed >= growMs) return repeat
+            // 按步递增：每步至少停留 growMs/steps，不会一帧跳过多个。
+            return 1 + (elapsed * steps / growMs).toInt().coerceIn(0, steps)
+        }
     }
+
+    /** 排程中间数据：正文 + 合并条数。repeat=1 表示未合并。 */
+    private data class Prepared(val text: String, val color: Int, val at: Long, val repeat: Int)
 
     // 描边衬底 + 纯色填充，只在烤位图时用；每帧绘制走 bitmapPaint。
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
@@ -76,7 +104,7 @@ class DanmakuView(
     private var travelMs = crossMs
     private var maxRows = Int.MAX_VALUE
     private var colorMode = COLOR_MODE_DEFAULT
-    private var mergeRepeat = false
+    private var mergeRepeat = true   // 默认开启；播放器绑定时会用 library.danmakuMergeRepeat 覆盖
     private var opacityAlpha = 255
     private var fontValue = DanmakuPrefs.FONT_DEFAULT
     private var speedValue = DanmakuPrefs.SPEED_DEFAULT
@@ -98,6 +126,16 @@ class DanmakuView(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TextKey, Bitmap>): Boolean =
             size > TEXT_CACHE_MAX
     }
+    /**
+     * ×N 后缀位图缓存。key 同为文字+颜色，但与正文分开且容量小：后缀就那么几种（×2..×N），
+     * 递增动效每帧换的是已烤好的位图，绝不挤占正文缓存、绝不 recycle。
+     */
+    private val suffixCache = object : LinkedHashMap<TextKey, Bitmap>(SUFFIX_CACHE_MAX, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TextKey, Bitmap>): Boolean =
+            size > SUFFIX_CACHE_MAX
+    }
+    /** 后缀文案，如 " ×3"；前置空格与正文留缝。 */
+    private fun suffixLabel(n: Int) = " ×$n"
     /** 文本宽度只与文字本身有关（与颜色无关），跨重排复用，避免逐条 measureText。 */
     private val textWidthCache = HashMap<String, Float>()
     /** 位图与屏幕 1:1 绘制，不做缩放，所以不加 FILTER——插值只会拖慢且没有收益。 */
@@ -219,28 +257,30 @@ class DanmakuView(
             scheduled = emptyList()
             return
         }
-        val prepared = ArrayList<Triple<String, Int, Long>>(comments.size)
+        val prepared = ArrayList<Prepared>(comments.size)
         for (comment in comments) {
             val label = DanmakuEmoji.display(comment.text).take(MAX_TEXT_CHARS)
             if (label.isBlank() || blocked(label)) continue
-            prepared.add(Triple(label, colorOf(comment), comment.offsetMs))
+            prepared.add(Prepared(label, colorOf(comment), comment.offsetMs, 1))
         }
-        prepared.sortBy { it.third }
+        prepared.sortBy { it.at }
 
-        // 合并重复弹幕：同一文本在 10 秒窗口内只保留最早一条。
-        val effective: List<Triple<String, Int, Long>> = if (mergeRepeat) {
-            val lastShown = HashMap<String, Long>()
-            prepared.filter { item ->
-                val text = item.first
-                val at = item.third
-                val last = lastShown[text]
-                if (last != null && at - last < DanmakuPrefs.MERGE_REPEAT_WINDOW_MS) {
-                    false
+        // 合并弹幕：同一文本在 10 秒窗口内的重复合并为一条，repeat 累加为条数 N。
+        // 超过窗口的重复各显示各的；不开启时保持原样。
+        // ×N 不进正文文本——正文位图 key 只含正文，跨重排复用；数字在绘制时按动效直接画。
+        val effective: List<Prepared> = if (mergeRepeat) {
+            val acc = ArrayList<Prepared>(prepared.size)
+            val lastIdxByText = HashMap<String, Int>()
+            for (item in prepared) {
+                val idx = lastIdxByText[item.text]
+                if (idx != null && item.at - acc[idx].at < DanmakuPrefs.MERGE_REPEAT_WINDOW_MS) {
+                    acc[idx] = acc[idx].copy(repeat = acc[idx].repeat + 1)
                 } else {
-                    lastShown[text] = at
-                    true
+                    lastIdxByText[item.text] = acc.size
+                    acc.add(item)
                 }
             }
+            acc
         } else {
             prepared
         }
@@ -249,10 +289,14 @@ class DanmakuView(
         val clearanceMs = LongArray(lanes)
         val output = ArrayList<Scheduled>(effective.size)
         var maxLane = -1
-        for ((text, color, at) in effective) {
+        // 后缀最大宽度（" ×99"）只测一次缓存，用于轨道间距预留；数字位数再多也盖不住它。
+        val suffixReserve = textWidthCache.getOrPut(SUFFIX_MEASURE_KEY) { fill.measureText(SUFFIX_MEASURE_TEXT) }
+        for ((text, color, at, repeat) in effective) {
             // measureText 是 native 调用，同一文本（宽度与颜色无关）跨重排复用。
-            val widthPx = textWidthCache.getOrPut(text) { fill.measureText(text) }
-            if (widthPx <= 0f) continue
+            val bodyWidthPx = textWidthCache.getOrPut(text) { fill.measureText(text) }
+            if (bodyWidthPx <= 0f) continue
+            // 有合并才给总宽加后缀预留，普通弹幕零额外开销。
+            val widthPx = if (repeat > 1) bodyWidthPx + suffixReserve else bodyWidthPx
             val clearance = ceil(travelMs * (widthPx + gapPx) / (width + widthPx)).toLong()
                 .coerceAtLeast(MIN_GAP_MS)
             var bestLane = 0
@@ -267,7 +311,10 @@ class DanmakuView(
                 }
             }
             if (bestStart > at + MAX_DELAY_MS) continue
-            val item = Scheduled(text, color, bestStart, bestStart + travelMs, bestLane, widthPx, TextKey(text, color))
+            val item = Scheduled(
+                text, color, bestStart, bestStart + travelMs, bestLane,
+                widthPx, bodyWidthPx, repeat, TextKey(text, color),
+            )
             lastOnLane[bestLane] = item
             clearanceMs[bestLane] = clearance
             output.add(item)
@@ -325,6 +372,12 @@ class DanmakuView(
             val x = item.xAt(now, width)
             val top = (item.lane * lineHeightPx).roundToInt().toFloat()
             canvas.drawBitmap(bitmapFor(item), x, top, paint)
+            // ×N 递增动效：只多一次位图 blit（后缀走独立缓存），数字变化不触发重烤。
+            // 普通弹幕 repeat=1 完全跳过，零额外开销。
+            if (item.repeat > 1) {
+                val n = item.repeatAt(now)
+                canvas.drawBitmap(suffixBitmap(suffixLabel(n), item.color), x + item.bodyWidthPx, top, paint)
+            }
         }
         canvas.restore()
     }
@@ -342,30 +395,42 @@ class DanmakuView(
     }
 
     /**
-     * 把一句弹幕烤成位图（描边 + 填充）。用局部 Paint，不碰共享的 fill/outline——
-     * 这样预热与 onDraw 的烤字都不改共享状态，避免颜色/alpha 串台。
+     * 把一段文字烤成位图（描边 + 填充）。正文与 ×N 后缀共用，用局部 Paint 不碰共享的
+     * fill/outline——预热与 onDraw 的烤字都不改共享状态，避免颜色/alpha 串台。
+     * [widthHint] 传正文实测宽度；后缀传 0 让它按文字自身宽度测量。
      */
-    private fun bake(item: Scheduled): Bitmap {
+    private fun bakeText(text: String, color: Int, widthHint: Float = 0f): Bitmap {
         val stroke = cachedStrokeWidth
         val textPaint = Paint(fill)
-        textPaint.color = item.color
+        textPaint.color = color
         textPaint.alpha = 255
         val outlinePaint = Paint(outline)
         outlinePaint.alpha = 255
         val metrics = textPaint.fontMetrics
-        val width = ceil(item.widthPx + stroke).toInt().coerceAtLeast(1)
+        val measured = if (widthHint > 0f) widthHint else textPaint.measureText(text)
+        val width = ceil(measured + stroke).toInt().coerceAtLeast(1)
         val height = ceil(metrics.descent - metrics.ascent + stroke).toInt().coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val baseline = -metrics.ascent + stroke / 2f
-        canvas.drawText(item.text, stroke / 2f, baseline, outlinePaint)
-        canvas.drawText(item.text, stroke / 2f, baseline, textPaint)
+        canvas.drawText(text, stroke / 2f, baseline, outlinePaint)
+        canvas.drawText(text, stroke / 2f, baseline, textPaint)
         return bitmap
     }
 
-    /** 取（或烤）一句弹幕的位图；预热命中时这里是纯查表，不产生绘制开销。 */
+    /** 取（或烤）一句正文的位图；预热命中时这里是纯查表，不产生绘制开销。 */
     private fun bitmapFor(item: Scheduled): Bitmap =
-        textCache[item.cacheKey] ?: bake(item).also { textCache[item.cacheKey] = it }
+        textCache[item.cacheKey] ?: bakeText(item.text, item.color, item.bodyWidthPx)
+            .also { textCache[item.cacheKey] = it }
+
+    /**
+     * 取（或烤）×N 后缀位图。独立小缓存，key=文本+颜色；数字种类极少（×2..×N），
+     * 递增动效每帧只是换一个已烤好的位图，避免在 60fps 路径里 drawText。
+     */
+    private fun suffixBitmap(label: String, color: Int): Bitmap {
+        val key = TextKey(label, color)
+        return suffixCache[key] ?: bakeText(label, color).also { suffixCache[key] = it }
+    }
 
     /**
      * 在低频 tick 里预烤即将入场的弹幕，把 createBitmap + drawText 从 60fps 的
@@ -377,7 +442,12 @@ class DanmakuView(
             if (item.endMs < now) continue
             if (item.startMs > horizon) break // scheduled 按 startMs 升序
             if (!textCache.containsKey(item.cacheKey)) {
-                textCache[item.cacheKey] = bake(item)
+                textCache[item.cacheKey] = bakeText(item.text, item.color, item.bodyWidthPx)
+            }
+            // 合并弹幕：把动效会用到的全部后缀提前烤好（×2..×N，数量极少），
+            // 递增时纯查表，onDraw 全程零烤字。
+            if (item.repeat > 1) {
+                for (n in 2..item.repeat) suffixBitmap(suffixLabel(n), item.color)
             }
         }
     }
@@ -385,6 +455,7 @@ class DanmakuView(
     /** 字号/描边变化会让位图与测得宽度都失真，整体重建；换集时也调用，尽早释放。 */
     private fun clearTextCache() {
         textCache.clear()
+        suffixCache.clear()
         textWidthCache.clear()
     }
 
@@ -501,6 +572,18 @@ class DanmakuView(
             Color.rgb(199, 146, 234),
         )
         private val COLORFUL_COLORS = COLOR_VALUES.drop(1).toIntArray()
+        /** ×N 递增：每个数字的停留时长。200ms 落在人眼识别数字变化的舒适区间，看得清又不拖沓。 */
+        private const val REPEAT_STEP_MS = 200L
+        /** 递增起点（行程百分比）。弹幕中心到屏幕正中是 50%，取 38% 即「快到中间」才开始跳，
+         *  避免刚从右边缘出现的周边视觉区就跳——那时用户还没注意到，动效等于白做。 */
+        private const val REPEAT_START_PCT = 38L
+        /** 递增终点（行程百分比）。最晚此处跳到 ×N，留 10% 行程稳定展示最终值。 */
+        private const val REPEAT_END_PCT = 90L
+        /** 后缀位图缓存上限。种类极少（×2..×N × 颜色），给 64 足够且不挤占内存。 */
+        private const val SUFFIX_CACHE_MAX = 64
+        /** 后缀宽度预留的测量文本/缓存 key。key 带 NUL 前缀，绝不与真实弹幕文本撞。 */
+        private const val SUFFIX_MEASURE_KEY = "\u0000suffix"
+        private const val SUFFIX_MEASURE_TEXT = " ×99"
         /** 同轨道两条弹幕的最小入场间隔。 */
         private const val MIN_GAP_MS = 400L
         /** 轨道挤满时最多顺延多久，太久就丢弃，避免弹幕远离剧情。 */

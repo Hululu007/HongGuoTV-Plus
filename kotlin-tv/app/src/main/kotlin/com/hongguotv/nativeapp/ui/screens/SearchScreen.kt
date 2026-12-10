@@ -79,6 +79,7 @@ import com.hongguotv.nativeapp.ui.components.RoundIconButton
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.data.SearchState
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -197,7 +198,8 @@ fun SearchScreen(
                                 series = series,
                                 onClick = { onDetail(series) },
                                 fillWidth = true,
-                                subtitle = series.tags.take(14).ifBlank { series.badge },
+                                genre = series.genreLabel(),
+                                episodeTotal = series.episodes.size,
                             )
                         }
                     }
@@ -385,7 +387,8 @@ private fun IdleSearchBody(
                             series = series,
                             onClick = { onSubmit(series.title) },
                             width = ui.dp(152),
-                            subtitle = series.badge.ifBlank { series.tags.take(12) },
+                            genre = series.genreLabel(),
+                            episodeTotal = series.episodes.size,
                         )
                     }
                 }

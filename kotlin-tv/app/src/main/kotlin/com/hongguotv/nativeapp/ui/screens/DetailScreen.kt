@@ -80,6 +80,7 @@ import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.focusDownTo
 import com.hongguotv.nativeapp.ui.components.focusUpTo
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
+import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.data.ActorState
 import com.hongguotv.nativeapp.ui.data.CreatorState
 import com.hongguotv.nativeapp.ui.data.DetailState
@@ -494,7 +495,8 @@ private fun DetailHero(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(d(8))) {
                         series.tags.split(" ", "/", "·", ",").filter { it.isNotBlank() }.take(3).forEach { MetaChip(it) }
-                        if (detail.episodes.isNotEmpty()) MetaChip("全 ${detail.episodes.size} 集")
+                        // 「全 N 集」原来的位置在这里。选集区标题已经写了「共 N 集」，
+                        // 同一屏说两遍没有新增信息，只会把题材挤到第二行，所以整枚去掉。
                         if (detail.social.heatText.isNotBlank()) MetaChip(detail.social.heatText)
                     }
                 }
@@ -516,13 +518,25 @@ private fun DetailHero(
                         modifier = Modifier.clickable(onClick = onExpandSynopsis),
                     )
                 }
-                if (state.resumeProgress != null) {
+                // 上次看到哪。已看完时不再画进度条、也不再写「· 00:00」：
+                // 那是「看完最后一集退出」后最刺眼的一处残留（进度条空着，按钮还写「继续第 24 集」）。
+                val lastEpisode = detail.episodes.lastIndex
+                // 只有拿到选集列表才敢断定「整部剧看完了」。episodes 为空（详情还在加载 /
+                // 列表接口没下发）时若按 true 处理，「看完第 3 集」会被写成「已看完」+「从头观看」。
+                val seriesFinished = state.resumeCompleted && lastEpisode >= 0 && state.resumeIndex >= lastEpisode
+                if (state.resumeProgress != null || state.resumeCompleted) {
                     Spacer(Modifier.height(d(14)))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        ThinProgress(state.resumeProgress, Modifier.width(d(170)), height = d(3))
-                        Spacer(Modifier.width(d(10)))
+                        if (!state.resumeCompleted) {
+                            ThinProgress(state.resumeProgress ?: 0f, Modifier.width(d(170)), height = d(3))
+                            Spacer(Modifier.width(d(10)))
+                        }
                         Text(
-                            "上次看到第 ${state.resumeIndex + 1} 集 · ${formatClock(state.resumePosition)}",
+                            when {
+                                seriesFinished -> com.hongguotv.core.ProgressText.finished(lastEpisode + 1)
+                                state.resumeCompleted -> "上次看到第 ${state.resumeIndex + 1} 集 · ${com.hongguotv.core.ProgressText.FINISHED}"
+                                else -> "上次看到第 ${state.resumeIndex + 1} 集 · ${com.hongguotv.core.ProgressText.clock(state.resumePosition)}"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = Paper.Tertiary,
                         )
@@ -530,17 +544,30 @@ private fun DetailHero(
                 }
                 Spacer(Modifier.height(d(16)))
                 Row(horizontalArrangement = Arrangement.spacedBy(d(12))) {
+                    // 已看完的就别再说「继续第 N 集」：整季看完 → 从头重看；只看完某一集 →
+                    // 直接进下一集开头（ResumePolicy 的同一套口径）。
+                    val playIndex = when {
+                        seriesFinished -> 0
+                        // 这一集看完了就进下一集；选集列表未知时不夹取（夹到 0 会让
+                        // 「看完第 3 集」变成「继续第 1 集」，等于从头看）。
+                        state.resumeCompleted ->
+                            (state.resumeIndex + 1).let { next -> if (lastEpisode >= 0) next.coerceAtMost(lastEpisode) else next }
+                        else -> state.resumeIndex
+                    }
+                    val playPosition = if (state.resumeCompleted) 0L else state.resumePosition
                     TvButton(
                         // 待上线剧（那 1 集占位、取流拿不到地址）：主按钮改预约入口，一次点击切换。
                         // 正常可播剧保持原来的播放/续播行为。
                         text = when {
                             isTrailer -> if (reserved) "取消预约" else "立即预约"
+                            seriesFinished -> "从头观看"
+                            state.resumeCompleted -> "继续第 ${playIndex + 1} 集"
                             state.resumeProgress != null -> "继续第 ${state.resumeIndex + 1} 集"
                             else -> "播放第 1 集"
                         },
                         onClick = {
                             if (isTrailer) onReserveToggle()
-                            else onPlay(state.resumeIndex, state.resumePosition)
+                            else onPlay(playIndex, playPosition)
                         },
                         icon = when {
                             isTrailer -> if (reserved) Icons.Rounded.Check else Icons.Rounded.Add
@@ -901,7 +928,8 @@ private fun RelatedSection(related: List<Series>, onSeries: (Series) -> Unit) {
                 PosterCard(
                     series = series,
                     onClick = { onSeries(series) },
-                    subtitle = series.tags.take(14).ifBlank { series.badge },
+                    genre = series.genreLabel(),
+                    episodeTotal = series.episodes.size,
                 )
             }
         }
@@ -1036,7 +1064,5 @@ private fun EpisodeCell(
     }
 }
 
-private fun formatClock(ms: Long): String {
-    val total = (ms / 1000).coerceAtLeast(0)
-    return String.format(java.util.Locale.CHINA, "%02d:%02d", total / 60, total % 60)
-}
+// 时长格式化已统一到 ProgressText.clock：详情页原来自己有一份 formatClock，
+// 「12:34 / 75:30」这类边界两个实现各修各的，迟早漂移。

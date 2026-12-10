@@ -148,6 +148,23 @@ class SyncEngineTest {
         assertEquals(setOf("1", "3"), r.historyToRemove.map { it.series.id }.toSet())
     }
 
+    @Test fun `旧的云端零位进度不会把本机已看完拉回未看完`() {
+        // 补丁前的版本把「看完」的位置归零后才上行，云端于是存着 position=0。
+        // 它以更新的 updatedAt 出现时，若照常覆盖本机，刚修好的已看完状态会被拉回未看完。
+        val localDone = BackupProgress(series(5), "1005", 2, 0L, 60_000, true, 100, 24)
+        val r = SyncEngine.merge(
+            input(
+                SyncMode.MERGE,
+                cloudHist = listOf(cloudProgress(5, 0L, 900)),
+                localHist = listOf(localDone),
+            )
+        )
+        assertTrue(r.mergedHistory.single().completed)
+        // 同时要补传一次，否则云端永远停在 0。
+        assertEquals(1, r.uploadedHistory)
+        assertEquals(60_000L, r.progressToUpload.single().position)
+    }
+
     @Test fun `墓碑编解码往返`() {
         val record = SyncRecord(
             mode = SyncMode.MERGE,
