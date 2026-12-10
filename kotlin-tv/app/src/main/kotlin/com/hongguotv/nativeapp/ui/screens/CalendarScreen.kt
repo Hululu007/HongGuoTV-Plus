@@ -481,10 +481,14 @@ internal fun CalendarPoster(
 /** 官方日期条与上线时间都按北京时间算，常量复用，别在每张卡上新建 ZoneId。 */
 private val CALENDAR_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
 
-/** 日历行没有题材字段，用官方内容类型（1007 真人剧 / 1002 漫剧）当左上角标签。 */
-private fun calendarCategory(contentType: Int): String = when (contentType) {
-    1007 -> "真人剧"
-    1002 -> "漫剧"
+/**
+ * 日历行没有题材字段，用官方内容类型当左上角标签。
+ * 实测接口下发的是 1002=真人剧、1007=漫剧，与早期按文档写的映射正好相反 ——
+ * 旧映射会让真人剧海报挂「漫剧」牌、漫剧海报挂「真人剧」牌，这里按实测纠正。
+ */
+internal fun calendarCategory(contentType: Int): String = when (contentType) {
+    1007 -> "漫剧"
+    1002 -> "真人剧"
     else -> ""
 }
 
