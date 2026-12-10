@@ -3,10 +3,13 @@ package com.hongguotv.nativeapp.ui.components
 
 import android.view.KeyEvent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -45,9 +48,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
@@ -55,8 +63,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -195,16 +207,27 @@ fun ChoiceDialog(
 }
 
 /**
- * 画面旋转罗盘弹窗：四个角度按方位排布（0°上/90°右/180°下/270°左），中心显示当前角度。
- * 焦点与选中分离——方向键移动焦点（按方位跳、置灰跳过），OK 才写入设置且不关闭弹窗，
- * 可连续调整；范围栏左右键即时切换（横竖/360），下键回罗盘，0° 再按上到范围栏。
- * 用单一 focusable 节点自管理焦点槽位，避免 Compose 默认焦点系统在圆形布局上跑偏。
+ * 画面旋转弹窗。
+ *
+ * 造型沿用罗盘（0° 上 / 90° 右 / 180° 下 / 270° 左，遥控器左右键沿表盘顺时针 / 逆时针走），
+ * 这一版只修毛病，不动交互骨架：
+ *
+ * 1. 正八边形：中心圆原来是 `clip(CircleShape)` + `background(brush)`，圆形是靠 RenderNode
+ *    的 Outline 蒙版裁出来的，低端电视 GPU 细分不足时就被画成八边形（角度块早前也是这个病，
+ *    注释里留过记录）。现在画面里所有圆一律走 `drawCircle` 路径绘制，不再依赖 clip / shadow
+ *    的圆形轮廓，八边形无处可生。
+ * 2. 色板：并回全局胭脂红 + 鎏金，删掉这套弹窗独占的 #FF5A5F 橙红；从设置页点进来不再换色。
+ * 3. 焦点：原来整块罗盘是一个 focusable + 手写方向键状态机，范围栏只能点、OK 键按不进去，
+ *    系统焦点遍历与无障碍语义全被绕过。现在每个可选项自己 focusable，用 focusProperties
+ *    连边，遥控器走原生焦点。
+ * 4. 尺寸：表盘 300→260、角度块 76→60、弹窗收窄，1080p 电视上不再顶天立地。
+ *
+ * 另补两处体验：切到横竖导致角度被归一（90/180→0）时给明确提示，不再静默改值；
+ * 底部加「重置 0°」。中心圆里放一块 16:9 电视示意，竖屏画面按角度实时转，看得见结果。
+ *
+ * 默认值（重装 / 清除数据后）是「横竖旋转 · 0°」：横竖模式下 90°/180° 置灰不可选，
+ * 焦点落在 0°，与 Library 里的出厂默认一致。
  */
-// 罗盘专用暖橙红色板：对齐最初设计稿的 #ff5a5f 系，不改全局玫红主题。
-private val RotPrimary = Color(0xFFFF5A5F)
-private val RotWarm = Color(0xFFFF7A5C)
-private val RotSoft = Color(0xFFFF8A7A)
-
 @Composable
 fun RotationDialog(
     scope: RotationScope,
@@ -213,283 +236,439 @@ fun RotationDialog(
     onRotation: (VideoRotation) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var curScope by remember { mutableStateOf(scope) }
-    // 横竖模式下历史若停在 90/180（范围外角度），打开时把角度也兜底到 0°，
-    // 否则置灰的 90/180 会直接显示成选中态（红边+底色），看起来"还能被选中"。
-    var curAngle by remember {
-        mutableStateOf(
-            if (scope == RotationScope.HORIZONTAL_VERTICAL &&
-                (rotation == VideoRotation.R90 || rotation == VideoRotation.R180)
-            ) VideoRotation.R0 else rotation
-        )
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        RotationPanel(scope, rotation, onScope, onRotation, onDismiss)
     }
-    // 打开时焦点落在当前角度；横竖模式下历史上若有 90/180 则兜底到 0°。
-    val initialSlot = if (scope == RotationScope.HORIZONTAL_VERTICAL &&
-        (rotation == VideoRotation.R90 || rotation == VideoRotation.R180)) 0 else rotation.degree
-    var focusSlot by remember { mutableIntStateOf(initialSlot) } // -1 表示焦点在范围栏
-    val dialFocus = remember { FocusRequester() }
-    // drawBehind 的绘制 lambda 非 composable，尺寸在这里按密度换算成 px 再传进去。
-    val density = LocalDensity.current
-    val ringInsetPx = with(density) { d(24).toPx() }
-    val hairPx = with(density) { d(1f).toPx() }
-    val dashPx = with(density) { floatArrayOf(d(5).toPx(), d(6).toPx()) }
-    val angleStrokePx = with(density) { d(1.5f).toPx() }
+}
 
-    fun isDisabled(slot: Int) = curScope == RotationScope.HORIZONTAL_VERTICAL && (slot == 90 || slot == 180)
+/**
+ * 弹窗本体。从 [RotationDialog] 里拆出来，是为了让 JVM 预览测试能把这一屏单独渲染成图片
+ * （Dialog 是独立 Window，截 Activity 的 decorView 拿不到它）；正式包行为不变。
+ */
+@Composable
+fun RotationPanel(
+    scope: RotationScope,
+    rotation: VideoRotation,
+    onScope: (RotationScope) -> Unit,
+    onRotation: (VideoRotation) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val slots = listOf(0, 90, 180, 270)
+
+    // 横竖模式下历史若停在 90/180（范围外角度），打开时兜底到 0°，
+    // 否则置灰项会直接显示成选中态（红边 + 底色），看着像"还能选"。
+    fun fold(angle: VideoRotation) =
+        if (scope == RotationScope.HORIZONTAL_VERTICAL && (angle == VideoRotation.R90 || angle == VideoRotation.R180))
+            VideoRotation.R0 else angle
+
+    var curScope by remember { mutableStateOf(scope) }
+    var curAngle by remember { mutableStateOf(fold(rotation)) }
+    // 焦点停在哪个角度，预览就显示哪个 —— 中心圆和游标都读它，OK 才落盘。
+    var focusedSlot by remember { mutableIntStateOf(fold(rotation).degree) }
+    // 焦点此刻是否真在罗盘上。范围栏也有焦点，切范围时靠它区分「要不要把光标拽回 0°」。
+    var dialFocused by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<String?>(null) }
+
+    val angleFocus = remember { List(4) { FocusRequester() } }
+    val scopeFocus = remember { List(2) { FocusRequester() } }
+    val resetFocus = remember { FocusRequester() }
+    val doneFocus = remember { FocusRequester() }
+
+    fun isAvailable(slot: Int) =
+        curScope == RotationScope.FULL || slot == 0 || slot == 270
+
+    // 环形相邻：左右键在同一范围里绕圈，跳过置灰项（横竖模式只有 0°/270°，正反都是这两档）。
+    fun neighbor(slot: Int, step: Int): Int {
+        val list = if (curScope == RotationScope.FULL) slots else listOf(0, 270)
+        val i = list.indexOf(slot).let { if (it >= 0) it else 0 }
+        return list[(i + step + list.size) % list.size]
+    }
 
     fun applyScope(target: RotationScope) {
         if (target == curScope) return
+        // 焦点正停在即将置灰的 90/180 上时，先把焦点挪到 0°，再切范围。
+        // 反过来的话，那一帧块已经不可聚焦，焦点会掉到弹窗根节点上，方向键就没反应了。
+        val leavingBadSlot = target == RotationScope.HORIZONTAL_VERTICAL &&
+            dialFocused && (focusedSlot == 90 || focusedSlot == 180)
+        if (leavingBadSlot) {
+            focusedSlot = 0
+            angleFocus[0].tryRequestFocus()
+        }
         curScope = target
-        onScope(target) // ViewModel 内已把 90/180 归 0°
+        onScope(target)
         if (target == RotationScope.HORIZONTAL_VERTICAL &&
-            (curAngle == VideoRotation.R90 || curAngle == VideoRotation.R180)) {
+            (curAngle == VideoRotation.R90 || curAngle == VideoRotation.R180)
+        ) {
+            // 范围收窄后 90/180 没了，角度归 0°。不再静默改值：中心圆跟着归零，下面出一行提示。
             curAngle = VideoRotation.R0
-            focusSlot = 0
+            focusedSlot = 0
+            notice = "横竖旋转只含 0° 与 270°，当前角度已回到 0°"
+        } else {
+            notice = null
         }
     }
 
-    fun confirmAngle(slot: Int) {
-        if (isDisabled(slot)) return
+    fun confirm(slot: Int) {
+        if (!isAvailable(slot)) return
         val target = VideoRotation.fromDegree(slot)
         curAngle = target
         onRotation(target)
     }
 
-    val previewSlot = if (focusSlot >= 0) focusSlot else curAngle.degree
+    // 提示 2.8 秒后自己退场，不占焦点、不拦按键。
+    LaunchedEffect(notice) {
+        if (notice == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(2800)
+        notice = null
+    }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Column(
+    // 预览角度：跟着焦点走，没有焦点时回落到已保存的角度。
+    val previewSlot = if (focusedSlot in slots) focusedSlot else curAngle.degree
+
+    // drawBehind / Canvas 里不能调 d()（@Composable），尺寸先按密度换成 px 传进去。
+    val density = LocalDensity.current
+    val hairPx = with(density) { d(1f).toPx() }
+    // 角度块半径 —— 外圈的半径也取这个值：线正好从四个块的圆心穿过。
+    val cellRadiusPx = with(density) { d(27f).toPx() }
+    val cellStrokePx = with(density) { d(1.4f).toPx() }
+
+    Column(
+        Modifier
+            .widthIn(min = d(408), max = d(468))
+            .clip(RoundedCornerShape(d(24)))
+            .idleAware()
+            .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
+            .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
+            .padding(horizontal = d(24), vertical = d(22)),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
             Modifier
-                .widthIn(min = d(420), max = d(520))
-                .clip(RoundedCornerShape(d(24)))
-                .idleAware()
-                .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0E1118))))
-                .border(d(1f), Color(0x26FFFFFF), RoundedCornerShape(d(24)))
-                .padding(d(24)),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Box(
-                Modifier
-                    .width(d(46))
-                    .height(d(3))
-                    .clip(RoundedCornerShape(99.dp))
-                    .background(Brush.horizontalGradient(listOf(RotPrimary, RotWarm))),
-            )
-            Spacer(Modifier.height(d(14)))
-            Text("画面旋转", style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(d(16)))
+                .width(d(46))
+                .height(d(3))
+                .clip(RoundedCornerShape(99.dp))
+                .background(Brush.horizontalGradient(listOf(Rouge.Bright, Gold.Core))),
+        )
+        Spacer(Modifier.height(d(14)))
+        Text("画面旋转", style = MaterialTheme.typography.titleLarge, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(d(6)))
+        Text(
+            "仅作用于播放画面，遥控器方向键调整",
+            style = MaterialTheme.typography.labelSmall,
+            color = Paper.Tertiary.copy(0.9f),
+        )
+        Spacer(Modifier.height(d(14)))
 
-            // 范围栏：焦点在此（focusSlot = -1）时，左=横竖、右=360，下键回罗盘。
-            Row(
-                Modifier
-                    .then(if (focusSlot < 0) Modifier.shadow(d(12), RoundedCornerShape(d(14)), spotColor = RotPrimary) else Modifier)
-                    .clip(RoundedCornerShape(d(14)))
-                    .border(d(1.2f), if (focusSlot < 0) RotPrimary else Color(0x33FFFFFF), RoundedCornerShape(d(14)))
-                    .background(Color(0x12000000)),
-            ) {
-                listOf(RotationScope.HORIZONTAL_VERTICAL, RotationScope.FULL).forEach { s ->
-                    val sel = curScope == s
-                        Box(
-                            Modifier
-                                .background(if (sel) Color(0x33FF5A5F) else Color.Transparent)
-                                .pointerInput(s) { detectTapGestures { applyScope(s) } }
-                                .padding(horizontal = d(18), vertical = d(10)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                s.label,
-                                color = if (sel) RotSoft else Paper.Tertiary,
-                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                            )
+        // 范围栏：单行、居中，选中项后面直接挂当前角度。
+        // 原来第二行的 "0° · 270°" 是在给范围做注解，但四个角度块就在下面、用不了的那两个会置灰，
+        // 等于把同一件事说两遍；换成「名称 · 当前值」后，信息离眼睛更近，卡片也矮了一截。
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(d(8))) {
+            listOf(RotationScope.HORIZONTAL_VERTICAL, RotationScope.FULL).forEachIndexed { index, s ->
+                val selected = curScope == s
+                val interaction = remember(s) { MutableInteractionSource() }
+                val focused by interaction.collectIsFocusedAsState()
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(d(46))
+                        .focusRequester(scopeFocus[index])
+                        .focusProperties {
+                            down = angleFocus[0]
+                            if (index == 0) right = scopeFocus[1] else left = scopeFocus[0]
                         }
+                        .clip(RoundedCornerShape(d(12)))
+                        .background(if (selected) Rouge.Veil else Color(0x0AFFFFFF))
+                        .border(
+                            d(1.2f),
+                            when {
+                                focused -> Rouge.Bright
+                                selected -> Rouge.Core.copy(0.55f)
+                                else -> Color(0x1FFFFFFF)
+                            },
+                            RoundedCornerShape(d(12)),
+                        )
+                        .clickable(interactionSource = interaction, indication = null) { applyScope(s) }
+                        .padding(horizontal = d(10)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        buildAnnotatedString {
+                            append(s.label)
+                            if (selected) {
+                                withStyle(SpanStyle(color = Rouge.Bright, fontWeight = FontWeight.SemiBold)) {
+                                    append("   ·   ")
+                                    append(curAngle.label)
+                                }
+                            }
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (selected) Paper.Pure else Paper.Secondary,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                    )
                 }
             }
-            Spacer(Modifier.height(d(18)))
+        }
+        // 给最上面那颗 0° 块留出呼吸：角度块贴着罗盘容器的顶边，
+        // 这里只留 6dp 的话，它和范围卡片几乎是连在一起的。
+        Spacer(Modifier.height(d(12)))
 
-            // 罗盘：单一 focusable 节点，方向键按方位跳槽位，置灰项跳过不动。
-            // 设计稿的三层圆线（外圈实线 + 径向红晕 + 内虚线圈）在这里一次画出：
-            // 之前只剩一个空 Box，角度块像悬在页面上，没有"表盘"的整体感。
+        // 罗盘：一圈贯穿四个角度块圆心的实线，配一层径向淡晕和 45° 方向的短刻度。
+        Box(
+            Modifier
+                .size(d(260))
+                .drawBehind {
+                    val r = size.minDimension / 2f
+                    // 关键几何：圈的半径 = 角度块圆心距，而不是容器半径。
+                    // 原来画在容器边上，正好和四个块外切，看着像「一个圆里摆了四个圆」；
+                    // 现在线从块底下穿过去，四个块像铆在圈上的铆钉，整体读作一个罗盘。
+                    val ring = r - cellRadiusPx
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color(0x16F2415A), Color(0x00F2415A)),
+                            center = center,
+                            radius = ring,
+                        ),
+                        radius = ring,
+                    )
+                    drawCircle(color = Color(0x3AFFFFFF), radius = ring, style = Stroke(width = hairPx))
+                    // 45° 四个方向点一颗很小的刻度，轻到不抢戏，但环不再是一条空线。
+                    val k = ring * 0.70711f
+                    for (p in listOf(
+                        Offset(center.x + k, center.y + k),
+                        Offset(center.x - k, center.y + k),
+                        Offset(center.x - k, center.y - k),
+                        Offset(center.x + k, center.y - k),
+                    )) {
+                        drawCircle(Color(0x38FFFFFF), radius = hairPx * 1.8f, center = p)
+                    }
+                },
+        ) {
+            // 中心圆：16:9 电视框里放一块 9:16 竖屏画面，按角度实时旋转。
+            // 旋转的实际效果在这里看得见，不必退出去播放页试。
             Box(
                 Modifier
-                    .size(d(300))
+                    .align(Alignment.Center)
+                    .size(d(108))
                     .drawBehind {
                         val r = size.minDimension / 2f
-                        // 表盘外圈 + 淡红径向晕
                         drawCircle(
                             brush = Brush.radialGradient(
-                                colors = listOf(Color(0x10FF5A5F), Color(0x00000000)),
+                                colors = listOf(Color(0xFF262C3A), Color(0xFF11141C)),
+                                center = center,
                                 radius = r,
                             ),
                             radius = r,
                         )
-                        drawCircle(color = Color(0x20FFFFFF), radius = r, style = Stroke(width = hairPx))
-                        // 内虚线环：与外圈之间留出间隙，形成一圈刻度轨道。
-                        drawCircle(
-                            color = Color(0x1FFFFFFF),
-                            radius = r - ringInsetPx,
-                            style = Stroke(
-                                width = hairPx,
-                                pathEffect = PathEffect.dashPathEffect(dashPx),
-                            ),
-                        )
-                    }
-                    .onKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
-                        when (event.nativeKeyEvent.keyCode) {
-                            KeyEvent.KEYCODE_BACK -> { onDismiss(); true }
-                            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                                if (focusSlot >= 0) confirmAngle(focusSlot)
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_UP -> {
-                                if (focusSlot == 0) focusSlot = -1 // 0° 再按上进范围栏
-                                else if (!isDisabled(0)) focusSlot = 0
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                                if (focusSlot < 0) focusSlot = if (!isDisabled(curAngle.degree)) curAngle.degree else 0
-                                else if (!isDisabled(180)) focusSlot = 180
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_LEFT -> {
-                                if (focusSlot < 0) applyScope(RotationScope.HORIZONTAL_VERTICAL)
-                                else if (!isDisabled(270)) focusSlot = 270
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                if (focusSlot < 0) applyScope(RotationScope.FULL)
-                                else if (!isDisabled(90)) focusSlot = 90
-                                true
-                            }
-                            else -> false
-                        }
-                    }
-                    .focusRequester(dialFocus)
-                    .focusable(),
+                        drawCircle(color = Color(0x38FFFFFF), radius = r - hairPx / 2f, style = Stroke(width = hairPx))
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                // 指针：绕中心旋转，指向预览角度。
-                // 容器从 d(190) 收到 d(150)：原尺寸的指针外端会伸进角度块内部
-                // （块内缘距中心约 78dp，而指针外端到了 95dp），角度块背景半透明盖不住，
-                // 于是在选中框里透出一条红/黑渐变小块。缩短后指针停在块内缘之前，只指不穿。
-                Box(
-                    Modifier
-                        .align(Alignment.Center)
-                        .size(d(150))
-                        .graphicsLayer { rotationZ = previewSlot.toFloat() },
-                ) {
-                    Box(
-                        Modifier
-                            .align(Alignment.TopCenter)
-                            .size(d(8), d(26))
-                            .clip(RoundedCornerShape(d(4)))
-                            // 设计稿指针：外端实心暖红、内端渐隐，指示当前预览角度。
-                            .background(Brush.verticalGradient(listOf(RotPrimary, Color(0x00FF5A5F)))),
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    RotationScreenPreview(
+                        angle = previewSlot,
+                        modifier = Modifier.width(d(52)).height(d(29)),
                     )
-                }
-                // 中心圆：显示预览角度。
-                Box(
-                    Modifier
-                        .align(Alignment.Center)
-                        .size(d(120))
-                        .clip(CircleShape)
-                        .background(Brush.radialGradient(listOf(Color(0xFF2A2F3D), Color(0xFF12151D))))
-                        .border(d(1f), Color(0x33FFFFFF), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            VideoRotation.fromDegree(previewSlot).label,
-                            color = RotSoft,
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.headlineMedium,
-                        )
-                        Text("当前角度", color = Paper.Tertiary, style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-                // 四个角度块：正圆，与同心圆轨道同一形状语言；选中=红边，焦点=外发光，置灰=半透明。
-                // 原先是圆角方形，四个方块摆在圆环上让整圈圆线显得"不那么圆"，改成正圆后视觉统一。
-                for (slot in listOf(0, 90, 180, 270)) {
-                    val disabled = isDisabled(slot)
-                    val selected = curAngle.degree == slot
-                    val focused = focusSlot == slot
-                    val align = when (slot) {
-                        0 -> Alignment.TopCenter
-                        90 -> Alignment.CenterEnd
-                        180 -> Alignment.BottomCenter
-                        else -> Alignment.CenterStart
-                    }
-                    Box(
-                        Modifier
-                            .align(align)
-                            .size(d(76))
-                            // 整个圆块用 Canvas 绘制：真机上若用 clip(LocalShape)/shadow 的
-                            // outline 做填充，硬件加速会把它光栅化成八边形（红圈里那个深色块）。
-                            // 改成 drawCircle 后填充/描边/光晕全是路径绘制，必然是正圆。
-                            .drawBehind {
-                                val r = size.minDimension / 2f
-                                // 焦点外发光：暖红径向晕，替代原 Modifier.shadow。
-                                if (focused) {
-                                    drawCircle(
-                                        brush = Brush.radialGradient(
-                                            colors = listOf(Color(0x00FF5A5F), RotPrimary.copy(0.42f)),
-                                            radius = r,
-                                        ),
-                                        radius = r,
-                                    )
-                                }
-                                // 填充：选中态不额外铺红底，维持淡底，靠描边+光晕+白字区分。
-                                drawCircle(
-                                    color = if (disabled) Color(0x08FFFFFF) else Color(0x10FFFFFF),
-                                    radius = r - angleStrokePx,
-                                )
-                                // 描边圆：焦点 > 选中 > 普通。
-                                drawCircle(
-                                    color = when {
-                                        focused -> RotPrimary
-                                        selected -> RotWarm.copy(0.85f)
-                                        else -> Color(0x33FFFFFF)
-                                    },
-                                    radius = r - angleStrokePx / 2f,
-                                    style = Stroke(width = angleStrokePx),
-                                )
-                            }
-                            // disabled 必须进 key：切到横竖后它 false→true，若 key 仍是 slot，
-                            // pointerInput 闭包不会重启、仍捕获旧的 false，点置灰项就会执行
-                            // focusSlot=slot 让焦点落到 90/180，出现"置灰项还能被选中"。
-                            .pointerInput(slot, disabled) {
-                                detectTapGestures {
-                                    if (!isDisabled(slot)) { focusSlot = slot; confirmAngle(slot) }
-                                }
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "${slot}°",
-                            color = when {
-                                disabled -> Paper.Tertiary.copy(0.4f)
-                                selected || focused -> Paper.Pure
-                                else -> Paper.Secondary
-                            },
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
+                    Spacer(Modifier.height(d(4)))
+                    Text(
+                        VideoRotation.fromDegree(previewSlot).label,
+                        color = Rouge.Bright,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text("当前角度", color = Paper.Tertiary.copy(0.86f), style = MaterialTheme.typography.labelSmall)
                 }
             }
-            Spacer(Modifier.height(d(6)))
-            // 当前范围下播放页旋转图标的点击行为，直接写在弹窗里，不必进设置页猜。
+
+            // 四个角度块：真圆、真焦点、真按得进去。
+            for ((index, slot) in slots.withIndex()) {
+                val available = isAvailable(slot)
+                val selected = curAngle.degree == slot
+                val align = when (slot) {
+                    0 -> Alignment.TopCenter
+                    90 -> Alignment.CenterEnd
+                    180 -> Alignment.BottomCenter
+                    else -> Alignment.CenterStart
+                }
+                val interaction = remember(slot) { MutableInteractionSource() }
+                val focused by interaction.collectIsFocusedAsState()
+                Box(
+                    Modifier
+                        .align(align)
+                        .size(d(54))
+                        .focusRequester(angleFocus[index])
+                        .focusProperties {
+                            up = if (slot == 0) {
+                                scopeFocus[if (curScope == RotationScope.HORIZONTAL_VERTICAL) 0 else 1]
+                            } else {
+                                angleFocus[0]
+                            }
+                            left = angleFocus[slots.indexOf(neighbor(slot, -1)).coerceAtLeast(0)]
+                            right = angleFocus[slots.indexOf(neighbor(slot, 1)).coerceAtLeast(0)]
+                            down = when {
+                                slot == 180 -> doneFocus
+                                (slot == 0 || slot == 270) && !isAvailable(180) -> doneFocus
+                                else -> angleFocus[2]
+                            }
+                        }
+                        .onFocusChanged { state ->
+                            if (state.isFocused) {
+                                focusedSlot = slot
+                                dialFocused = true
+                            } else {
+                                dialFocused = false
+                            }
+                        }
+                        // 整个圆块用 Canvas 绘制：clip(LocalShape) / shadow 的 outline 填充
+                        // 在硬件加速下会被光栅化成八边形，drawCircle 走路径，必然是正圆。
+                        .drawBehind {
+                            val r = size.minDimension / 2f
+                            if (focused) {
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(Color(0x00F2415A), Rouge.Core.copy(0.40f)),
+                                        center = center,
+                                        radius = r,
+                                    ),
+                                    radius = r,
+                                )
+                            }
+                            // 选中态用径向渐变而不是平涂：中间透一点胭脂红，边缘收住，
+                            // 看着像一块被点亮的镜片，而不是贴了张红纸。
+                            drawCircle(
+                                brush = when {
+                                    !available -> SolidColor(Color(0x0AFFFFFF))
+                                    selected -> Brush.radialGradient(
+                                        colors = listOf(Rouge.Core.copy(0.30f), Rouge.Core.copy(0.06f)),
+                                        center = center,
+                                        radius = r,
+                                    )
+                                    else -> SolidColor(Color(0x14FFFFFF))
+                                },
+                                radius = r - cellStrokePx,
+                            )
+                            drawCircle(
+                                color = when {
+                                    focused -> Rouge.Bright
+                                    selected -> Rouge.Bright.copy(0.85f)
+                                    !available -> Color(0x1CFFFFFF)
+                                    else -> Color(0x3DFFFFFF)
+                                },
+                                radius = r - cellStrokePx / 2f,
+                                style = Stroke(width = cellStrokePx),
+                            )
+                        }
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            enabled = available,
+                        ) { confirm(slot) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "${slot}°",
+                        color = when {
+                            !available -> Paper.Tertiary.copy(0.38f)
+                            selected || focused -> Paper.Pure
+                            else -> Paper.Secondary
+                        },
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(d(8)))
+
+        // 说明行：常驻写着「这个范围能切哪几档」，切范围导致角度被改时临时换成金色提示，
+        // 2.8 秒后自己淡回去。一行两用 —— 范围卡片里的第二排小字因此可以删掉。
+        // 高度固定，文字换行、颜色渐变都不会推着罗盘上下跳。
+        val hint = notice ?: if (curScope == RotationScope.FULL) {
+            "可用 0° · 90° · 180° · 270°"
+        } else {
+            "可用 0° · 270°"
+        }
+        val hintColor by animateColorAsState(
+            targetValue = if (notice != null) Gold.Core else Paper.Tertiary.copy(0.62f),
+            animationSpec = tween(220),
+            label = "rotation-hint",
+        )
+        Box(Modifier.fillMaxWidth().height(d(18)), contentAlignment = Alignment.Center) {
             Text(
-                if (curScope == RotationScope.HORIZONTAL_VERTICAL)
-                    "播放页旋转图标点击后 0° · 270° 切换"
-                else
-                    "播放页旋转图标点击后 0° · 90° · 180° · 270° 切换",
-                color = Paper.Tertiary,
+                hint,
                 style = MaterialTheme.typography.labelSmall,
+                color = hintColor,
+                maxLines = 1,
                 textAlign = TextAlign.Center,
             )
-            Spacer(Modifier.height(d(12)))
-            TextButtonRow("关闭", onDismiss)
         }
-        LaunchedEffect(Unit) { runCatching { dialFocus.requestFocus() } }
+        Spacer(Modifier.height(d(10)))
+
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TvButton(
+                text = "回到 0°",
+                onClick = {
+                    confirm(0)
+                    focusedSlot = 0
+                },
+                tone = ButtonTone.Ghost,
+                focusRequester = resetFocus,
+                upFocus = angleFocus[2],
+                enabled = curAngle != VideoRotation.R0,
+            )
+            Spacer(Modifier.weight(1f))
+            TvButton(
+                text = "完成",
+                onClick = onDismiss,
+                tone = ButtonTone.Primary,
+                focusRequester = doneFocus,
+                upFocus = angleFocus[2],
+            )
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val index = slots.indexOf(previewSlot).coerceAtLeast(0)
+        angleFocus[index].tryRequestFocus()
+    }
+}
+
+/**
+ * 中心圆里的画面示意：16:9 电视框 + 一块 9:16 竖屏画面。
+ * 竖屏按角度旋转 —— 0° 时两侧留黑边、90° 时躺平铺开，和真机上看到的一致。
+ * 画面顶部那条金线用来区分 0° 与 180°（矩形本身中心对称，光看色块分不出正反）。
+ */
+@Composable
+private fun RotationScreenPreview(angle: Int, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = (w * 0.035f).coerceAtLeast(1f)
+        drawRoundRect(
+            color = Color(0x5AFFFFFF),
+            size = Size(w, h),
+            cornerRadius = CornerRadius(w * 0.09f),
+            style = Stroke(width = stroke),
+        )
+        val vh = h * 0.70f
+        val vw = vh * 9f / 16f
+        rotate(degrees = angle.toFloat(), pivot = center) {
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(Rouge.Core.copy(0.92f), Gold.Core.copy(0.55f)),
+                    start = Offset(center.x - vw / 2, center.y - vh / 2),
+                    end = Offset(center.x + vw / 2, center.y + vh / 2),
+                ),
+                topLeft = Offset(center.x - vw / 2, center.y - vh / 2),
+                size = Size(vw, vh),
+                cornerRadius = CornerRadius(vw * 0.08f),
+            )
+            drawRect(
+                color = Gold.Bright.copy(0.85f),
+                topLeft = Offset(center.x - vw / 2 + vw * 0.22f, center.y - vh / 2 + vh * 0.07f),
+                size = Size(vw * 0.56f, vh * 0.05f),
+            )
+        }
     }
 }
 
