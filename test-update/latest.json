@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "0ee4d0f552f38e75bb3c9a3f515d5776a15a84bd",
-  "versionCode": 152,
-  "versionName": "0.0.152",
+  "sourceCommit": "84ecda1a0dc28929c72c6e9a45435f2807a2edfe",
+  "versionCode": 153,
+  "versionName": "0.0.153",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.152",
+  "tag": "hongguotv-bate-v0.0.153",
   "apk": {
-    "name": "HongguoTV-0.0.152.apk",
-    "size": 6359648,
-    "sha256": "ebef861dd120a3ce06d61e1f9d888ce55ee3f3b95de454b2239e638a62912519",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.152/HongguoTV-0.0.152.apk"
+    "name": "HongguoTV-0.0.153.apk",
+    "size": 6392406,
+    "sha256": "9fad19d2e1d910bd7666d08463f8b52d4ec7c70ca14cf771ba99deacbc5d6dd7",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.153/HongguoTV-0.0.153.apk"
   },
-  "notes": "本次未检测到相对上一个测试版新增的应用源码功能或修复。"
+  "notes": "【播放与播放器】\n- feat(播放): 旋转弹窗——范围栏单行居中、外环过角度块圆心、底部常驻可用范围\n- feat(播放): 画面旋转范围罗盘、播放页角标修复、默认横竖0°\n- fix(播放): 无人观看补齐触摸拦截与弹窗覆盖\n- fix(播放): 变暗阶段第一下按键也只点亮，不执行操作\n- feat(播放): 无人观看三阶段降级，全黑后把休眠交给系统\n【片源与数据管理】\n- feat(同步): 云同步改为页面驱动的实时双向，收藏/历史/预约全量覆盖\n【其他功能与问题修复】\n- feat(ui): 播控跟随旋转、两阶段息屏与日历选中框修复"
 }
