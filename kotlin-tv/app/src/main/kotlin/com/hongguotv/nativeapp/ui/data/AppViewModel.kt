@@ -36,6 +36,7 @@ import com.hongguotv.core.Series
 import com.hongguotv.core.SyncEngine
 import com.hongguotv.core.SleepTimer
 import com.hongguotv.core.SyncMode
+import com.hongguotv.core.SyncOp
 import com.hongguotv.core.SyncTombstone
 import com.hongguotv.core.TheaterFilterGroup
 import com.hongguotv.nativeapp.SyncStore
@@ -72,6 +73,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -86,6 +88,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.net.Inet4Address
 import java.net.URI
@@ -145,6 +149,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 靠这个标志防止自动轮询与手动「立即同步」并发重入。
      */
     @Volatile private var syncInFlight = false
+
+    /**
+     * 本机 → 云端的串行闸门。
+     *
+     * 增量上行（收藏/进度/删除）与 [runSync] 的上行段都要经过它。旧实现里两者各自
+     * `viewModelScope.launch`，互不知情：快速连点收藏会出现两个 favoriteUpdate 并发、
+     * 云端最终状态取决于到达顺序；LOCAL_WINS 正在软删云端历史时，一条迟到的进度上传
+     * 还能把刚删的项写回去。串行化牺牲一点延迟，换「云端最终等于本机最后一次操作」。
+     */
+    private val upstreamMutex = Mutex()
+    /** 待上行队列的排空任务：同一时刻只允许一个，避免多线程各起一个 flush。 */
+    private var outboxJob: Job? = null
+    private val outboxLock = Any()
+    /**
+     * 一轮 worker 最多连续失败几次。
+     *
+     * 2s + 5s + 10s + 15s×7 ≈ 两分钟，足够扛过常见的网络抖动与短时风控，
+     * 又不会让一只长期离线的电视无限重试。到顶后 worker 退出，队列留在磁盘上，
+     * 等下一次入队 / 回前台 / 进首页 / runSync 再把 worker 拉起来。
+     */
+    private val maxOutboxAttempts = 10
     /** 划过剧去重：3 天内不再出现在启动推荐 feed 池。 */
     private val swipedStore = com.hongguotv.nativeapp.SwipedStore(app)
     /**
@@ -1910,8 +1935,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val savedMode = syncStore.record().mode
         val restoredEnabled = savedMode != SyncMode.OFF
         _state.update {
-            it.copy(account = it.account.copy(syncEnabled = restoredEnabled))
+            // pendingUploads 一并归零：换账号后上一个账号的积压条数不能留给新账号看，
+            // 真实值由紧随其后的 worker 刷新（最多 2 秒）。
+            it.copy(account = it.account.copy(syncEnabled = restoredEnabled, pendingUploads = 0))
         }
+        // 冷启动续传：上次进程被杀/被冻结时，队列里可能还留着没推上去的动作。
+        if (restoredEnabled) scheduleOutboxFlush(2_000)
     }
 
     /**
@@ -1949,11 +1978,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 打通两端：预约片单先拉回本机，再做收藏/历史的双向同步。
             loadCloudReservations(force = true)
             runSync()
+            // 合并后队列里可能还留着首次开启前的失败项，补一轮。
+            scheduleOutboxFlush(0)
             // 首次合并完成后进入自动双向：前台每 [AUTO_SYNC_INTERVAL_MS] 静默拉云端变化。
             startAutoSync()
         } else {
             // 关闭同步：停掉自动轮询，进入纯隔离模式。
             stopAutoSync()
+            // 隔离态不上行：队列里攒的动作作废（再开启时 MERGE 会按本机全集重新补全）。
+            syncStore.clearOutbox()
+            synchronized(outboxLock) {
+                outboxJob?.cancel()
+                outboxJob = null
+            }
             // 关闭同步 = 数据隔离，但预约与收藏/历史同构：同步开时拉回本机的预约继续留在追剧页，
             // 不清空 cloudReservations。只有退出登录/未登录才清空。
             // 切回隔离模式：立刻重拉云端缓存，账号页恢复展示账号真实数据，无需等下次登录。
@@ -1990,76 +2027,84 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
           try {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    // 云端两项互不依赖，并发拉取。
-                    // 关键：必须区分「拉取失败」与「云端确实为空」。旧代码用 getOrDefault(emptyList())
-                    // 把两者混为一谈——一旦网络/风控/解析抖动导致拉取抛异常，就会得到空列表；
-                    // 在 CLOUD_WINS 模式下 cloudWins() 会用这个空列表替换本机，把收藏/历史清空
-                    // （表现为「登录/启动一次，收藏和历史就全没了」，而预约走独立路径不受影响）。
-                    // 任何一项拉取失败都放弃本次同步，绝不写回本机数据。
-                    val cloudFavDeferred = async { runCatching { jsAccount.favorites(credentials) } }
-                    val cloudHistDeferred = async { runCatching { jsAccount.history(credentials) } }
-                    val favResult = cloudFavDeferred.await()
-                    val histResult = cloudHistDeferred.await()
-                    if (favResult.isFailure || histResult.isFailure) {
-                        val why = favResult.exceptionOrNull()?.message ?: histResult.exceptionOrNull()?.message ?: "未知错误"
-                        throw IllegalStateException("云端收藏/历史读取失败，已保留本机数据（$why）")
-                    }
-                    val cloudFav = favResult.getOrNull().orEmpty()
-                    val cloudHist = histResult.getOrNull().orEmpty()
+                    // 先把积压的增量推完，再做全量合并：否则合并读到的是「旧云端 + 新本机」，
+                    // 结果虽然不丢，但会多一轮无谓的上行。这里单独加锁、不与下面的大锁嵌套。
+                    runCatching { upstreamMutex.withLock { drainOutbox(credentials) } }
+                    upstreamMutex.withLock {
+                        // 云端两项互不依赖，并发拉取。
+                        // 关键：必须区分「拉取失败」与「云端确实为空」。旧代码用 getOrDefault(emptyList())
+                        // 把两者混为一谈——一旦网络/风控/解析抖动导致拉取抛异常，就会得到空列表；
+                        // 在 CLOUD_WINS 模式下 cloudWins() 会用这个空列表替换本机，把收藏/历史清空
+                        // （表现为「登录/启动一次，收藏和历史就全没了」，而预约走独立路径不受影响）。
+                        // 任何一项拉取失败都放弃本次同步，绝不写回本机数据。
+                        val cloudFavDeferred = async { runCatching { jsAccount.favorites(credentials) } }
+                        val cloudHistDeferred = async { runCatching { jsAccount.history(credentials) } }
+                        val favResult = cloudFavDeferred.await()
+                        val histResult = cloudHistDeferred.await()
+                        if (favResult.isFailure || histResult.isFailure) {
+                            val why = favResult.exceptionOrNull()?.message ?: histResult.exceptionOrNull()?.message ?: "未知错误"
+                            throw IllegalStateException("云端收藏/历史读取失败，已保留本机数据（$why）")
+                        }
+                        val cloudFav = favResult.getOrNull().orEmpty()
+                        val cloudHist = histResult.getOrNull().orEmpty()
 
-                    val activeMode = syncStore.record().mode
-                    val merged = SyncEngine.merge(
-                        SyncEngine.Input(
-                            mode = activeMode,
-                            cloudFavorites = cloudFav,
-                            cloudHistory = cloudHist,
-                            localFavorites = library.favorites(),
-                            localHistory = library.history(),
-                            record = syncStore.record(),
+                        val activeMode = syncStore.record().mode
+                        val merged = SyncEngine.merge(
+                            SyncEngine.Input(
+                                mode = activeMode,
+                                cloudFavorites = cloudFav,
+                                cloudHistory = cloudHist,
+                                localFavorites = library.favorites(),
+                                localHistory = library.history(),
+                                record = syncStore.record(),
+                            )
                         )
-                    )
 
-                    // 先写回本机（并集，绝不丢数据）。返回是否真有变化：自动轮询无变化时
-                    // 不落盘、不刷 UI，避免每 30 秒空写一次 eMMC + 触发无谓重组。
-                    val favChanged = library.replaceFavoritesMerged(merged.mergedFavorites)
-                    val histChanged = library.replaceHistoryMerged(merged.mergedHistory)
+                        // 先写回本机（并集，绝不丢数据）。返回是否真有变化：自动轮询无变化时
+                        // 不落盘、不刷 UI，避免每 30 秒空写一次 eMMC + 触发无谓重组。
+                        val favChanged = library.replaceFavoritesMerged(merged.mergedFavorites)
+                        val histChanged = library.replaceHistoryMerged(merged.mergedHistory)
 
-                    // 上传本机独有的收藏。
-                    merged.favoritesToUpload.forEach { series ->
-                        runCatching { jsAccount.setFavorite(credentials, series.id, true) }
-                    }
-                    // 推送收藏删除墓碑到云端，成功后清墓碑。
-                    merged.favoriteIdsToRemove.forEach { id ->
-                        if (runCatching { jsAccount.setFavorite(credentials, id, false) }.isSuccess) {
-                            syncStore.clearTombstone(id, SyncTombstone.Kind.FAVORITE)
+                        // 上传本机独有的收藏。
+                        merged.favoritesToUpload.forEach { series ->
+                            runCatching { jsAccount.setFavorite(credentials, series.id, true) }
                         }
-                    }
-                    // 上传进度（云端缺失或本机更新）。
-                    merged.progressToUpload.forEach { cp ->
-                        val episodeCount = library.progress(cp.series.id)?.let { p ->
-                            // episodeCount 云端无法反查，用本机历史条数无法得到集数；
-                            // 这里用当前进度索引 + 1 作为保守值，避免 0 被接口判为无效。
-                            (cp.episodeIndex + 1).coerceAtLeast(1)
-                        } ?: (cp.episodeIndex + 1).coerceAtLeast(1)
-                        runCatching { jsAccount.uploadProgress(credentials, cp, episodeCount) }
-                    }
-                    // LOCAL_WINS 覆盖：云端有、本机没有的历史 → 软删除，保证账号端与本机一致。
-                    merged.historyToRemove.forEach { cp ->
-                        runCatching {
-                            jsAccount.deleteHistory(credentials, cp.series.id, cp.episodeId, cp.updatedAt)
+                        // 推送收藏删除墓碑到云端，成功后清墓碑。
+                        merged.favoriteIdsToRemove.forEach { id ->
+                            if (runCatching { jsAccount.setFavorite(credentials, id, false) }.isSuccess) {
+                                syncStore.clearTombstone(id, SyncTombstone.Kind.FAVORITE)
+                            }
                         }
-                    }
-                    // CLOUD_WINS：以账号为准，本机此前的删除墓碑失效，清空避免下次合并误伤。
-                    if (activeMode == SyncMode.CLOUD_WINS) syncStore.clearAllTombstones()
-                    // 单向覆盖是一次性动作：成功后降级为 MERGE，之后进入正常双向同步。
-                    // 避免每次冷启动重复覆盖（尤其会抹掉隔离期本机新产生的数据）。
-                    if (activeMode == SyncMode.CLOUD_WINS || activeMode == SyncMode.LOCAL_WINS) {
-                        syncStore.setMode(SyncMode.MERGE)
-                    }
+                        // 上传进度（云端缺失或本机更新）。
+                        merged.progressToUpload.forEach { cp ->
+                            val episodeCount = library.progress(cp.series.id)?.let { p ->
+                                // episodeCount 云端无法反查，用本机历史条数无法得到集数；
+                                // 这里用当前进度索引 + 1 作为保守值，避免 0 被接口判为无效。
+                                (cp.episodeIndex + 1).coerceAtLeast(1)
+                            } ?: (cp.episodeIndex + 1).coerceAtLeast(1)
+                            runCatching { jsAccount.uploadProgress(credentials, cp, episodeCount) }
+                        }
+                        // LOCAL_WINS 覆盖：云端有、本机没有的历史 → 软删除，保证账号端与本机一致。
+                        merged.historyToRemove.forEach { cp ->
+                            runCatching {
+                                jsAccount.deleteHistory(credentials, cp.series.id, cp.episodeId, cp.updatedAt)
+                            }
+                        }
+                        // CLOUD_WINS：以账号为准，本机此前的删除墓碑失效，清空避免下次合并误伤。
+                        if (activeMode == SyncMode.CLOUD_WINS) syncStore.clearAllTombstones()
+                        // 单向覆盖是一次性动作：成功后降级为 MERGE，之后进入正常双向同步。
+                        // 避免每次冷启动重复覆盖（尤其会抹掉隔离期本机新产生的数据）。
+                        if (activeMode == SyncMode.CLOUD_WINS || activeMode == SyncMode.LOCAL_WINS) {
+                            // 单向覆盖是一次性全量动作：队列里此前积压的增量已被这次覆盖吸收，
+                            // 留着只会在下一轮把「刚被覆盖掉的状态」又推回云端。
+                            syncStore.clearOutbox()
+                            syncStore.setMode(SyncMode.MERGE)
+                        }
 
-                    syncStore.setLastSyncAt(System.currentTimeMillis())
-                    // 把「是否真有本地变化」带出 IO 块，供外层决定要不要刷 UI。
-                    merged to (favChanged || histChanged)
+                        syncStore.setLastSyncAt(System.currentTimeMillis())
+                        // 把「是否真有本地变化」带出 IO 块，供外层决定要不要刷 UI。
+                        merged to (favChanged || histChanged)
+                    }
                 }
             }
             // 收藏/历史合并完，再把预约片单一起拉回本机（syncEnabled 时 loadCloudReservations
@@ -2177,6 +2222,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppForeground() {
         appInForeground = true
         if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) return
+        // 后台期间可能断网或进程被冻结，攒下的动作在这里先补掉。
+        scheduleOutboxFlush(0)
         // 停在设置页/播放页时不必拉：等用户切到首页/追剧/账户，由 syncIfStale 接手。
         if (cloudSyncVisible && !playerVisible) syncIfStale(0)
         startAutoSync()
@@ -2186,22 +2233,205 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppBackground() {
         appInForeground = false
         stopAutoSync()
+        // 切后台前把队列里没推成的动作再试一次：用户很可能就是去官方 App 看记录，
+        // 这一轮成功与否直接决定「那边能不能马上看到」。失败也会落盘，下次回前台再补。
+        if (_state.value.account.syncEnabled && _state.value.account.signedIn) scheduleOutboxFlush(0)
     }
 
-    /** 同步开启时，收藏变化增量上行；取消收藏时记墓碑并推云端。关闭态完全不动作。 */
+    // ---------------------------------------------------------------- 本机 → 云端（落盘队列 + 重试）
+
+    /**
+     * 把一个云端写入放进队列，并尽快排空。
+     *
+     * 与旧实现（`launch { runCatching { ... } }` 一次性发完就忘）的区别：动作先落盘，
+     * 失败留在队列里重试。用户「看完一集直接切到官方 App」时，退出播放器那次上传
+     * 即使撞上断网/风控也不会丢；进程活着按退避重放，进程被杀则下次启动绑定账号后接着推。
+     *
+     * @param debounceMs 合并窗口。收藏连点传 250ms，把「收藏→取消→收藏」压成一次请求；
+     *   播放进度传 0 —— 每一份进度都代表用户真实停下的位置，压掉只会让「接着看」倒退。
+     */
+    private fun enqueueUpstream(op: SyncOp, debounceMs: Long = 0L) {
+        if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) return
+        viewModelScope.launch(Dispatchers.IO) {
+            // launch 有排队延迟，执行时同步可能已被用户关掉、账号也可能已退出。
+            if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) return@launch
+            syncStore.enqueueOutbox(op)
+            refreshPendingUploads()
+            scheduleOutboxFlush(debounceMs)
+        }
+    }
+
+    /**
+     * 安排一次排空。已有 worker 在跑时什么都不做 —— worker 自己会循环检查队列，
+     * 不会漏掉这期间新入队的动作。这也避免了「worker 正在退避等待时被新动作取消」
+     * 或「worker 取消自己」这两类自伤。
+     */
+    private fun scheduleOutboxFlush(delayMs: Long = 0L) {
+        val job = synchronized(outboxLock) {
+            // 判据用 isCompleted 而不是 isActive：下面用 LAZY 建 Job，它在 start 之前
+            // isActive 也是 false，拿 isActive 判重会让「已占位、还没启动」的 worker 被再建一个。
+            if (outboxJob?.isCompleted == false) return
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
+                if (delayMs > 0) delay(delayMs)
+                drainLoop()
+            }.also { outboxJob = it }
+        }
+        // 启动留在锁外：launch 本身不阻塞，但 immediate 分发下协程体会在调用点同步跑到
+        // 第一个挂起点，那意味着「持着 outboxLock 去读 prefs」。锁里只留一次字段赋值。
+        job.start()
+    }
+
+    /**
+     * 队列 worker：成功就继续看有没有残留，失败按退避重试，直到清空或同步被关闭。
+     *
+     * 失败不退出循环 —— 这是「用户切到官方 App 却迟迟看不到记录」的正面修复：
+     * 退出播放器那次上传撞上网抖，worker 会在后台 2s/5s/10s/15s 地重试，
+     * 而不是像旧实现那样 `runCatching` 吞掉、再也不发。
+     */
+    private suspend fun drainLoop() {
+        var consecutive = 0
+        while (true) {
+            if (!_state.value.account.syncEnabled || !_state.value.account.signedIn) return
+            val credentials = currentCredentials() ?: return
+            var allOk = false
+            // -1 = 这一轮没拿到准确条数（异常退出），交由 refreshPendingUploads 自己读。
+            var remaining = -1
+            try {
+                val outcome = upstreamMutex.withLock {
+                    withContext(Dispatchers.IO) { drainOutbox(credentials) }
+                }
+                allOk = outcome.first
+                remaining = outcome.second
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                // worker 跑在 viewModelScope 上：队列读盘、JSON 解析、JS 桥都可能在
+                // runCatching 覆盖不到的位置抛出，异常一旦逃出协程就是一次 App 崩溃。
+                // 这里统一收敛成「这一轮失败」，让它走退避重试而不是把整个进程带走。
+                allOk = false
+            }
+            // 把 drain 已经数出来的剩余条数直接交给 UI，避免在 Main 线程再解一遍整份 JSON。
+            refreshPendingUploads(if (remaining >= 0) remaining else null)
+            if (!allOk) {
+                consecutive++
+                // 连续失败到上限就收手。断网一整天的电视不该每隔 15 秒起一次 JS Runtime 空转；
+                // 动作都已经落盘，下次入队 / 回前台 / 进首页 / runSync 都会重新拉起 worker。
+                if (consecutive >= maxOutboxAttempts) return
+                delay(outboxBackoffMs(consecutive))
+                continue
+            }
+            consecutive = 0
+            // 上传耗时期间可能又有新动作入队；没有残留就退出，别空转。
+            if (remaining == 0) return
+            delay(300)
+        }
+    }
+
+    /**
+     * 真正发请求。返回「是否全部成功」与「发完之后的剩余条数」。
+     *
+     * 剩余条数顺带带出去，是因为调用方原本要靠 `pendingCount()` 再读一次盘才知道要不要
+     * 继续循环，而那个调用发生在 Main 线程上、要把整份队列 JSON 重新解一遍。
+     */
+    private fun drainOutbox(credentials: com.hongguotv.core.AccountCredentials): Pair<Boolean, Int> {
+        // 已发成功的动作先攒着，一轮结束再一次性落盘。中途失败就把已成功那批提交掉，
+        // 失败的那条留在队列里等下一轮 —— 顺序不丢，也不做逐条全量序列化。
+        val sentOk = ArrayList<SyncOp>()
+        for (op in syncStore.outbox().snapshot()) {
+            val sent = runCatching {
+                when (op) {
+                    is SyncOp.Favorite -> {
+                        jsAccount.setFavorite(credentials, op.seriesId, op.add)
+                        // 取消收藏已在云端生效，墓碑使命结束。
+                        if (!op.add) syncStore.clearTombstone(op.seriesId, SyncTombstone.Kind.FAVORITE)
+                    }
+
+                    is SyncOp.Progress -> {
+                        // 队列里只存标量，Series 从本机库补：uploadProgress 的 payload 其实只需要 id，
+                        // 但 Kotlin 门面签名要 CloudProgress。本机记录已删（孤儿进度）就直接丢弃。
+                        val series = library.progress(op.seriesId)?.series
+                        if (series != null) {
+                            jsAccount.uploadProgress(
+                                credentials,
+                                CloudProgress(
+                                    series = series,
+                                    episodeId = op.episodeId,
+                                    episodeIndex = op.episodeIndex,
+                                    position = op.position,
+                                    duration = op.duration,
+                                    updatedAt = op.updatedAt,
+                                ),
+                                // episodeCount 云端无法反查，用「当前集 + 1」保守值，与 runSync 口径一致。
+                                (op.episodeIndex + 1).coerceAtLeast(1),
+                            )
+                        }
+                    }
+
+                    is SyncOp.HistoryDelete -> {
+                        jsAccount.deleteHistory(credentials, op.seriesId, op.videoId, op.updatedAt)
+                        syncStore.clearTombstone(op.seriesId, SyncTombstone.Kind.HISTORY)
+                    }
+                }
+            }.isSuccess
+            if (!sent) {
+                syncStore.removeOutboxAll(sentOk)
+                return false to syncStore.outbox().size()
+            }
+            sentOk += op
+        }
+        syncStore.removeOutboxAll(sentOk)
+        return true to syncStore.outbox().size()
+    }
+
+    /**
+     * 把队列长度同步到 UI（账号页据此显示「还有 N 条待上传」）。
+     *
+     * [known] 是调用方手里已有的条数（刚 drain 完时是准确的），传了就不再读盘 ——
+     * 这个方法有从 Main 线程调用的路径，而 pendingCount() 要解一整份队列 JSON。
+     */
+    private fun refreshPendingUploads(known: Int? = null) {
+        val n = when {
+            !_state.value.account.syncEnabled -> 0
+            known != null -> known
+            else -> syncStore.pendingCount()
+        }
+        if (_state.value.account.pendingUploads != n) {
+            _state.update { it.copy(account = it.account.copy(pendingUploads = n)) }
+        }
+    }
+
+    /**
+     * 退避：2s → 5s → 10s → 15s 封顶。参数是「已经连续失败几次」。
+     *
+     * 上限压得比常见指数退避低，是因为 worker 在 delay 里收不到新动作的通知：
+     * 退避 60s 意味着用户刚点的收藏要等一分钟才发。15s 是「省电」与「可感知」的折中。
+     */
+    private fun outboxBackoffMs(attempt: Int): Long = when (attempt) {
+        1 -> 2_000L
+        2 -> 5_000L
+        3 -> 10_000L
+        else -> 15_000L
+    }
+
+    /**
+     * 同步开启时，收藏变化增量上行；取消收藏时记墓碑再入队。关闭态完全不动作。
+     *
+     * 墓碑必须跟着「用户最后一次意图」走，这条容易漏：
+     * 用户先取消收藏（写 FAVORITE 墓碑）、随后又点了收藏。如果这里只入队 `add=true`
+     * 而不管墓碑，下一轮 `runSync` 的 `mergeBoth` 会用 `localFavAlive` 按墓碑把这部剧
+     * 从本机剔除 —— 用户刚收藏的剧凭空消失，云端那侧还会被推一次取消收藏。
+     * 所以 added=true 等价于「撤回之前的删除意图」，墓碑要一起清掉。
+     */
     private fun onSyncFavoriteChanged(series: Series, added: Boolean) {
         if (!_state.value.account.syncEnabled) return
-        val credentials = currentCredentials() ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            if (added) {
-                runCatching { jsAccount.setFavorite(credentials, series.id, true) }
-            } else {
-                syncStore.addTombstone(series.id, SyncTombstone.Kind.FAVORITE)
-                if (runCatching { jsAccount.setFavorite(credentials, series.id, false) }.isSuccess) {
-                    syncStore.clearTombstone(series.id, SyncTombstone.Kind.FAVORITE)
-                }
-            }
+        // 与 library 的改动贴在一起同步完成，尽量缩小「本机已改、墓碑未跟」的窗口。
+        if (added) {
+            syncStore.clearTombstone(series.id, SyncTombstone.Kind.FAVORITE)
+        } else {
+            syncStore.addTombstone(series.id, SyncTombstone.Kind.FAVORITE)
         }
+        // 连点合并：250ms 内对同一部剧的多次切换，队列里只剩最后一次状态。
+        enqueueUpstream(SyncOp.Favorite(series.id, added, System.currentTimeMillis()), debounceMs = 250L)
     }
 
     /**
@@ -2210,33 +2440,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun reportPlaybackProgress(progress: BackupProgress) = onSyncProgress(progress)
 
-    /** 同步开启时，播放进度增量上行。 */
+    /** 同步开启时，播放进度增量上行（先落盘队列，再立即尝试发送）。 */
     private fun onSyncProgress(progress: BackupProgress) {
         if (!_state.value.account.syncEnabled) return
-        val credentials = currentCredentials() ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                jsAccount.uploadProgress(
-                    credentials,
-                    CloudProgress(progress.series, progress.episodeId, progress.episodeIndex,
-                        progress.position, progress.duration, progress.updatedAt),
-                    (progress.episodeIndex + 1).coerceAtLeast(1),
-                )
-            }
-        }
+        enqueueUpstream(
+            SyncOp.Progress(
+                seriesId = progress.series.id,
+                episodeId = progress.episodeId,
+                episodeIndex = progress.episodeIndex,
+                position = progress.position,
+                duration = progress.duration,
+                updatedAt = progress.updatedAt,
+            ),
+        )
     }
 
-    /** 同步开启时，移除历史先记本机墓碑，再把软删除推送到云端（避免并集合并时复活）。 */
+    /** 同步开启时，移除历史先记本机墓碑，再把软删除加入队列。 */
     private fun onSyncHistoryRemoved(seriesId: String, videoId: String, updatedAt: Long) {
         if (!_state.value.account.syncEnabled) return
         syncStore.addTombstone(seriesId, SyncTombstone.Kind.HISTORY)
-        val credentials = currentCredentials() ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            if (runCatching { jsAccount.deleteHistory(credentials, seriesId, videoId, updatedAt) }.isSuccess) {
-                // 云端已确认软删除，墓碑使命完成；本机墓碑可清，后续并集不会复活。
-                syncStore.clearTombstone(seriesId, SyncTombstone.Kind.HISTORY)
-            }
-        }
+        enqueueUpstream(SyncOp.HistoryDelete(seriesId, videoId, updatedAt))
     }
 
     private fun currentCredentials(): com.hongguotv.core.AccountCredentials? {

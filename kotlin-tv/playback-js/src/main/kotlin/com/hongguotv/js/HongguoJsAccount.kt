@@ -143,7 +143,9 @@ class HongguoJsAccount(
     ) {
         val payload = JSONObject()
             .put("id", progress.series.id)
-            .put("itemId", progress.episodeId)
+            // 没有分集信息的剧（episodes 为空 / 索引越界）episodeId 是空串，
+            // 直接传空 itemId 会被官方当成无效记录丢掉 —— 与 deleteHistory 一样退回剧 id。
+            .put("itemId", progress.episodeId.ifBlank { progress.series.id })
             .put("positionMs", progress.position)
             .put("durationMs", progress.duration)
             .put("episode", progress.episodeIndex + 1)

@@ -290,6 +290,12 @@ data class AccountState(
     val syncBusy: Boolean = false,
     /** 同步结果提示，如「已合并 12 条 · 上传 3 条」。 */
     val syncStatus: String = "",
+    /**
+     * 还没写进云端的动作条数（收藏/进度/删除）。
+     * 非 0 表示「本机已经记下了，云端暂时还没收到」——多半是断网或接口失败在退避重试，
+     * 账号页据此给出提示，避免用户以为记录丢了。
+     */
+    val pendingUploads: Int = 0,
     // ---- 手机验证码 ----
     val mode: LoginMode = LoginMode.QR,
     /** 手机号区号：+86 时号码按国内 11 位校验，其它区号按 5-15 位国际号码校验。 */

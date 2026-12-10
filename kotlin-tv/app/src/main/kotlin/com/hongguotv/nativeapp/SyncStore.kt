@@ -4,6 +4,8 @@ package com.hongguotv.nativeapp
 import android.content.Context
 import android.content.SharedPreferences
 import com.hongguotv.core.SyncMode
+import com.hongguotv.core.SyncOp
+import com.hongguotv.core.SyncOutbox
 import com.hongguotv.core.SyncRecord
 import com.hongguotv.core.SyncTombstone
 
@@ -40,6 +42,7 @@ class SyncStore(context: Context) {
     }
 
     /** 追加墓碑；同一 seriesId + kind 只保留最新一条。 */
+    @Synchronized
     fun addTombstone(
         seriesId: String,
         kind: SyncTombstone.Kind,
@@ -53,6 +56,7 @@ class SyncStore(context: Context) {
     }
 
     /** 墓碑推云端成功后移除（收藏走取消收藏、历史走软删除）。 */
+    @Synchronized
     fun clearTombstone(seriesId: String, kind: SyncTombstone.Kind) {
         if (accountKey.isBlank()) return
         val current = record()
@@ -80,4 +84,63 @@ class SyncStore(context: Context) {
     fun unbind() {
         accountKey = ""
     }
+
+    // ---------------------------------------------------------------- 待上行队列
+
+    /**
+     * 读当前账号的待上行队列。没有队列（或账号未绑定）时返回空队列。
+     * 队列与墓碑同库不同键：墓碑防「复活」，队列防「丢失」，两者生命周期独立。
+     */
+    @Synchronized
+    fun outbox(): SyncOutbox {
+        if (accountKey.isBlank()) return SyncOutbox.empty()
+        return SyncOutbox.decode(prefs.getString(keyOf("outbox"), null))
+    }
+
+    /**
+     * 清空当前账号的待上行队列。
+     *
+     * 只有两种场景会走到这里：用户关掉同步（隔离态不上行）、单向覆盖（CLOUD_WINS/LOCAL_WINS）
+     * 已经用全量结果吸收掉积压。日常排空一律用 [removeOutboxAll] —— 故意不提供「整份写回」，
+     * 因为它会被误用成排空路径：上传耗时期间用户新点的收藏会被那份旧快照整片覆盖掉。
+     */
+    @Synchronized
+    fun clearOutbox() {
+        if (accountKey.isBlank()) return
+        prefs.edit().putString(keyOf("outbox"), SyncOutbox.empty().encode()).apply()
+    }
+
+    /**
+     * 批量移除已成功上行的动作（排空一轮结束时调一次）。
+     *
+     * 为什么不是「取快照 → 发完 → 整份写回」：上传一次要几十毫秒到几秒（起 JS Runtime），
+     * 这段时间用户完全可能又收藏了一部剧。「读快照 → 发请求 → 把快照写回去」会把那期间
+     * enqueue 的新项一起抹掉 —— 用户看到的是「刚点的收藏过一会儿自己没了」。
+     *
+     * 为什么也不是「发一条删一条」：删一条要 decode + encode 整份 JSON，队列积压 400 条时
+     * 就是 400 次全量序列化。这里在一轮排空结束后一次性提交，正常情况只写一次盘。
+     * 中途进程被杀也不会有问题：已发成功的项还在队列里，下次重发一遍而已（云端接口幂等）。
+     */
+    @Synchronized
+    fun removeOutboxAll(ops: List<SyncOp>) {
+        if (accountKey.isBlank() || ops.isEmpty()) return
+        val box = SyncOutbox.decode(prefs.getString(keyOf("outbox"), null))
+        ops.forEach { box.remove(it) }
+        prefs.edit().putString(keyOf("outbox"), box.encode()).apply()
+    }
+
+    /**
+     * 入队一个待上行动作。读-改-写在同一把锁里完成，
+     * 避免「播放进度」与「收藏」两条线程同时 enqueue 时互相覆盖对方的新增项。
+     */
+    @Synchronized
+    fun enqueueOutbox(op: SyncOp) {
+        if (accountKey.isBlank()) return
+        val box = SyncOutbox.decode(prefs.getString(keyOf("outbox"), null))
+        box.enqueue(op)
+        prefs.edit().putString(keyOf("outbox"), box.encode()).apply()
+    }
+
+    /** 待上行条数，供 UI 显示「还有 N 条没有写进云端」。 */
+    fun pendingCount(): Int = outbox().size()
 }

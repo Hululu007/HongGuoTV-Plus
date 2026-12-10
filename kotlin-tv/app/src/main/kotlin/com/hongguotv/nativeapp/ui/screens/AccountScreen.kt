@@ -1335,6 +1335,7 @@ private fun IdentityCard(
                         Text(
                             text = when {
                                 state.syncBusy -> "云同步进行中…"
+                                state.pendingUploads > 0 -> "云同步已开启 · 还有 ${state.pendingUploads} 条待上传"
                                 state.syncStatus.isNotBlank() -> state.syncStatus
                                 state.syncEnabled -> "云同步已开启 · 本机与账号数据保持一致"
                                 else -> "云同步已关闭 · 本机数据独立保存"
