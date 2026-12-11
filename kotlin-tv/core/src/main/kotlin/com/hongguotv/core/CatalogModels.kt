@@ -51,7 +51,9 @@ data class Series(
     companion object {
         fun fromJson(o: JSONObject) = Series(
             o.str("id"), o.str("title"), o.str("cover"), o.str("description"),
-            o.str("badge"), o.str("tags"),
+            // 榜单/搜索等来源不下发 badge，集数在 totalEpisode/episodeCount/remark 里。
+            // 补成统一的「全 N 集」，让海报的 badgeEpisodeCount() 能提取到集数并显示「共 N 集」。
+            o.str("badge").ifBlank { badgeFromCount(o) }, o.str("tags"),
             ContentType.fromStored(o.optString("contentType")),
             rank = o.optInt("rank"), heat = o.str("heat"),
             badgeInfo = o.optJSONObject("badgeInfo")?.let { b ->
@@ -63,6 +65,18 @@ data class Series(
                 )
             } ?: DramaBadge(),
         )
+
+        /**
+         * 榜单/搜索来源没有 badge，但会带 totalEpisode / episodeCount / remark（如 "655集"）。
+         * 补成「全 N 集」文案，让海报的 [Series.badgeEpisodeCount] 能提取到集数、显示「共 N 集」。
+         * 待上线剧 remark 是预约文案、没有数字集数，此时返回空串，交由预约角标自己显示。
+         */
+        private fun badgeFromCount(o: JSONObject): String {
+            val n = o.optString("totalEpisode").toIntOrNull()
+                ?: o.optString("episodeCount").toIntOrNull()
+                ?: Regex("(\\d{1,4})\\s*集").find(o.optString("remark"))?.groupValues?.getOrNull(1)?.toIntOrNull()
+            return if (n != null && n > 0) "全 $n 集" else ""
+        }
     }
 }
 /**

@@ -3199,7 +3199,10 @@ private val Series.hasStartupBadges: Boolean
 
 /**
  * 解析官方下发的 hex 颜色为 Compose Color。
- * 兼容 #RRGGBB / #AARRGGBB / 无 # 前缀；非法值返回 null 交给调用方兜底色。
+ * 兼容 #RRGGBB / #AARRGGBB / #RRGGBBAA / 无 # 前缀；非法值返回 null 交给调用方兜底色。
+ *
+ * 与 Badges.kt 的 parseBadgeColor 保持一致：红果 8 位角标色是 #RRGGBBAA（alpha 在末尾），
+ * 统一翻成 #AARRGGBB，否则低 R 通道的色（新剧 #00AE8314）会被读成全透明、框消失。
  */
 private fun parseBadgeColor(raw: String): Color? {
     val hex = raw.trim().removePrefix("#")
@@ -3209,7 +3212,9 @@ private fun parseBadgeColor(raw: String): Color? {
         if (hex.length == 6) {
             Color(0xFF000000L or hex.toLong(16))
         } else {
-            Color(hex.toLong(16))
+            // 8 位：RRGGBBAA → AARRGGBB
+            val argb = hex.substring(6, 8) + hex.substring(0, 6)
+            Color(argb.toLong(16))
         }
     }.getOrNull()
 }
@@ -3218,8 +3223,13 @@ private fun parseBadgeColor(raw: String): Color? {
  * 第一层剧名下方的角标行。
  * - 运营角标（爆剧/上新）：官方 bgColor 渐变 + 官方 textColor（空则白字），无数据时整块隐藏。
  * - 榜单角标（rank>0）：金色描边胶囊「榜 No.N」。
- * - 热度角标（heat 非空）：半透明胶囊，文字截断到 12 字。
+ * - 热度角标（heat 非空）：冷银白描边胶囊，文字截断到 12 字。
  * 三者按是否有值依次排列，间距收紧，缺项不留空档。
+ *
+ * 热度刻意不用首页那套红金流光（HeatChip）：这一行里爆剧运营角标本身就是
+ * 红→紫→金暖色渐变，热度再来一枚红金，两枚并排会糊成一片、分不清哪个是
+ * 爆剧哪个是热度。改用中性冷银（淡银底 + 白描边 + 冷白字），既看得出有框，
+ * 又和爆剧在色相上彻底错开。
  */
 @Composable
 private fun StartupBadgeRow(series: Series) {
@@ -3269,17 +3279,21 @@ private fun StartupBadgeRow(series: Series) {
             )
         }
 
-        // 热度角标：半透明白底，主色文字。
+        // 热度角标：冷银白描边胶囊。不用首页的红金 HeatChip——这一行里爆剧
+        // 运营角标已经是红→紫→金暖渐变，热度再上红金会和它撞色糊成一片。
+        // 这里用中性冷银：淡银底 + 白描边 + 冷白字，与爆剧色相错开又能看出有框。
         val heat = series.heat.trim()
         if (heat.isNotBlank()) {
             Text(
                 heat.take(12),
                 style = chipTextStyle,
-                color = Rouge.Bright,
+                color = Color(0xFFE8EDF5),
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 modifier = Modifier
                     .clip(chipShape)
-                    .background(Color(0x14FFFFFF))
+                    .background(Color(0x26FFFFFF))
+                    .border(d(1), Color(0x8CFFFFFF), chipShape)
                     .padding(horizontal = d(8), vertical = d(3)),
             )
         }

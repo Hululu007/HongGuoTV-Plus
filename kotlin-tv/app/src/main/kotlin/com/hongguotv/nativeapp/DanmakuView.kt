@@ -76,6 +76,40 @@ class DanmakuView(
     /** 排程中间数据：正文 + 合并条数。repeat=1 表示未合并。 */
     private data class Prepared(val text: String, val color: Int, val at: Long, val repeat: Int)
 
+    /** 滑动窗 rep 峰值：某文案在 10 秒窗内的最大重复数，及峰值窗口起点（刷屏发生时刻）。 */
+    private data class RepPeak(val text: String, val color: Int, val peak: Int, val at: Long)
+
+    /**
+     * 焦点判定专用：按文案分组，用 10 秒【滑动】窗算重复峰值，对齐服务端/扫描侧 rep 口径。
+     *
+     * 与滚动合并（锚点窗）解耦的原因：锚点窗从组内第一条算起，窗口后半段的重复会被漏掉——
+     * 实测同一文案服务端峰值 10、锚点窗只算 6，正好卡在 HOT_REPEAT_MIN 阈值上被漏判焦点。
+     * 双指针滑动窗取真正峰值；每个文案只产出一个峰值（天然去重），at 取峰值窗起点，
+     * 让焦点在刷屏最密集的时刻弹出。
+     *
+     * prepared 已按 at 升序，分组后组内仍保持升序，可直接双指针。
+     */
+    private fun repPeaks(prepared: List<Prepared>): List<RepPeak> {
+        val byText = HashMap<String, MutableList<Prepared>>()
+        for (item in prepared) byText.getOrPut(item.text) { ArrayList() }.add(item)
+        val out = ArrayList<RepPeak>(byText.size)
+        for ((text, group) in byText) {
+            var peak = 0
+            var peakAt = group[0].at
+            var left = 0
+            for (right in group.indices) {
+                while (group[right].at - group[left].at >= DanmakuPrefs.MERGE_REPEAT_WINDOW_MS) left++
+                val count = right - left + 1
+                if (count > peak) {
+                    peak = count
+                    peakAt = group[left].at
+                }
+            }
+            out.add(RepPeak(text, group[0].color, peak, peakAt))
+        }
+        return out
+    }
+
     /**
      * 焦点弹幕：合并条数达到 [HOT_REPEAT_MIN] 的组，从滚动轨道里摘出来单独居中定格。
      * [holdMs] 是按倍数算好的定格时长，[color]/[text] 沿用合并组的正文与颜色。
@@ -88,6 +122,9 @@ class DanmakuView(
         val holdMs: Long,
         val cacheKey: TextKey,
     )
+
+    /** 一个正在定格显示的焦点槽位：[hot] 内容、[startMs] 开始媒体时间、[slot] 屏幕槽位号。 */
+    private data class HotSlot(val hot: Hot, val startMs: Long, val slot: Int)
 
     // 描边衬底 + 纯色填充，只在烤位图时用；每帧绘制走 bitmapPaint。
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
@@ -168,12 +205,15 @@ class DanmakuView(
         strokeJoin = Paint.Join.ROUND
         color = Color.BLACK
     }
-    /** 胶囊底：红金渐变，横向；焦点弹幕升格感来自它和普通滚动白字的对比。shader 在 updateMetrics 里建。 */
-    private val hotCapsule = Paint(Paint.ANTI_ALIAS_FLAG)
-    /** 胶囊金边。 */
-    private val hotCapsuleBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.rgb(255, 215, 130)
+    /**
+     * 胶囊底：多套渐变配色，横向。同屏每条焦点按槽位取不同配色，避免千篇一律；
+     * shader 在 updateMetrics 里按实测宽度逐套建。用数组而非单 Paint，保证同帧
+     * 多条各自持有独立 Paint，淡出 alpha 不会互相串台。
+     */
+    private val hotCapsules = Array(HOT_PALETTE_COUNT) { Paint(Paint.ANTI_ALIAS_FLAG) }
+    /** 胶囊描边：每套配色对应一个亮色边框。 */
+    private val hotCapsuleBorders = Array(HOT_PALETTE_COUNT) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     }
     /** 焦点弹幕正文位图缓存（放大字号）；key=正文+颜色，与普通正文缓存分开。 */
     private val hotTextCache = object : LinkedHashMap<TextKey, Bitmap>(HOT_CACHE_MAX, 0.75f, true) {
@@ -192,7 +232,7 @@ class DanmakuView(
     /** 当前这一集实际用到几条轨道；清屏只清到这里，比整块 lanes 省很多。 */
     private var contentRows = 0
 
-    // ---- 焦点弹幕（≥×10 居中定格，排队一次一条）----
+    // ---- 焦点弹幕（≥×10 定格，最多同屏 HOT_MAX_SLOTS 条，分槽位环绕显示）----
     /** 待播队列：本排程窗口内所有热点组，按 at 升序；不占滚动轨道。 */
     private var hotQueue: List<Hot> = emptyList()
     /**
@@ -200,10 +240,8 @@ class DanmakuView(
      * 换了队列对象也不会把播过的焦点重新播一遍；seek 后退时由 seekTo 清零。
      */
     private var hotPlayedThroughMs = Long.MIN_VALUE
-    /** 正在定格的那条，null 表示当前没有焦点弹幕。 */
-    private var hotActive: Hot? = null
-    /** 焦点弹幕开始显示的媒体时间；用它算定格时长与淡出，暂停时自然冻结。 */
-    private var hotStartMs = 0L
+    /** 正在定格的槽位列表（0..HOT_MAX_SLOTS-1）；空列表表示当前没有焦点弹幕。 */
+    private val hotSlots = ArrayList<HotSlot>(HOT_MAX_SLOTS)
 
     // ---- 驱动：Handler 无条件自维持 ----
     private val main = Handler(Looper.getMainLooper())
@@ -306,15 +344,21 @@ class DanmakuView(
         hotOutline.strokeWidth = hotStroke
         hotFill.alpha = opacityAlpha
         hotOutline.alpha = opacityAlpha
-        hotCapsuleBorder.strokeWidth = ceil(hotSize / 14f).coerceAtLeast(1.5f)
-        hotCapsuleBorder.alpha = opacityAlpha
-        val half = (height / 2f).coerceAtLeast(1f)
-        hotCapsule.shader = LinearGradient(
-            0f, 0f, width.coerceAtLeast(1).toFloat(), 0f,
-            intArrayOf(Color.rgb(150, 24, 34), Color.rgb(214, 74, 48), Color.rgb(232, 168, 96)),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP,
-        )
-        hotCapsule.alpha = opacityAlpha
+        val gradientW = width.coerceAtLeast(1).toFloat()
+        hotCapsuleBorders[0].strokeWidth = ceil(hotSize / 14f).coerceAtLeast(1.5f)
+        // 逐套建渐变 shader 与描边色：三档色带 + 一个边框亮色，风格统一但色相各异。
+        for (i in 0 until HOT_PALETTE_COUNT) {
+            val c = HOT_PALETTES[i]
+            hotCapsules[i].shader = LinearGradient(
+                0f, 0f, gradientW, 0f,
+                intArrayOf(c[0], c[1], c[2]),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP,
+            )
+            hotCapsules[i].alpha = opacityAlpha
+            hotCapsuleBorders[i].color = c[3]
+            hotCapsuleBorders[i].strokeWidth = ceil(hotSize / 14f).coerceAtLeast(1.5f)
+            hotCapsuleBorders[i].alpha = opacityAlpha
+        }
     }
 
     /**
@@ -362,18 +406,25 @@ class DanmakuView(
             prepared
         }
 
-        // 焦点弹幕：合并条数达到阈值的组不进滚动轨道，单独进定格队列。
-        // 这一步是「全量统计」的关键——热点组的计数在合并阶段已完成，且不再经过下面
-        // 「轨道挤不下就 continue 丢弃」那道门，所以哪怕只显示 2 行、同屏看不见，
-        // 这 N 条也照样统计进去并升格为焦点弹幕。
+        // 焦点弹幕：用 10 秒滑动窗峰值（对齐服务端 rep）判定，与滚动合并解耦。
+        // 原实现用锚点合并的 repeat 判焦点，会漏掉窗口后半段重复（峰值 10 只算 6），
+        // 正好卡在阈值上漏判。现改为 repPeaks 的真实峰值，且每个文案只升一个焦点。
+        // 这一步仍是「全量统计」的关键——峰值基于窗口内全部弹幕，不经过下面
+        // 「轨道挤不下就 continue 丢弃」那道门，哪怕同屏只显示 2 行也照样统计。
+        val peaks = repPeaks(prepared)
+        val hotTexts = HashSet<String>()
         val hot = ArrayList<Hot>()
+        for (rp in peaks) {
+            if (rp.peak >= HOT_REPEAT_MIN) {
+                hotTexts.add(rp.text)
+                hot += Hot(rp.text, rp.color, rp.peak, rp.at, hotHoldMs(rp.peak), TextKey(rp.text, rp.color))
+            }
+        }
+        // 升格为焦点的文案不再进滚动轨道，避免同一文案既定格又滚动重复。
         val scrolling = ArrayList<Prepared>(effective.size)
         for (p in effective) {
-            if (p.repeat >= HOT_REPEAT_MIN) {
-                hot += Hot(p.text, p.color, p.repeat, p.at, hotHoldMs(p.repeat), TextKey(p.text, p.color))
-            } else {
-                scrolling += p
-            }
+            if (p.text in hotTexts) continue
+            scrolling += p
         }
         hot.sortBy { it.at }
         hotQueue = hot
@@ -431,31 +482,42 @@ class DanmakuView(
         (HOT_HOLD_BASE_MS + (repeat - HOT_REPEAT_MIN) / 10 * HOT_HOLD_STEP_MS)
             .coerceAtMost(HOT_HOLD_MAX_MS)
 
-    /** 焦点弹幕剩余定格时间比例（1→0），末尾 [HOT_FADE_MS] 内淡出。 */
-    private fun hotFade(now: Long): Float {
-        val remain = hotStartMs + (hotActive?.holdMs ?: 0L) - now
+    /** 焦点槽位剩余定格时间比例（1→0），末尾 [HOT_FADE_MS] 内淡出。 */
+    private fun hotFade(slot: HotSlot, now: Long): Float {
+        val remain = slot.startMs + slot.hot.holdMs - now
         return if (remain >= HOT_FADE_MS) 1f else (remain.toFloat() / HOT_FADE_MS).coerceIn(0f, 1f)
     }
 
     /**
-     * 推进焦点弹幕队列：没有正在显示、且下一条已到播放时间就激活它；
-     * 当前这条定格时间到（含淡出）就释放，让下一条接上。一次只显示一条。
-     * 用 at 水位线判断"播过没有"，重排/分批加载换队列对象也不会重播。
+     * 推进焦点弹幕队列：最多同屏 [HOT_MAX_SLOTS] 条，分布在固定槽位上。
+     * - 先把定格时间到（含淡出）的槽位释放；
+     * - 只要还有空槽，就按 at 顺序把"已到播放时间"的焦点激活到空槽，天然并行；
+     * - 同一时刻到来的多条焦点会一次占满多个槽位，形成"同时炸出"的效果；
+     * - 用 at 水位线判断"播过没有"，重排/分批加载换队列对象也不会重播。
      */
     private fun advanceHot(now: Long) {
-        val cur = hotActive
-        if (cur != null) {
-            if (now < hotStartMs + cur.holdMs) return
-            hotActive = null
-        }
-        // 队首按 at 升序；跳过已播水位线之前的，找出第一条"已到播放时间"的焦点。
-        for (next in hotQueue) {
-            if (next.at <= hotPlayedThroughMs) continue
-            if (next.at > now) break
+        // 1. 释放过期槽位（含淡出尾段）
+        hotSlots.removeAll { slot -> now >= slot.startMs + slot.hot.holdMs }
+        // 2. 有空槽就继续激活，直到无空槽或无到点焦点
+        while (hotSlots.size < HOT_MAX_SLOTS) {
+            var next: Hot? = null
+            for (h in hotQueue) {
+                if (h.at <= hotPlayedThroughMs) continue
+                if (h.at > now) break
+                next = h
+                break
+            }
+            if (next == null) break
             hotPlayedThroughMs = next.at
-            hotActive = next
-            hotStartMs = now
-            return
+            // 选一个当前没被占用的槽位号，按 0..N-1 优先填满上方/中间再填两侧
+            val taken = HashSet<Int>(hotSlots.size)
+            for (s in hotSlots) taken.add(s.slot)
+            var free = 0
+            while (free < HOT_MAX_SLOTS && taken.contains(free)) free++
+            if (free >= HOT_MAX_SLOTS) break
+            // 轻微错峰：同一批激活时按槽位号延迟一点点，避免四条完全同步弹出显得呆板
+            val stagger = free * HOT_STAGGER_MS
+            hotSlots.add(HotSlot(next, now + stagger, free))
         }
     }
 
@@ -515,9 +577,10 @@ class DanmakuView(
         }
         canvas.restore()
 
-        // 焦点弹幕画在滚动区之上、不受轨道 clip 限制：居中偏上定格，金边红底胶囊。
-        val hot = hotActive
-        if (hot != null) drawHot(canvas, hot, now)
+        // 焦点弹幕画在滚动区之上、不受轨道 clip 限制：最多 4 条按固定槽位环绕定格。
+        for (i in hotSlots.indices) {
+            drawHot(canvas, hotSlots[i], now)
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -562,14 +625,18 @@ class DanmakuView(
             .also { textCache[item.cacheKey] = it }
 
     /**
-     * 画一条焦点弹幕：居中偏上、金边红底胶囊 + 放大文字。
-     * 定格期间文字 ×1→×N 递增（与普通弹幕同口径：200ms/步、N 大压缩到定格时长）；
+     * 画一条焦点弹幕：按 [HotSlot.slot] 落在固定环绕槽位（上/左上/右上/左下/右下），
+     * 金边红底胶囊 + 放大文字。为减少遮挡：胶囊降低不透明度、字号比原来收一档。
+     * 出场用 [HOT_POP_MS] 毫秒做缩放弹出，定格期间 ×1→×N 加速递增，末尾淡出。
      * 胶囊按最终 ×N 宽度定宽，递增时只换右下角后缀位图，整条不抖、不位移。
-     * 最后 [HOT_FADE_MS] 淡出，整条（含胶囊）用同一 fade 系数。
      */
-    private fun drawHot(canvas: Canvas, hot: Hot, now: Long) {
-        val fade = hotFade(now)
+    private fun drawHot(canvas: Canvas, slot: HotSlot, now: Long) {
+        val hot = slot.hot
+        val fade = hotFade(slot, now)
         if (fade <= 0f) return
+        val elapsed = now - slot.startMs
+        if (elapsed < 0L) return // 错峰延迟未到，先不画
+
         val body = hotBodyBitmap(hot)
         // 胶囊按最终值定宽：递增时短数字右边留白、不把框顶来顶去，视觉重心稳定。
         val finalSuffix = hotSuffixBitmap(hot.repeat, hot.color)
@@ -577,42 +644,60 @@ class DanmakuView(
         val padY = (hotFill.textSize * 0.28f).roundToInt()
         val capW = body.width + finalSuffix.width + padX * 2f
         val capH = maxOf(body.height, finalSuffix.height) + padY * 2f
-        val left = (width - capW) / 2f
-        // 偏上居中：视觉重心落在画面上方三分之一，不压住字幕与下方主角。
-        val top = (height * HOT_VERTICAL_RATIO - capH / 2f).coerceAtLeast(0f)
+
+        // 环绕槽位：先按槽位取锚点比例，再把胶囊中心对到锚点。整体限制在画面内。
+        val ax = HOT_SLOT_ANCHORS[slot.slot % HOT_SLOT_ANCHORS.size]
+        val centerX = width * ax.first
+        val centerY = height * ax.second
+        val left = (centerX - capW / 2f).coerceIn(0f, (width - capW).coerceAtLeast(0f))
+        val top = (centerY - capH / 2f).coerceIn(0f, (height - capH).coerceAtLeast(0f))
         val radius = capH / 2f
         val rect = RectF(left, top, left + capW, top + capH)
 
-        val alpha = (opacityAlpha * fade).toInt().coerceIn(0, 255)
-        hotCapsule.alpha = alpha
-        hotCapsuleBorder.alpha = alpha
-        canvas.drawRoundRect(rect, radius, radius, hotCapsule)
-        canvas.drawRoundRect(rect, radius, radius, hotCapsuleBorder)
-        // bitmapPaint 携带整体透明度；淡出时让文字与胶囊同步消失。
-        bitmapPaint.alpha = alpha
+        // 出场缩放：0.78→1.0，前 HOT_POP_MS 内 ease-out，之后恒 1。
+        val pop = if (elapsed < HOT_POP_MS) {
+            0.78f + 0.22f * (1f - (1f - elapsed.toFloat() / HOT_POP_MS) * (1f - elapsed.toFloat() / HOT_POP_MS))
+        } else 1f
+        val cx = left + capW / 2f
+        val cy = top + capH / 2f
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.scale(pop, pop)
+        canvas.translate(-cx, -cy)
+
+        // 按槽位取配色：同屏每条颜色不同；降低不透明度，画面主体不被"糊住"。
+        val pi = slot.slot % HOT_PALETTE_COUNT
+        val capsule = hotCapsules[pi]
+        val border = hotCapsuleBorders[pi]
+        val alpha = (opacityAlpha * fade * HOT_CAPSULE_ALPHA).toInt().coerceIn(0, 255)
+        capsule.alpha = alpha
+        border.alpha = alpha
+        canvas.drawRoundRect(rect, radius, radius, capsule)
+        canvas.drawRoundRect(rect, radius, radius, border)
+        bitmapPaint.alpha = (opacityAlpha * fade).toInt().coerceIn(0, 255)
         canvas.drawBitmap(body, left + padX, top + padY, bitmapPaint)
-        // ×N 递增：起步就显示 ×1（与普通弹幕一致），当前数字的后缀位图从缓存取，
-        // 每帧只多一次 blit，不烤字。
-        val n = hotRepeatAt(now, hot)
+        // ×N 加速递增：起步 ×1，当前数字后缀位图从缓存取，每帧只多一次 blit。
+        val n = hotRepeatAt(now, slot)
         canvas.drawBitmap(
             hotSuffixBitmap(n, hot.color),
             left + padX + body.width,
             top + padY,
             bitmapPaint,
         )
+        canvas.restore()
     }
 
     /**
-     * 焦点弹幕 ×N 递增：按定格时间驱动，与普通弹幕 [Scheduled.repeatAt] 同口径。
-     * 每步 [REPEAT_STEP_MS]（200ms），N 太大时压缩步长以在定格时长内跳完；
-     * 起步显示 ×1，递增到 ×N 后稳定展示到淡出。
+     * 焦点弹幕 ×N 递增：按定格时间驱动，步长 [HOT_REPEAT_STEP_MS] 比滚动弹幕更短（加速），
+     * N 太大时压缩步长以在定格时长内跳完；起步 ×1，递增到 ×N 后稳定展示到淡出。
      */
-    private fun hotRepeatAt(now: Long, hot: Hot): Int {
+    private fun hotRepeatAt(now: Long, slot: HotSlot): Int {
+        val hot = slot.hot
         if (hot.repeat <= 1) return hot.repeat
         val steps = hot.repeat - 1
-        val elapsed = now - hotStartMs
+        val elapsed = now - slot.startMs
         if (elapsed <= 0L) return 1
-        val growMs = (steps * REPEAT_STEP_MS).coerceAtMost(hot.holdMs)
+        val growMs = (steps * HOT_REPEAT_STEP_MS).coerceAtMost(hot.holdMs)
         if (elapsed >= growMs) return hot.repeat
         return 1 + (elapsed * steps / growMs).toInt().coerceIn(0, steps)
     }
@@ -685,8 +770,7 @@ class DanmakuView(
     private fun resetHot() {
         hotQueue = emptyList()
         hotPlayedThroughMs = Long.MIN_VALUE
-        hotActive = null
-        hotStartMs = 0L
+        hotSlots.clear()
     }
 
     /** 字号/描边变化会让位图与测得宽度都失真，整体重建；换集时也调用，尽早释放。 */
@@ -773,7 +857,7 @@ class DanmakuView(
         // 焦点弹幕按媒体时间播：水位线移到落点，落点之前的历史焦点不补播，
         // 落点之后的新焦点照常播（seek 前进后退都对，不会连播一串历史热点）。
         hotPlayedThroughMs = positionMs
-        hotActive = null
+        hotSlots.clear()
         invalidate()
     }
 
@@ -837,10 +921,39 @@ class DanmakuView(
         private const val HOT_FADE_MS = 500L
         /** 焦点字号放大倍数（相对普通弹幕）。 */
         private const val HOT_TEXT_SCALE = 1.5f
-        /** 垂直位置：画面高度的这个比例处居中（偏上，不压字幕）。 */
-        private const val HOT_VERTICAL_RATIO = 0.38f
+        /** 焦点弹幕最大同屏条数。 */
+        private const val HOT_MAX_SLOTS = 4
+        /** 同批激活的错峰间隔：按槽位号递增，避免多条完全同步弹出显呆板。 */
+        private const val HOT_STAGGER_MS = 90L
+        /** 出场缩放动画时长与起始缩放比。 */
+        private const val HOT_POP_MS = 260L
+        /** 胶囊不透明度系数（叠加在用户透明度上），进一步减少对画面主体的遮挡。 */
+        private const val HOT_CAPSULE_ALPHA = 0.82f
+        /**
+         * 焦点槽位锚点（画面宽高的比例）：正上、左中、右中、下中，环绕排布让中央主体区空出。
+         * 顺序即激活分配顺序，优先填满上方再填两侧、最后下方。
+         */
+        private val HOT_SLOT_ANCHORS = arrayOf(
+            0.5f to 0.20f,   // 槽0：正上偏上
+            0.16f to 0.44f,  // 槽1：左中
+            0.84f to 0.44f,  // 槽2：右中
+            0.5f to 0.70f,   // 槽3：下方偏下（不压最底部字幕）
+        )
+        /**
+         * 焦点胶囊配色，每套 4 色：渐变深/中/亮 + 描边亮色。
+         * 顺序对应槽位，同屏 4 条取不同色相；数量与槽位一致，保证互不重复。
+         */
+        private val HOT_PALETTES = arrayOf(
+            intArrayOf(Color.rgb(150, 24, 34), Color.rgb(214, 74, 48), Color.rgb(232, 168, 96), Color.rgb(255, 215, 130)),   // 0 红金（原款）
+            intArrayOf(Color.rgb(20, 60, 140), Color.rgb(36, 110, 190), Color.rgb(96, 180, 220), Color.rgb(170, 225, 255)),   // 1 蓝
+            intArrayOf(Color.rgb(96, 28, 130), Color.rgb(150, 60, 180), Color.rgb(206, 132, 224), Color.rgb(240, 190, 255)),  // 2 紫
+            intArrayOf(Color.rgb(12, 104, 84), Color.rgb(24, 158, 116), Color.rgb(104, 214, 168), Color.rgb(178, 255, 216)),  // 3 青绿
+        )
+        private const val HOT_PALETTE_COUNT = 4
         /** 焦点文字位图缓存上限。 */
         private const val HOT_CACHE_MAX = 48
+        /** 焦点 ×N 递增步长：比滚动弹幕的 200ms 更短，峰值尽快出现。 */
+        private const val HOT_REPEAT_STEP_MS = 90L
 
         /** 后缀位图缓存上限。种类极少（×2..×N × 颜色），给 64 足够且不挤占内存。 */
         private const val SUFFIX_CACHE_MAX = 64

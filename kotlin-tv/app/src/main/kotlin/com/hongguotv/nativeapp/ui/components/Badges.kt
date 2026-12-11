@@ -39,7 +39,14 @@ import com.hongguotv.nativeapp.ui.theme.ui
 
 /**
  * 官方下发的 hex 颜色转 Compose Color。
- * 兼容 `#RRGGBB` / `#AARRGGBB` / 无 `#` 前缀；非法值返回 null，由调用方兜底色。
+ * 兼容 `#RRGGBB` / `#AARRGGBB` / `#RRGGBBAA` / 无 `#` 前缀；非法值返回 null，由调用方兜底色。
+ *
+ * 关键点：红果下发的运营角标色（新剧/爆剧等）里，8 位色是 **#RRGGBBAA**（alpha 在末尾），
+ * 而不是 Android 惯用的 #AARRGGBB。若按惯性直接 `toLong(16)`，低 R 通道的色会被读成
+ * alpha≈0 全透明（如新剧 `#00AE8314` → alpha=0x00），角标框就整块消失——这正是
+ * 「大家都在搜」里有「新剧」文字却看不到框的根因，与文案/词表无关。
+ * 所以 8 位统一按 RRGGBBAA 解读，翻成 AARRGGBB 再交给 Color。
+ * 附带修正：首页爆剧 `#FF4C6DF7` 实为红色 FF4C6D + alpha F7，旧实现读成了蓝紫。
  *
  * 原先 PlayScreen 与这一层各有一份实现，海报角标统一后合并到这里。
  */
@@ -48,7 +55,13 @@ fun parseBadgeColor(raw: String): Color? {
     if (hex.length != 6 && hex.length != 8) return null
     if (hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) return null
     return runCatching {
-        if (hex.length == 6) Color(0xFF000000L or hex.toLong(16)) else Color(hex.toLong(16))
+        if (hex.length == 6) {
+            Color(0xFF000000L or hex.toLong(16))
+        } else {
+            // 8 位：RRGGBBAA → AARRGGBB（alpha 从末尾挪到最前）
+            val argb = hex.substring(6, 8) + hex.substring(0, 6)
+            Color(argb.toLong(16))
+        }
     }.getOrNull()
 }
 
@@ -66,11 +79,14 @@ fun OfficialBadge(
     modifier: Modifier = Modifier,
     maxChars: Int = 8,
     /**
-     * 背景框顶部下移量。labelSmall 的 lineHeight=1.2×字号，中文字符在行盒里
-     * 上方留白比下方大，看着字偏下。这里**只把背景框的上边缘往下收**，不动 padding
-     * （所以字的位置和框底都不变），让字在框里视觉居中。0=和旧版完全一致。
+     * 背景框顶部下移量。默认 0：背景框完整包住 labelSmall 行盒，配上下对称的
+     * vertical padding=d(3)，字在框里几何居中，且随界面缩放始终成立。
+     *
+     * 旧版曾传 d(2) 想把中文字形在 1.2 行盒里「看着偏下」抵消掉，但那是固定设计值，
+     * 缩放跨度大（80%~200%）时补偿对不上，字反而偏上——缩放后框内不齐的根源。
+     * 现改为 0，与「共 N 集」用同一套行盒 + padding，同一水平线。
      */
-    topTrim: Dp = d(2),
+    topTrim: Dp = d(0),
 ) {
     if (!badge.isUsable) return
     val colors = badge.bgColors.mapNotNull(::parseBadgeColor)
@@ -227,11 +243,12 @@ private fun String.looksLikeGenre(): Boolean {
 }
 
 /**
- * 热度文本：去掉「红果热度值」「热度值」这类前缀，只留「7368万」。
+ * 热度文本：只留「7368万」这个数字核心，前后缀一律剥掉。
  *
- * 接口下发的原始串是「红果热度值7368万」，直接塞进海报上的小 chip 会被前缀吃掉一半宽度，
- * 真正想看的数字反而被挤掉。前缀对用户没有信息量——热度条本来就长在海报上，谁都知道那是热度。
- * 为空返回空串，调用方据此跳过整枚 chip。
+ * 接口两种格式都有：剧场/榜单是前缀式「红果热度值7368万」，首页/发现页是后缀式
+ * 「4477万热度」（JS 从 rec_text 取）。直接塞进海报上的小 chip 会被前后缀吃掉一半宽度，
+ * 真正想看的数字反而被挤掉，而且两种格式显示不一致（首页多出「热度」两字）。
+ * 用正则只抠「数字+单位」，两页口径统一。为空返回空串，调用方据此跳过整枚 chip。
  */
 fun Series.heatLabel(): String {
     // 剧场、搜索、收藏这些列表接口大多不下发 heat 字段，但同一个数字会从两个地方漏出来：
@@ -244,9 +261,17 @@ fun Series.heatLabel(): String {
         .ifBlank { findHeat(badge) }
         .ifBlank { findHeat(tags) }
     if (raw.isBlank()) return ""
-    val stripped = raw.removePrefix("红果").removePrefix("热度值").removePrefix("热度").trim()
-    return (stripped.ifBlank { raw }).take(10)
+    // 只取「数字 + 单位」核心，前后缀一律不要：
+    // 剧场/榜单下发前缀式「红果热度值7368万」，首页/发现页下发后缀式「4477万热度」
+    // （JS 的 heatText = …+"万热度"，从 rec_text 取）。旧版只 removePrefix 剥前面，
+    // 首页那种数字在前的串一个前缀都匹配不上，结尾的「热度」两字就留在 chip 里，
+    // 于是首页热度框比剧场多出「热度」。统一用正则抠数字，两页口径一致；
+    // 抠不到数字（纯文字/空）就返回空串，调用方据此不画整枚 chip。
+    return HEAT_NUMBER.find(raw)?.value?.take(10).orEmpty()
 }
+
+/** 热度 chip 里真正要显示的数字核心：「7368万」「4477万」，不含任何前后缀。 */
+private val HEAT_NUMBER = Regex("""[0-9]+(?:\.[0-9]+)?\s*[万亿]""")
 
 /** 从一段自由文本里抠出热度数字（含单位）。两种语序都见过：「热度值8965万」「8965万热度」。 */
 private fun findHeat(text: String): String {
@@ -278,8 +303,8 @@ fun HeatChip(
     text: String,
     modifier: Modifier = Modifier,
     shimmer: Boolean = false,
-    /** 同 [OfficialBadge.topTrim]：只把背景框顶部下移，字与框底不动。0=旧版。 */
-    topTrim: Dp = d(2),
+    /** 同 [OfficialBadge.topTrim]：默认 0，背景框完整包住文字，缩放后仍居中。 */
+    topTrim: Dp = d(0),
 ) {
     if (text.isBlank()) return
     if (shimmer) ShimmeringHeatChip(text, modifier, topTrim) else StaticHeatChip(text, modifier, topTrim)
@@ -443,10 +468,10 @@ fun RankChip(rank: Int, modifier: Modifier = Modifier) {
 /**
  * 季号：从剧名里提取「第一季 / 第二季 / 第3季 / 第12季」这类后缀。
  *
- * 剧场/榜单的列表接口只下发剧种一个词，「第几季」只写在剧名里（脚本那边的 tags
- * 常常也是空的）。旧版把整串副标题铺在剧名下方，季号自然可见；改成 chip 拆分后
- * 必须显式把它捞出来，否则一张卡上只剩热度、季号彻底消失。
  * 阿拉伯数字与中文数字都认，返回「第X季」原样，取不到返回空串。
+ * 注：海报卡第二行曾拿它做「没热度就顶上」的 chip，按新需求已去掉——
+ * 没热度值就留白，季号只作为剧名的一部分原样显示。当前无海报调用点，
+ * 保留函数供其他页面取用。
  */
 private val SEASON_IN_TITLE = Regex("""第[0-9一二三四五六七八九十百零两]+季""")
 
@@ -454,13 +479,11 @@ fun Series.seasonLabel(): String =
     SEASON_IN_TITLE.find(title)?.value.orEmpty()
 
 /**
- * 海报上真正显示的剧名：有热度时把剧名里的「第X季」剥掉。
+ * 需要「剧名不带季号」时用它剥掉剧名里的「第X季」（如「贴地武夫…第一季」→「贴地武夫…」）。
  *
- * 热播榜的剧名自带季号（「贴地武夫…第一季」「持械入宋：第十一季」），而同一部剧
- * 第二行又有热度 chip。季号角标虽然已做热度/季号二选一，但剧名原样显示会把季号
- * 又带回画面，结果「7129万热度」和「第一季」同时出现——用户要的是只留一个。
- * 有热度时热度是更硬的信息，剧名只留主标题；没热度时才保留剧名里的季号（此时
- * 它是这部剧唯一的季信息）。
+ * 海报卡当前不调用它——剧名一律原样显示（季号是剧名的一部分），第二行的季号 chip
+ * 已按「没热度值就不显示」去掉，不再有「热度」和「第几季」同框的问题。
+ * keepSeason=true 保留原剧名，false 剥掉季号后缀。
  */
 fun Series.displayTitle(keepSeason: Boolean): String =
     if (keepSeason) title else SEASON_IN_TITLE.replace(title, "").trim()

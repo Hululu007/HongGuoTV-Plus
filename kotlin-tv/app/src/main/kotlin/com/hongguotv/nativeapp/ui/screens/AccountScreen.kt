@@ -1115,9 +1115,13 @@ private fun AccountCenter(
         // 整栏上下滚动（verticalScroll），左右在段内横滑——这是遥控器最直觉的方向分工：
         // 上下换「哪一类」，左右换「这一类里的哪一部」。
         //
-        // 卡宽走全站公共的 shelfCardWidth(postColumns, 实测宽度)：与首页热播、剧场、追剧
-        // 同一口径，跟随设置里的「海报列数」。此前这里写死 d(190)，改列数时账号页不动；
-        // 更早还并成过一个纵向大网格（海报又大、一屏只剩 6~9 部）。现在三者一并修正。
+        // 卡宽走全站公共的 shelfCardWidth，与首页热播同一口径、跟随设置里的「海报列数」。
+        // 关键：shelfCardWidth 要传「首页那种整屏宽度」，不能拿右栏自己的 maxWidth。
+        // 右栏实测宽度已被左侧身份卡 d(384)、间距 d(28)、两侧 gutter 吃掉一大块，
+        // 若直接拿它按主页列数等分，卡片会被压到首页的一半大（此前写死 d(190) 才是
+        // 首页 6 列的真实卡宽，改成跟随列数时引入了「用窄栏宽等分」的问题）。
+        // 这里把 maxWidth 还原成整屏宽度再算，账号页卡宽就等于首页热播卡宽；
+        // 右栏更窄只体现为一屏少显示几张（三段各自横滑），不会把卡片挤小。
         // 三段仍各自独立：同一部剧可能既在看又在收藏，合一段会出现两张一样的卡。
         //
         // 焦点：每段首卡的 left 钉在自身，横滑到最左再按左键不会跳到左栏的「立即同步」。
@@ -1131,7 +1135,10 @@ private fun AccountCenter(
                 .fillMaxHeight()
                 .verticalScroll(rememberScrollState()),
         ) {
-            val posterW = shelfCardWidth(posterColumns, maxWidth)
+            // 还原「首页整屏宽度」：右栏实测宽 + 左栏 d(384) + 两栏间距 d(28) + 左右 gutter。
+            // 外层 Row 的 padding 是 start/end 各 ui.gutter，左栏固定 d(384)，spacedBy d(28)。
+            val homeScreenWidth = maxWidth + d(384) + d(28) + ui.gutter * 2
+            val posterW = shelfCardWidth(posterColumns, homeScreenWidth)
             Column(verticalArrangement = Arrangement.spacedBy(d(22))) {
                 AccountShelf(
                     title = "继续观看",

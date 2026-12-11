@@ -17,6 +17,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -80,16 +81,19 @@ import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.components.genreLabel
+import com.hongguotv.nativeapp.ui.components.posterCategoryLabel
 import com.hongguotv.nativeapp.ui.data.SearchState
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
 import com.hongguotv.nativeapp.ui.theme.Rouge
 import com.hongguotv.nativeapp.ui.theme.d
+import com.hongguotv.nativeapp.ui.theme.shelfCardWidth
 import com.hongguotv.nativeapp.ui.theme.ui
 
 @Composable
 fun SearchScreen(
     state: SearchState,
+    posterColumns: Int = 0,
     onQuery: (String) -> Unit,
     onSubmit: (String) -> Unit,
     onType: (ContentType?) -> Unit,
@@ -102,6 +106,9 @@ fun SearchScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // 海报列数与剧场/首页/账号同口径：设置里 3..8 列优先，否则紧凑屏 5 列、普通屏 6 列。
+    // 搜索结果的网格列数、以及「大家都在搜」的卡宽都用这一份，保证同页两处一致。
+    val columns = if (posterColumns in 3..8) posterColumns else if (ui.compact) 5 else 6
     val gridState = rememberLazyGridState()
     val focusManager = LocalFocusManager.current
     val ime = LocalSoftwareKeyboardController.current
@@ -158,7 +165,7 @@ fun SearchScreen(
             }
 
             if (!state.submitted) {
-                IdleSearchBody(state, onHistory, onSubmit, onClearHistory)
+                IdleSearchBody(state, columns, onHistory, onSubmit, onClearHistory)
             } else {
                 Row(
                     Modifier.padding(start = ui.gutter, end = ui.gutter, top = d(18)),
@@ -187,7 +194,7 @@ fun SearchScreen(
                     )
                     else -> LazyVerticalGrid(
                         state = gridState,
-                        columns = GridCells.Fixed(if (ui.compact) 5 else 6),
+                        columns = GridCells.Fixed(columns),
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = ui.gutter, end = ui.gutter, top = d(18), bottom = d(190)),
                         horizontalArrangement = Arrangement.spacedBy(d(16)),
@@ -333,6 +340,7 @@ private fun SearchField(
 @Composable
 private fun IdleSearchBody(
     state: SearchState,
+    columns: Int,
     onHistory: (String) -> Unit,
     onSubmit: (String) -> Unit,
     onClearHistory: () -> Unit,
@@ -381,15 +389,26 @@ private fun IdleSearchBody(
             if (state.hot.isEmpty() && state.hotLoading) {
                 LoadingState(Modifier.height(d(220)))
             } else {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(d(14))) {
-                    items(state.hot, key = { it.id }) { series ->
-                        PosterCard(
-                            series = series,
-                            onClick = { onSubmit(series.title) },
-                            width = ui.dp(152),
-                            genre = series.genreLabel(),
-                            episodeTotal = series.episodes.size,
-                        )
+                // 卡宽走全站公共 shelfCardWidth，与搜索结果网格、首页热播、剧场同一口径，
+                // 跟随设置里的「海报列数」：改列数时这里同步，不再写死 ui.dp(152)。
+                BoxWithConstraints {
+                    // Column 已有 start/end = ui.gutter，这里的 maxWidth 是扣掉 gutter 的实测宽；
+                    // shelfCardWidth 内部还要再扣 gutter*2，所以先还原成整屏宽再传。
+                    val screenWidth = maxWidth + ui.gutter * 2
+                    val posterW = shelfCardWidth(columns, screenWidth)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(d(14))) {
+                        items(state.hot, key = { it.id }) { series ->
+                            PosterCard(
+                                series = series,
+                                onClick = { onSubmit(series.title) },
+                                width = posterW,
+                                // 左上角两枚：剧种（真人剧/漫剧）+ 题材，和首页新剧流同口径。
+                                // 剧种靠 contentType 数字解析（1=真人、1004=漫剧），不再占用第二行。
+                                category = series.contentType.posterCategoryLabel(),
+                                genre = series.genreLabel(),
+                                episodeTotal = series.episodes.size,
+                            )
+                        }
                     }
                 }
             }

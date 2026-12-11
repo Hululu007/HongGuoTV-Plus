@@ -666,6 +666,7 @@ fun HongguoApp(vm: AppViewModel) {
 
                 is Route.Search -> SearchScreen(
                     state = state.search,
+                    posterColumns = snapshot?.posterColumns ?: 0,
                     onQuery = vm::updateQuery,
                     onSubmit = { vm.submitSearch(it) },
                     onType = vm::setSearchType,

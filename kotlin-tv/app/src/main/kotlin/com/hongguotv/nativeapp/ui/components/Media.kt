@@ -183,9 +183,8 @@ fun PosterCard(
             // 再看到自己看到哪，两个问题各占一个角，不用在同一行里分辨主次。
             val official = series.badgeInfo.takeIf { it.isUsable }
             val heat = series.heatLabel()
-            // 季号只写在剧名里（列表接口的 tags 只有剧种一个词）。单独捞出来，
-            // 与热度二选一：有热度显示热度，没热度才用季号顶上，同一张卡不同时画两样。
-            val season = series.seasonLabel()
+            // 季号不再单独 chips：按需求「没热度值就不显示」，第二行只有热度/运营角标/集数，
+            // 拿不到热度时留白，不拿季号顶上（季号仍原样留在剧名文字里）。
             // 列表接口（剧场/搜索/收藏）不给 episodes，集数只能从 remark 里抠；
             // 调用方传了 [episodeTotal]（播放历史、详情转来的剧集）就以它为准。
             val totalCount = if (episodeTotal > 0) episodeTotal else series.badgeEpisodeCount()
@@ -286,10 +285,13 @@ fun PosterCard(
                     // 没标签、没集数的卡整块贴底，有内容的卡往上长。
                     // 代价是同一排的片名不在同一水平线——这里按「贴底」优先，
                     // 横向扫货架时眼睛跟的是卡片底边，不是片名基线。
-                    val hasSecondRow = official != null || heat.isNotBlank() || season.isNotBlank() ||
-                        plainBadge != null || total != null
+                    // 运营文案（新剧/爆剧这类 plainBadge）也要带框呈现，跟首页口径一致：
+                    // 榜单来源没下发 tagInfo 时它落在 badge 里，仍需在第二行占一席画框。
+                    val hasSecondRow = official != null || heat.isNotBlank() || plainBadge != null || total != null
                     if (hasSecondRow) {
-                        Box(Modifier.fillMaxWidth().height(d(22)), contentAlignment = Alignment.CenterStart) {
+                        // 行高按放大后的集数字号（14*s*1.2 + 上下 d(3) ≈ 22.8*s）留足，
+                        // 用 d(24) 略有余量，避免字形贴边；chip 与集数仍居中在同一水平线。
+                        Box(Modifier.fillMaxWidth().height(d(24)), contentAlignment = Alignment.CenterStart) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(d(6)),
@@ -305,26 +307,41 @@ fun PosterCard(
                                     // TV 上横向掠过时肉眼可见发涩。失焦的卡留静态红金渐变，
                                     // 数字照样读得到，动画开销归零。
                                     heat.isNotBlank() -> HeatChip(heat, Modifier.weight(1f, fill = false), shimmer = focused)
-                                    // 没有热度时季号顶上强调位，至少不让这一行空着。
-                                    season.isNotBlank() -> CornerBadge(season, Modifier.weight(1f, fill = false), background = Color(0xCC0B0D12))
+                                    // 「新剧/爆剧」这类运营文案带框呈现，和首页口径一致。
+                                    // 榜单来源没下发 tagInfo 时它落在 badge 里，这里补一枚框，
+                                    // 不能让它变成无框裸文字（用户明确要求新剧必须有框）。
                                     plainBadge != null -> CornerBadge(plainBadge, Modifier.weight(1f, fill = false), background = Color(0xCC0B0D12))
                                 }
                                 if (total != null) {
+                                    // chip 有背景框、视觉重量更大；集数没有背景，按 14/12 等比把
+                                    // 字号放大到比 labelSmall 略大，抵消「有框看着大、无框看着小」的
+                                    // 观感差。行高同步等比放大（仍是 1.2×字号），字重字距保持不变。
+                                    // 与 chip 同处 Row + CenterVertically：两者字形中心都对齐到行盒
+                                    // 中心，再对齐 Row 中线，因此仍在同一水平线；缩放时同比变化。
+                                    val totalBase = MaterialTheme.typography.labelSmall
+                                    val totalStyle = totalBase.copy(
+                                        fontSize = totalBase.fontSize * (14f / 12f),
+                                        lineHeight = totalBase.lineHeight * (14f / 12f),
+                                    )
                                     Text(
                                         total,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                        color = Paper.Secondary,
+                                        style = totalStyle,
+                                        // 提到米白：chip 是纯白+Bold+有底，集数是次要信息，
+                                        // 用 Paper.Primary 拉近亮度又不与 chip 抢注意力。
+                                        color = Paper.Primary,
                                         maxLines = 1,
+                                        modifier = Modifier.padding(vertical = d(3)),
                                     )
                                 }
                             }
                         }
                     }
                     // 第三行：看到哪 / 运营文案。集数在上一行，这里不重复「共 N 集」。
-                    // 热度与季号只在第二行二选一，这里不再补画季号——
-                    // 一张卡上「多少万」和「第几季」同框太挤，按需求只留一个。
+                    // 季号不再补画：没热度值就不显示，剧名里仍原样带「第X季」。
                     val thirdLine = when {
                         caption != null -> caption
+                        // 运营文案已在第二行带框显示，这里只在有热度（第二行被红金框占据）时
+                        // 才补一行纯文字；无热度时第二行就是它的框，第三行不重复。
                         else -> plainBadge?.takeIf { heat.isNotBlank() }
                     }
                     if (thirdLine != null) {

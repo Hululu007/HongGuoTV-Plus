@@ -56,11 +56,11 @@ class PlaybackExtras(context: Context) {
         get() = prefs.getInt(KEY_SEEK_STEP, 10).takeIf { it in SEEK_STEPS } ?: 10
         set(value) { prefs.edit().putInt(KEY_SEEK_STEP, value).apply() }
 
-    /** 首页指示灯点按后的响应：默认看网络状态，也可直接进入推荐流。 */
+    /** 首页指示灯点按后的响应：默认直接进入推荐放映，也可切换为看网络状态。 */
     var homeIndicatorAction: String
-        get() = prefs.getString(KEY_HOME_INDICATOR, INDICATOR_NETWORK)
-            ?.takeIf { it in HOME_INDICATOR_ACTIONS } ?: INDICATOR_NETWORK
-        set(value) { prefs.edit().putString(KEY_HOME_INDICATOR, value.takeIf { it in HOME_INDICATOR_ACTIONS } ?: INDICATOR_NETWORK).apply() }
+        get() = prefs.getString(KEY_HOME_INDICATOR, INDICATOR_RECOMMEND)
+            ?.takeIf { it in HOME_INDICATOR_ACTIONS } ?: INDICATOR_RECOMMEND
+        set(value) { prefs.edit().putString(KEY_HOME_INDICATOR, value.takeIf { it in HOME_INDICATOR_ACTIONS } ?: INDICATOR_RECOMMEND).apply() }
 
     private fun remoteAction(key: String, fallback: String) =
         prefs.getString(key, fallback)?.takeIf { it in REMOTE_ACTIONS } ?: fallback

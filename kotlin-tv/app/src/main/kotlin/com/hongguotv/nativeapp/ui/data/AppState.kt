@@ -265,7 +265,7 @@ data class SettingsSnapshot(
     val remoteUp: String = "previous",
     val remoteDown: String = "next",
     val remoteMenu: String = "menu",
-    val homeIndicatorAction: String = "network",
+    val homeIndicatorAction: String = "recommend",
     // ---- 网络 ----
     val dnsProvider: String = "tencent",
     val dnsCustom: String = "",

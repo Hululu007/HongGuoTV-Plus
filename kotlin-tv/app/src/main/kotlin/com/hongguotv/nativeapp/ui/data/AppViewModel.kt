@@ -55,6 +55,7 @@ import com.hongguotv.core.NetworkTuning
 import com.hongguotv.js.HongguoJs
 import com.hongguotv.js.HongguoJsAccount
 import com.hongguotv.js.HongguoJsContent
+import com.hongguotv.js.DeviceRotation
 import com.hongguotv.js.HongguoJsStore
 import com.hongguotv.js.HongguoJsStreamSource
 import com.hongguotv.js.JsScriptUpdater
@@ -271,6 +272,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val navLayoutStore = com.hongguotv.nativeapp.ui.nav.NavLayoutStore(app)
     private val _navLayout = MutableStateFlow(navLayoutStore.load())
     val navLayout: StateFlow<com.hongguotv.nativeapp.ui.nav.NavLayout> = _navLayout.asStateFlow()
+
+    // 设备身份轮换进度：已用条数 + 上次抽中的 iid，设置页只读展示。
+    data class RotationState(val used: Int = 0, val last: String? = null)
+    private val _rotation = MutableStateFlow(
+        RotationState(
+            used = DeviceRotation.usedCount(app),
+            last = DeviceRotation.lastIdentity(app),
+        )
+    )
+    val rotation: StateFlow<RotationState> = _rotation.asStateFlow()
+
+    /**
+     * 手动轮换的异步进度。拉取远端设备池要走 6 线路竞速，可能耗好几秒，
+     * 用一个显式状态流驱动设置页弹窗：点确定后按钮转「加载中…」并转圈，
+     * 完成后转「完成」、文案提示即将重启，避免点了没反应、用户以为卡死。
+     */
+    sealed interface RotationProgress {
+        data object Idle : RotationProgress
+        data object Loading : RotationProgress
+        data class Success(val message: String) : RotationProgress
+        data class Failure(val message: String) : RotationProgress
+    }
+    private val _rotationProgress = MutableStateFlow<RotationProgress>(RotationProgress.Idle)
+    val rotationProgress: StateFlow<RotationProgress> = _rotationProgress.asStateFlow()
+    /**
+     * 轮换成功后的重启倒计时（秒）：5→4→3→2→1→0。0 表示时间到、触发自动重启。
+     * UI 把「完成」按钮显示成「完成(N)」；用户提前点完成则跳过倒计时直接重启。
+     */
+    private val _rotationRestartCountdown = MutableStateFlow(0)
+    val rotationRestartCountdown: StateFlow<Int> = _rotationRestartCountdown.asStateFlow()
+    private var rotationCountdownJob: Job? = null
     /**
      * 三个剧种（真人/漫剧/AI）首部的独立预热 Job。必须从 startupFillJob 拆出来：
      * feed 刷新会 cancel 后者，若预热挂在它里面，用户一切标签就白预热了。
@@ -4312,8 +4344,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     val mixed = mutableListOf<Series>()
                     repeat(maxOf(real?.items?.size ?: 0, comic?.items?.size ?: 0)) { index ->
-                        real?.items?.getOrNull(index)?.let { mixed += it.copy(badge = "短剧") }
-                        comic?.items?.getOrNull(index)?.let { mixed += it.copy(badge = "漫剧") }
+                        // 不再强塞 badge="短剧"/"漫剧"：那会让无数字热度的剧在海报第二行
+                        // 冒出一枚暗角标，和剧场口径不一致。剧种改由 contentType 数字解析，
+                        // 在左上角用 category chip 显示；集数由 Series.fromJson 从榜单字段补齐。
+                        real?.items?.getOrNull(index)?.let { mixed += it }
+                        comic?.items?.getOrNull(index)?.let { mixed += it }
                     }
                     mixed.distinctBy { it.id }
                 }.getOrDefault(emptyList())
@@ -4576,6 +4611,74 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             android.os.Process.killProcess(android.os.Process.myPid())
         }
+    }
+
+    /** 手动轮换设备身份：远端 6 线路拉取云端设备身份池，随机抽一台未用过的写入并重启生效。 */
+    fun rotateDeviceIdentity() {
+        // 防止重复点击：上一次还在拉取时直接忽略。
+        if (_rotationProgress.value is RotationProgress.Loading) return
+        viewModelScope.launch {
+            _rotationProgress.value = RotationProgress.Loading
+            val r = DeviceRotation.rotate(getApplication(), repository.http)
+            if (r.identity != null) {
+                val app = getApplication<Application>()
+                _rotation.value = RotationState(
+                    used = DeviceRotation.usedCount(app),
+                    last = DeviceRotation.lastIdentity(app),
+                )
+                // 成功态显示「完成(N)」倒计时：用户可提前点完成，不点则 5 秒后自动重启。
+                _rotationProgress.value = RotationProgress.Success(r.message)
+                startRotationRestartCountdown()
+            } else {
+                // 拉取失败不重启，弹窗留在「失败」态，用户可重试或关闭。
+                _rotationProgress.value = RotationProgress.Failure(r.message)
+            }
+        }
+    }
+
+    /** 成功后启动 5 秒重启倒计时：每秒递减，到 0 自动重启；用户点「完成」可提前触发。 */
+    private fun startRotationRestartCountdown() {
+        rotationCountdownJob?.cancel()
+        rotationCountdownJob = viewModelScope.launch {
+            for (sec in 5 downTo 0) {
+                if (_rotationProgress.value !is RotationProgress.Success) return@launch
+                _rotationRestartCountdown.value = sec
+                if (sec == 0) break
+                delay(1000)
+            }
+            restartForRotation()
+        }
+    }
+
+    /** 重启进程让新身份在新建 runtime 时注入生效。点「完成」与倒计时到 0 都走这里，只执行一次。 */
+    fun restartForRotation() {
+        if (_rotationProgress.value !is RotationProgress.Success) return
+        if (_rotationRestartCountdown.value < 0) return // 已触发过，防重复重启
+        _rotationRestartCountdown.value = -1 // 置 -1 作已重启标记，屏蔽后续重复调用
+        rotationCountdownJob?.cancel()
+        val app = getApplication<Application>()
+        runCatching {
+            val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+            if (launch != null) app.startActivity(launch)
+        }
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
+    /** 关闭轮换弹窗时把进度复位，下次打开从「确定」态重新开始。 */
+    fun resetRotationProgress() {
+        rotationCountdownJob?.cancel()
+        _rotationRestartCountdown.value = 0
+        _rotationProgress.value = RotationProgress.Idle
+    }
+
+    /** 清空轮换「已用」记录，让池里的身份重新全部可抽（不改当前身份、不重启）。 */
+    fun resetDeviceRotation() {
+        val app = getApplication<Application>()
+        DeviceRotation.clearUsed(app)
+        _rotation.value = RotationState(used = 0, last = DeviceRotation.lastIdentity(app))
+        toast("轮换记录已重置，全部身份重新可用")
     }
 
     /**

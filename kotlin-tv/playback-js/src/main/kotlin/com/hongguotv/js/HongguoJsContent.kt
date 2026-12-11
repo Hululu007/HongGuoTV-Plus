@@ -373,7 +373,7 @@ class HongguoJsContent(
             }
             // 官方运营角标（爆剧/上新等）+ 榜单名次 + 热度。脚本已下发，旧版脚本缺字段时得到空值，
             // UI 自动隐藏对应标签，不影响其它来源（历史收藏/备份）的 Series。
-            val badgeInfo = drama.optJSONObject("tagInfo")?.let { t ->
+            val parsedBadge = drama.optJSONObject("tagInfo")?.let { t ->
                 val colors = t.optJSONArray("bgColor")
                 DramaBadge(
                     text = t.optString("text"),
@@ -381,7 +381,11 @@ class HongguoJsContent(
                     bgColors = if (colors == null) emptyList() else
                         (0 until colors.length()).map { colors.optString(it) }.filter { it.isNotBlank() },
                 )
-            } ?: DramaBadge()
+            }
+            // 角标完全信任脚本下发的 tagInfo（文字 + bgColor + textColor）。
+            // 服务端早已下发「新剧/爆剧」的文字和颜色，JS 负责把颜色归一化为 #AARRGGBB，
+            // 这里只做忠实解析，不做任何按文案猜颜色的兜底。
+            val badgeInfo = parsedBadge ?: DramaBadge()
             val rank = drama.optInt("rank", 0).coerceAtLeast(0)
             // 三个字段名都见过：脚本透传 heat，部分接口叫 heatValue / hotValue。
             val heat = drama.optString("heat")

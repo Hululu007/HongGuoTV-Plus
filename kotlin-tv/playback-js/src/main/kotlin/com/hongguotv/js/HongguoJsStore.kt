@@ -76,4 +76,18 @@ object HongguoJsStore {
         SharedPrefsJsKeyValueStore(context.applicationContext)
             .removeSync(JsEngineHost.DEVICE_IDENTITY_KEY)
     }
+
+    /**
+     * 手动轮换：把选中的身份同步写入持久化缓存（JS 对象字面量）。
+     * 下次新建 runtime 时 injectDeviceIdentity() 读到它并写回 globalThis，
+     * Ot() 命中缓存跳过 device_register。写入后调用方需重启进程才生效。
+     */
+    fun applyDeviceIdentity(context: Context, iid: String, deviceId: String) {
+        val json = org.json.JSONObject()
+            .put("iid", iid)
+            .put("device_id", deviceId)
+            .toString()
+        SharedPrefsJsKeyValueStore(context.applicationContext)
+            .setSync(JsEngineHost.DEVICE_IDENTITY_KEY, json)
+    }
 }

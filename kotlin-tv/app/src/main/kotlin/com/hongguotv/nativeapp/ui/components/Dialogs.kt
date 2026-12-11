@@ -97,6 +97,8 @@ fun AppDialog(
      * 不需要像全屏覆盖层那样对调尺寸。
      */
     rotation: Int = 0,
+    /** 确认按钮是否可点：异步任务进行中传 false，避免重复触发。默认 true 不影响其它调用。 */
+    confirmEnabled: Boolean = true,
     content: (@Composable () -> Unit)? = null,
 ) {
     Dialog(
@@ -151,6 +153,7 @@ fun AppDialog(
                     onConfirm,
                     tone = ButtonTone.Primary,
                     focusRequester = confirmFocus,
+                    enabled = confirmEnabled,
                 )
             }
         }

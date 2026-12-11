@@ -254,12 +254,18 @@ fun TopBar(
             },
         ) {
             if (clock.isNotBlank()) {
-                Text(clock, style = MaterialTheme.typography.labelMedium, color = Paper.Tertiary)
+                Text(
+                    clock,
+                    style = MaterialTheme.typography.labelMedium.let { base ->
+                        base.copy(fontSize = base.fontSize * 1.25f, lineHeight = base.lineHeight * 1.25f)
+                    },
+                    color = Paper.Tertiary,
+                )
                 Spacer(Modifier.width(d(16)))
             }
             CastEntry(onCast)
             Spacer(Modifier.width(d(10)))
-            RoundIconButton(Icons.Rounded.Search, onSearch, size = d(40), iconSize = d(18), contentDescription = "搜索")
+            RoundIconButton(Icons.Rounded.Search, onSearch, size = d(44), iconSize = d(21), contentDescription = "搜索")
             Spacer(Modifier.width(d(14)))
             AccountChip(
                 accountName,
@@ -290,6 +296,15 @@ private fun NavItem(
         tween(150),
         label = "nav-color",
     )
+    // 主导航栏（首页/剧场/排行榜…）字号比常规 titleSmall 再放大一档，
+    // 遥控器远距离更易读。用「相对系数」而非写死 sp，保证继续跟随「界面缩放」；
+    // 行高同步放大，保持原有的 1.32 行高系数，字形在 d(50) 盒里仍垂直居中。
+    val navTextStyle = MaterialTheme.typography.titleSmall.let { base ->
+        base.copy(
+            fontSize = base.fontSize * 1.28f,
+            lineHeight = base.lineHeight * 1.28f,
+        )
+    }
     Box(
         Modifier
             // 焦点属性与按键拦截都放在 clickable 之前（官方推荐顺序）。
@@ -329,7 +344,7 @@ private fun NavItem(
         ) {
             Text(
                 label,
-                style = MaterialTheme.typography.titleSmall,
+                style = navTextStyle,
                 color = color,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             )
@@ -368,7 +383,9 @@ private fun CastEntry(onClick: () -> Unit) {
         Spacer(Modifier.width(d(7)))
         Text(
             "投播",
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.let { base ->
+                base.copy(fontSize = base.fontSize * 1.35f, lineHeight = base.lineHeight * 1.35f)
+            },
             color = if (focused) Paper.Pure else Paper.Secondary,
             fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
         )
@@ -392,7 +409,7 @@ private fun AccountChip(
             .background(if (focused) Color(0x1FFFFFFF) else Color(0x0DFFFFFF))
             .border(d(1f), if (focused) Rouge.Bright else Ink.LineSoft, RoundedCornerShape(d(999)))
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(start = d(6), end = d(13), top = d(5), bottom = d(5)),
+            .padding(start = d(6), end = d(13), top = d(7), bottom = d(7)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -405,7 +422,9 @@ private fun AccountChip(
             // 首字兜底始终垫在底层：真实头像未登录/未加载/加载失败时自然露出。
             Text(
                 name?.take(1) ?: "客",
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.let { base ->
+                    base.copy(fontSize = base.fontSize * 1.15f, lineHeight = base.lineHeight * 1.15f)
+                },
                 color = Paper.Secondary,
             )
             if (avatar.isNotBlank()) {
@@ -420,7 +439,9 @@ private fun AccountChip(
         Spacer(Modifier.width(d(8)))
         Text(
             name ?: "登录",
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.let { base ->
+                base.copy(fontSize = base.fontSize * 1.35f, lineHeight = base.lineHeight * 1.35f)
+            },
             color = Paper.Secondary,
         )
     }

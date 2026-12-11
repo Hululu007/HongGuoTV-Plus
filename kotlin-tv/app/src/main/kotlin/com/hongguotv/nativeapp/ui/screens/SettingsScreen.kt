@@ -102,6 +102,7 @@ import com.hongguotv.nativeapp.HeroSource
 import com.hongguotv.nativeapp.PlaybackExtras
 import com.hongguotv.nativeapp.ui.components.AppDialog
 import com.hongguotv.nativeapp.ui.components.ButtonTone
+import com.hongguotv.nativeapp.ui.components.PulseDots
 import com.hongguotv.nativeapp.ui.components.Choice
 import com.hongguotv.nativeapp.ui.components.ChoiceDialog
 import com.hongguotv.nativeapp.ui.components.RotationDialog
@@ -165,6 +166,9 @@ fun SettingsScreen(
     val apiStatus by vm.apiStatus.collectAsStateWithLifecycle()
     val scriptUpdate by vm.scriptUpdate.collectAsStateWithLifecycle()
     val navLayout by vm.navLayout.collectAsStateWithLifecycle()
+    val rotation by vm.rotation.collectAsStateWithLifecycle()
+    val rotationProgress by vm.rotationProgress.collectAsStateWithLifecycle()
+    val rotationCountdown by vm.rotationRestartCountdown.collectAsStateWithLifecycle()
     // 冷启动那次检测被系统打断时，进入网络栏补一次。
     LaunchedEffect(section) {
         if (section == SettingsSection.NETWORK && !apiStatus.running && apiStatus.okCount == 0 && apiStatus.failedCount == 0) {
@@ -173,6 +177,8 @@ fun SettingsScreen(
     }
     var choice by remember { mutableStateOf<ChoiceRequest?>(null) }
     var showRotationDialog by remember { mutableStateOf(false) }
+    // 设备身份轮换专用弹窗：拉取耗时，点确定后不关闭，内部走「确定→加载中→完成/失败」。
+    var showDeviceRotation by remember { mutableStateOf(false) }
     var slider by remember { mutableStateOf<SliderRequest?>(null) }
     var confirm by remember { mutableStateOf<ConfirmRequest?>(null) }
     var blockEditor by remember { mutableStateOf(false) }
@@ -367,7 +373,7 @@ fun SettingsScreen(
                         onChoice = { choice = it },
                         onCustomDns = { customDns = true },
                     )
-                    SettingsSection.DATA -> dataPanel(vm, { confirm = it }, { message = it }, { diagnosticsText = PlaybackDiagnostics.readAll(); showPlaybackDiagnostics = true })
+                    SettingsSection.DATA -> dataPanel(vm, rotation, { confirm = it }, { message = it }, { diagnosticsText = PlaybackDiagnostics.readAll(); showPlaybackDiagnostics = true }, { vm.resetRotationProgress(); showDeviceRotation = true })
                     SettingsSection.ABOUT -> aboutPanel(versionName, vm, { showSoftwareInfo = true }) { showComponents = true }
                 }
             }
@@ -420,6 +426,60 @@ fun SettingsScreen(
                 confirm = null
             },
             onDismiss = { confirm = null },
+        )
+    }
+    // 设备身份轮换专用弹窗：拉取要走 6 线路竞速、耗时数秒，点确定后不关闭，
+    // 按钮依次显示「确认 → 加载中… → 完成（点击才重启）/重试」，让每一步都有反馈。
+    if (showDeviceRotation) {
+        val (messageText, confirmLabel, confirmEnabled, dismissLabel) = when (val p = rotationProgress) {
+            is AppViewModel.RotationProgress.Idle ->
+                RotationDialogCopy(
+                    "将从云端设备身份池挑一个更不容易被接口限制的设备身份。重启应用后生效，收藏与观看历史不受影响。",
+                    "确认", true, "取消"
+                )
+            is AppViewModel.RotationProgress.Loading ->
+                RotationDialogCopy("正在从云端设备身份池挑一个更不容易被限制的设备身份，请稍候…", "加载中…", false, null)
+            is AppViewModel.RotationProgress.Success ->
+                RotationDialogCopy(
+                    "${p.message}\n设备身份轮换成功，${rotationCountdown} 秒后自动重启，或点「完成」立即重启",
+                    if (rotationCountdown > 0) "完成($rotationCountdown)" else "完成",
+                    rotationCountdown >= 0,
+                    null,
+                )
+            is AppViewModel.RotationProgress.Failure ->
+                RotationDialogCopy("轮换失败：${p.message}\n可重试，或关闭后检查网络。", "重试", true, "关闭")
+        }
+        val busy = rotationProgress is AppViewModel.RotationProgress.Loading ||
+            rotationProgress is AppViewModel.RotationProgress.Success
+        val dialogContent: (@Composable () -> Unit)? = when (rotationProgress) {
+            is AppViewModel.RotationProgress.Loading -> ({ PulseDots() })
+            is AppViewModel.RotationProgress.Success -> ({ Text("✓", style = MaterialTheme.typography.headlineMedium, color = Paper.Pure) })
+            is AppViewModel.RotationProgress.Failure -> ({ Text("✕", style = MaterialTheme.typography.headlineMedium, color = Rouge.Bright) })
+            is AppViewModel.RotationProgress.Idle -> null
+        }
+        AppDialog(
+            title = "设备身份轮换",
+            message = messageText,
+            confirmText = confirmLabel,
+            dismissText = dismissLabel,
+            confirmEnabled = confirmEnabled,
+            onConfirm = {
+                when (rotationProgress) {
+                    is AppViewModel.RotationProgress.Failure,
+                    is AppViewModel.RotationProgress.Idle -> vm.rotateDeviceIdentity()
+                    // 成功态点「完成」才重启：把重启时机交给用户，不再自动 kill。
+                    is AppViewModel.RotationProgress.Success -> vm.restartForRotation()
+                    else -> Unit
+                }
+            },
+            // 加载中/成功态禁止关闭（含返回键），避免用户以为中断了任务。
+            onDismiss = {
+                if (!busy) {
+                    showDeviceRotation = false
+                    vm.resetRotationProgress()
+                }
+            },
+            content = dialogContent,
         )
     }
     if (blockEditor) {
@@ -1557,9 +1617,11 @@ private fun DnsChip(text: String, onClick: () -> Unit) {
 
 private fun androidx.compose.foundation.lazy.LazyListScope.dataPanel(
     vm: AppViewModel,
+    rotation: AppViewModel.RotationState,
     onConfirm: (ConfirmRequest) -> Unit,
     onMessage: (String) -> Unit,
     onPlaybackDiagnostics: () -> Unit,
+    onRotateDevice: () -> Unit,
 ) {
     item {
         SettingRow(
@@ -1607,6 +1669,25 @@ private fun androidx.compose.foundation.lazy.LazyListScope.dataPanel(
             onClick = {
                 onConfirm(ConfirmRequest("重置设备身份", "将清除本机保存的设备注册信息，下次联网时重新注册一台新设备。收藏与观看历史不受影响。") { vm.resetDeviceIdentity() })
             },
+        )
+    }
+    item {
+        SettingRow(
+            title = "设备身份轮换",
+            description = if (rotation.last != null)
+                "从云端设备身份池换一个更不容易被限制的设备身份（已用 ${rotation.used} 台，上次 ${rotation.last}）"
+            else
+                "从云端设备身份池换一个更不容易被限制的设备身份",
+            value = "抽取",
+            onClick = onRotateDevice,
+        )
+    }
+    item {
+        SettingRow(
+            title = "重置轮换记录",
+            description = "清空已抽过的身份记录，让设备池里全部身份重新可抽",
+            value = "重置",
+            onClick = { vm.resetDeviceRotation() },
         )
     }
     item {
@@ -1704,6 +1785,14 @@ private data class ConfirmRequest(
     val title: String,
     val message: String,
     val onConfirm: () -> Unit,
+)
+
+/** 设备轮换弹窗四种状态的文案配置：正文、确认按钮文案、确认按钮是否可点、关闭按钮文案。 */
+private data class RotationDialogCopy(
+    val message: String,
+    val confirmLabel: String,
+    val confirmEnabled: Boolean,
+    val dismissLabel: String?,
 )
 
 @Composable

@@ -10,6 +10,8 @@ import android.content.Context
 interface JsKeyValueStore {
     fun get(key: String): String?
     fun set(key: String, value: String?, ttlMillis: Long?)
+    /** 同步写入并落盘：用于紧接着要 killProcess 的场景（apply 异步会丢）。 */
+    fun setSync(key: String, value: String) { set(key, value, null) }
     /** 同步删除并落盘：用于紧接着要 killProcess 的场景（apply 异步会丢）。 */
     fun removeSync(key: String) {}
 }
@@ -72,6 +74,10 @@ class SharedPrefsJsKeyValueStore(context: Context, name: String = "hongguo-js-kv
         if (expiresAt > 0L) editor.putLong(expiryKey(key), expiresAt)
         else editor.remove(expiryKey(key))
         editor.apply()
+    }
+
+    override fun setSync(key: String, value: String) {
+        prefs.edit().putString(key, value).remove(expiryKey(key)).commit()
     }
 
     override fun removeSync(key: String) {
