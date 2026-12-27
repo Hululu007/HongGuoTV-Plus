@@ -126,12 +126,17 @@ internal object AppUpdateInstaller {
             .onFailure { Log.w(TAG, "stage public apk failed: ${it.message}") }
             .getOrNull()
         if (publicUri != null) {
-            val publicCandidates = installerIntentsFor(publicUri).toMutableList()
-            if (Build.VERSION.SDK_INT < 24) {
-                publicApkFile(activity)?.let {
-                    publicCandidates += "VIEW(public-file)" to newApkIntent(Intent.ACTION_VIEW, Uri.fromFile(it), withClip = false)
-                }
+            // Android 6（API 23）原生安装器 PackageInstallerActivity 只声明 scheme="file"，不支持 content://
+            // （content 支持从 Android 7.0 才加入）。部分国产 TV 定制 ROM 也延续这一行为。
+            // 因此在 API < 24 上把公共目录 file:// 放在最前，并同时尝试 VIEW 与 INSTALL_PACKAGE。
+            val publicCandidates = mutableListOf<Pair<String, Intent>>()
+            val pubFile = publicApkFile(activity)
+            if (Build.VERSION.SDK_INT < 24 && pubFile != null) {
+                val fUri = Uri.fromFile(pubFile)
+                publicCandidates += "VIEW(public-file)" to newApkIntent(Intent.ACTION_VIEW, fUri, withClip = false)
+                publicCandidates += "INSTALL_PACKAGE(public-file)" to newApkIntent(ACTION_INSTALL_PACKAGE, fUri, withClip = false)
             }
+            publicCandidates.addAll(installerIntentsFor(publicUri))
             if (tryLaunchCandidates(activity, publicCandidates, failures)) return true
         }
 
@@ -241,9 +246,12 @@ internal object AppUpdateInstaller {
         // API 24–28：写公共 Download 目录（安装器为 system UID 可直接读公共存储），走 ExternalStorage 文档 URI。
         val dir = publicDownloadDir(activity)
         if (!dir.exists() && !dir.mkdirs()) return null
+        // 安装器是独立 UID：确保公共目录可遍历、APK 全局可读（部分 TV sdcard 挂载默认 group 不含安装器）。
+        runCatching { dir.setExecutable(true, false); dir.setReadable(true, false) }
         val target = File(dir, displayName)
         apk.inputStream().use { input -> target.outputStream().use { output -> input.copyTo(output) } }
         if (!target.isFile || target.length() != apk.length()) return null
+        runCatching { target.setReadable(true, false) }
         val docId = "primary:${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/$displayName"
         val encoded = java.net.URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
         return Uri.parse("content://com.android.externalstorage.documents/document/$encoded")
