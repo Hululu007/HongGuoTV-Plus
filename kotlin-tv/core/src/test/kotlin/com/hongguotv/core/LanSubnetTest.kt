@@ -111,6 +111,55 @@ class LanSubnetTest {
     }
 
     @Test
+    fun tunnelInterfacesAreExcludedFromLanAddresses() {
+        assertTrue(LanProtocol.isTunnelInterfaceName("tun0"))
+        assertTrue(LanProtocol.isTunnelInterfaceName("tun1"))
+        assertTrue(LanProtocol.isTunnelInterfaceName("utun3"))
+        assertTrue(LanProtocol.isTunnelInterfaceName("tap0"))
+        assertTrue(LanProtocol.isTunnelInterfaceName("wg0"))
+        assertTrue(LanProtocol.isTunnelInterfaceName("ppp0"))
+        assertTrue(LanProtocol.isTunnelInterfaceName("TUN0"))
+        assertFalse(LanProtocol.isTunnelInterfaceName("wlan0"))
+        assertFalse(LanProtocol.isTunnelInterfaceName("eth0"))
+        assertFalse(LanProtocol.isTunnelInterfaceName("rmnet_data0"))
+        assertFalse(LanProtocol.isTunnelInterfaceName(null))
+        assertTrue(LanProtocol.isCellularInterfaceName("rmnet_data0"))
+        assertTrue(LanProtocol.isCellularInterfaceName("ccmni1"))
+        assertTrue(LanProtocol.isCellularInterfaceName("wwan0"))
+        assertFalse(LanProtocol.isCellularInterfaceName("wlan0"))
+        assertFalse(LanProtocol.isCellularInterfaceName("eth0"))
+        // 本机即便开着 VPN（tun0 占用 10.x 私有段）或蜂窝分配 CGNAT 10.x，枚举出的局域网地址也不含这些网卡。
+        val interfaces = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+        val excludedIps = interfaces.filter {
+            LanProtocol.isTunnelInterfaceName(it.name) || LanProtocol.isCellularInterfaceName(it.name)
+        }.flatMap { it.inetAddresses.toList() }.filterIsInstance<java.net.Inet4Address>().toSet()
+        val lanIps = LanProtocol.localLanAddresses()
+        assertTrue(lanIps.none { it in excludedIps })
+    }
+
+    @Test
+    fun discoveryBroadcastTargets_followPhysicalAddressesOnly() {
+        val wifi = LanProtocol.parseLanIpv4("192.168.31.20")!!
+        val targets = LanDiscovery.computeBroadcastTargets(listOf(wifi))
+        assertTrue(targets.any { it.hostAddress == "255.255.255.255" })
+        assertTrue(targets.none { it.hostAddress?.startsWith("10.") == true })
+
+        // 纯蜂窝/VPN、拿不到物理局域网 IPv4：绝不发 255.255.255.255 盲广播。
+        val empty = LanDiscovery.computeBroadcastTargets(emptyList())
+        assertTrue(empty.isEmpty())
+
+        // 非站点本地地址（如公网地址误传）也不触发受限广播。
+        val publicIp = java.net.InetAddress.getByName("8.8.8.8") as java.net.Inet4Address
+        assertTrue(LanDiscovery.computeBroadcastTargets(listOf(publicIp)).isEmpty())
+
+        // 回环测试允许 127.0.0.1。
+        val loop = LanProtocol.parseLanIpv4("127.0.0.1", allowLoopback = true)!!
+        val loopTargets = LanDiscovery.computeBroadcastTargets(listOf(loop), allowLoopback = true)
+        assertTrue(loopTargets.any { it.hostAddress == "127.0.0.1" })
+        assertTrue(loopTargets.none { it.hostAddress == "255.255.255.255" })
+    }
+
+    @Test
     fun broadcastAndNetworkMath() {
         val ip = LanSubnet.parseIpv4("192.168.1.100")!!
         assertEquals("192.168.1.0", LanSubnet.formatIpv4(LanSubnet.network(ip, 24)))

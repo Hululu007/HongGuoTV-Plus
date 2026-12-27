@@ -120,12 +120,29 @@ object LanProtocol {
         return addr.takeIf { isLanAddress(it, allowLoopback) }
     }
 
-    /** 枚举本机所有可用局域网 IPv4（Wi-Fi / 网线），不含回环与移动数据虚拟网卡。 */
+    /** VPN 隧道网卡接口名前缀（tun0、utun、wg0 等）：地址常落在 10.x 私有段，绝不能当成局域网 Wi-Fi。 */
+    internal fun isTunnelInterfaceName(name: String?): Boolean {
+        val n = name?.lowercase(Locale.ROOT).orEmpty()
+        return n.startsWith("tun") || n.startsWith("tap") || n.startsWith("utun") ||
+            n.startsWith("wg") || n.startsWith("ppp") || n.startsWith("ipsec")
+    }
+
+    /** 移动数据（蜂窝）网卡名前缀：运营商 CGNAT 常分配 10.x 私有地址，同样不能当成局域网。 */
+    internal fun isCellularInterfaceName(name: String?): Boolean {
+        val n = name?.lowercase(Locale.ROOT).orEmpty()
+        return n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("wwan") || n.startsWith("pdp")
+    }
+
+    /** 枚举本机所有可用局域网 IPv4（Wi-Fi / 网线），不含回环、移动数据网卡与 VPN 隧道网卡。 */
     fun localLanAddresses(): List<Inet4Address> {
         val out = LinkedHashSet<Inet4Address>()
         val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return emptyList()
         for (ni in interfaces) {
-            if (runCatching { !ni.isUp || ni.isLoopback || ni.isVirtual }.getOrDefault(true)) continue
+            if (runCatching {
+                    !ni.isUp || ni.isLoopback || ni.isVirtual ||
+                        isTunnelInterfaceName(ni.name) || isCellularInterfaceName(ni.name)
+                }.getOrDefault(true)
+            ) continue
             val addrs = runCatching { ni.inetAddresses }.getOrNull() ?: continue
             for (addr in addrs) {
                 if (addr is Inet4Address && addr.isSiteLocalAddress) out += addr

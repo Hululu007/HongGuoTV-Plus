@@ -194,7 +194,7 @@ class LanHub private constructor(private val app: Context) {
             instance ?: LanHub(app.applicationContext).also { instance = it }
         }
         /** 诊断用版本号：确认真机装的是本轮局域网状态机修复后的包。 */
-        private const val APP_LAN_VERSION = "lan-2026-12-27-v15"
+        private const val APP_LAN_VERSION = "lan-2026-12-27-v16"
         /** 系统网络回调防抖：换 Wi-Fi 常连续触发可用/能力/地址回调，合并为一次地址校准。 */
         private const val NETWORK_REFRESH_DEBOUNCE_MS = 350L
         /** 已确认在同一子网仍连不上时的统一文案：底层 socket 异常只写日志，不进 UI。 */
@@ -284,24 +284,82 @@ class LanHub private constructor(private val app: Context) {
     }
 
     /**
-     * 当前真正承载局域网业务的本机 IPv4：
-     * 只认系统活跃网络且传输类型为 Wi-Fi / 有线，并读该网络当前分配的地址。
-     * 不直接用网卡枚举，避免切到移动数据后仍读到旧 Wi-Fi 网卡 / 历史租约，或把蜂窝内网地址当作局域网 IP。
+     * 当前真正承载局域网业务的物理网络列表（非 VPN 的 Wi-Fi / 有线，且 LinkProperties 带私有 IPv4）。
+     * 不直接用 cm.activeNetwork：开 VPN 时 activeNetwork 是 VPN 叠加网络（tun0 常为 10.x 私有段），
+     * 也不直接枚举网卡：避免把蜂窝 CGNAT 10.x 地址当成局域网。
      */
-    private fun detectLanAddress(): Inet4Address? {
-        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return LanProtocol.primaryLanAddress()
-        val network = runCatching { cm.activeNetwork }.getOrNull() ?: return null
-        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return null
-        val isLanTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        if (!isLanTransport) return null
-        return runCatching {
+    private fun findPhysicalLanNetworks(cm: ConnectivityManager): List<Network> {
+        val candidates = linkedSetOf<Network>().apply {
+            runCatching { cm.activeNetwork }.getOrNull()?.let { add(it) }
+            runCatching { cm.allNetworks }.getOrNull()?.let { addAll(it) }
+        }
+        return candidates.filter { network ->
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return@filter false
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@filter false
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            ) return@filter false
+            runCatching {
+                cm.getLinkProperties(network)?.linkAddresses
+                    ?.map { it.address }
+                    ?.filterIsInstance<Inet4Address>()
+                    ?.any { it.isSiteLocalAddress }
+            }.getOrNull() == true
+        }
+    }
+
+    private fun siteLocalIpv4sOf(cm: ConnectivityManager, network: Network): List<Inet4Address> =
+        runCatching {
             cm.getLinkProperties(network)?.linkAddresses
                 ?.map { it.address }
                 ?.filterIsInstance<Inet4Address>()
-                ?.firstOrNull { it.isSiteLocalAddress }
-        }.getOrNull()
+                ?.filter { it.isSiteLocalAddress }
+        }.getOrNull().orEmpty()
+
+    /** 所有物理 Wi-Fi / 有线网络的局域网 IPv4（去重），与广播 socket 绑定的网络同源。 */
+    private fun physicalLanAddresses(): List<Inet4Address> {
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return emptyList()
+        return findPhysicalLanNetworks(cm).flatMap { siteLocalIpv4sOf(cm, it) }.distinct()
+    }
+
+    private fun detectLanAddress(): Inet4Address? {
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return LanProtocol.primaryLanAddress()
+        val network = findPhysicalLanNetworks(cm).firstOrNull() ?: return null
+        return siteLocalIpv4sOf(cm, network).firstOrNull()
+    }
+
+    /** 把局域网 UDP 广播 socket 绑死到拥有 localAddress 的物理 Wi-Fi / 有线网络；失败返回 false（禁止裸发）。 */
+    private fun bindLanDiscoveryToPhysicalNetwork(socket: java.net.DatagramSocket, localAddress: Inet4Address): Boolean {
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val networks = findPhysicalLanNetworks(cm)
+        val network = networks.firstOrNull { candidate ->
+            siteLocalIpv4sOf(cm, candidate).any { it.hostAddress == localAddress.hostAddress }
+        } ?: networks.firstOrNull() ?: return false
+        return runCatching {
+            network.bindSocket(socket)
+            true
+        }.onFailure { logLan("discovery bind failed: ${it.message}") }.getOrDefault(false)
+    }
+
+    /**
+     * 手机主动 TCP 连电视前绑定 socket：目标落在本地物理 Wi-Fi / 有线子网内时绑到该网络，
+     * 避免 VPN 把 192.168/10.x 段路由进 tun0 导致「广播搜得到、TCP 连不上」。跨子网目标保持系统默认路由。
+     */
+    private fun bindLanTcpToPhysicalNetwork(socket: java.net.Socket, target: Inet4Address) {
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        for (network in findPhysicalLanNetworks(cm)) {
+            val lp = runCatching { cm.getLinkProperties(network) }.getOrNull() ?: continue
+            val localAddrs = lp.linkAddresses.orEmpty()
+            for (la in localAddrs) {
+                val localIp = la.address as? Inet4Address ?: continue
+                if (!localIp.isSiteLocalAddress) continue
+                if (LanProtocol.sameSubnet(localIp, target, la.prefixLength.toInt())) {
+                    network.bindSocket(socket)
+                    return
+                }
+            }
+        }
     }
 
     /** 注册系统网络回调（只注册一次），回调里防抖后重算局域网地址。 */
@@ -410,12 +468,19 @@ class LanHub private constructor(private val app: Context) {
                 selfToken = clientToken,
                 trustedTokens = trustedTokens.toMap(),
                 onPairBound = { id, token -> bindTrustedToken(id, token) },
+                connectSocketBinder = { sock, target -> bindLanTcpToPhysicalNetwork(sock, target) },
             )
-            val d = LanDiscovery(address, self.copy(tcpPort = n.tcpPort), { list ->
-                val others = list.filter { it.role != role }
-                update { it.copy(devices = others) }
-                if (role == LanProtocol.Role.PHONE) maybeAutoReconnect(others)
-            })
+            val d = LanDiscovery(
+                address,
+                self.copy(tcpPort = n.tcpPort),
+                { list ->
+                    val others = list.filter { it.role != role }
+                    update { it.copy(devices = others) }
+                    if (role == LanProtocol.Role.PHONE) maybeAutoReconnect(others)
+                },
+                bindSocketToLan = { sock -> bindLanDiscoveryToPhysicalNetwork(sock, address) },
+                lanAddressesProvider = { physicalLanAddresses() },
+            )
             n.setPongTimeoutMs(if (backgroundIdle) BACKGROUND_PONG_TIMEOUT_MS else LanProtocol.PONG_TIMEOUT_MS)
             node = n
             discovery = d

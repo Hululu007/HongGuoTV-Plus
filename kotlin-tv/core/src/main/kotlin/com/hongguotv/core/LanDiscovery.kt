@@ -26,10 +26,18 @@ class LanDiscovery(
     private val allowLoopback: Boolean = false,
     private val beaconIntervalMs: Long = LanProtocol.BEACON_INTERVAL_MS,
     private val deviceTtlMs: Long = LanProtocol.DEVICE_TTL_MS,
+    /**
+     * 把广播 socket 显式绑定到物理 Wi-Fi 网络（绕开 VPN TUN），返回是否绑定成功。
+     * 绑定失败时本类只收不发（除回环测试外不再发任何广播），绝不退化为走默认路由把广播灌进 VPN。
+     */
+    private val bindSocketToLan: (DatagramSocket) -> Boolean = { true },
+    /** 提供当前物理 Wi-Fi / 有线的 IPv4 列表（与绑定 socket 的网络同源），用于计算子网广播目标。 */
+    private val lanAddressesProvider: () -> List<Inet4Address> = { listOf(address) },
 ) : Closeable {
     private val stopped = AtomicBoolean(false)
     private val devices = ConcurrentHashMap<String, LanProtocol.Device>()
     private val socket: DatagramSocket
+    private val physicalBindOk: Boolean
     /** 网卡/Wi-Fi 切换后需要动态刷新，否则一直往旧网段发广播，必须重启发现服务才能连上。 */
     @Volatile private var targets: List<InetAddress>
     private val beaconBytes: ByteArray
@@ -46,6 +54,8 @@ class LanDiscovery(
             soTimeout = 300
             bind(InetSocketAddress(LanProtocol.DISCOVERY_PORT))
         }
+        // 先绑定物理网络再算广播目标：避免受限/子网广播被默认路由送进 VPN 的 tun0 触发隧道内转发环路。
+        physicalBindOk = runCatching { bindSocketToLan(socket) }.getOrDefault(false)
         targets = computeTargets()
         beaconBytes = LanProtocol.envelope(
             LanProtocol.Type.BEACON,
@@ -54,14 +64,28 @@ class LanDiscovery(
         thread = Thread({ serve() }, "hongguotv-lan-discovery").apply { isDaemon = true; start() }
     }
 
-    /** 覆盖所有本机局域网网卡的子网广播 + 受限广播，避免多网卡（Wi-Fi / 网线）选错网段。 */
-    private fun computeTargets(): List<InetAddress> = linkedSetOf<InetAddress>().apply {
-        LanProtocol.localLanAddresses().forEach { addr ->
-            LanProtocol.subnetBroadcast(addr)?.let { add(it) }
+    /** 只向已绑定的物理局域网网段发广播；物理网卡绑定失败或纯蜂窝/VPN 时不发受限广播。 */
+    private fun computeTargets(): List<InetAddress> {
+        if (!physicalBindOk) {
+            return if (allowLoopback) listOf(InetAddress.getByName("127.0.0.1")) else emptyList()
         }
-        add(InetAddress.getByName("255.255.255.255"))
-        if (allowLoopback) add(InetAddress.getByName("127.0.0.1"))
-    }.toList()
+        return computeBroadcastTargets(lanAddressesProvider(), allowLoopback)
+    }
+
+    companion object {
+        /** 纯函数：由物理局域网 IPv4 列表计算子网广播 + 255.255.255.255，供单测直接验证边界。 */
+        internal fun computeBroadcastTargets(
+            lanAddrs: List<Inet4Address>,
+            allowLoopback: Boolean = false,
+        ): List<InetAddress> = linkedSetOf<InetAddress>().apply {
+            val usable = lanAddrs.filter { it.isSiteLocalAddress }
+            usable.forEach { addr ->
+                LanProtocol.subnetBroadcast(addr)?.let { add(it) }
+            }
+            if (usable.isNotEmpty()) add(InetAddress.getByName("255.255.255.255"))
+            if (allowLoopback) add(InetAddress.getByName("127.0.0.1"))
+        }.toList()
+    }
 
     fun devices(): List<LanProtocol.Device> {
         prune()

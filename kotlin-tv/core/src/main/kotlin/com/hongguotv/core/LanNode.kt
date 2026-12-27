@@ -53,6 +53,8 @@ class LanNode(
     private val trustedTokens: Map<String, String> = emptyMap(),
     /** 电视端首次配对成功时回调（deviceId → secret），由上层持久化。 */
     private val onPairBound: (String, String) -> Unit = { _, _ -> },
+    /** 手机主动连电视前把 TCP socket 绑定到物理 Wi-Fi 网络（绕开 VPN TUN）；抛异常则放弃本次连接。 */
+    private val connectSocketBinder: ((Socket, Inet4Address) -> Unit)? = null,
 ) : Closeable {
     private val stopped = AtomicBoolean(false)
     private val peers = ConcurrentHashMap<String, Session>()
@@ -165,9 +167,15 @@ class LanNode(
             // 建连前严格校验目标为站点本地 IPv4 字面量，绝不触发 DNS（防域名指向公网）。
             val target = LanProtocol.parseLanIpv4(device.address, allowLoopback) ?: return false
             val socket = Socket()
-            socket.tcpNoDelay = true
-            socket.soTimeout = LanProtocol.CONNECT_TIMEOUT_MS.toInt()
-            socket.connect(InetSocketAddress(target, device.tcpPort), LanProtocol.CONNECT_TIMEOUT_MS.toInt())
+            try {
+                socket.tcpNoDelay = true
+                socket.soTimeout = LanProtocol.CONNECT_TIMEOUT_MS.toInt()
+                connectSocketBinder?.invoke(socket, target)
+                socket.connect(InetSocketAddress(target, device.tcpPort), LanProtocol.CONNECT_TIMEOUT_MS.toInt())
+            } catch (e: Exception) {
+                runCatching { socket.close() }
+                throw e
+            }
             if (!LanProtocol.isLanAddress(socket.inetAddress, allowLoopback)) {
                 socket.close()
                 return false
