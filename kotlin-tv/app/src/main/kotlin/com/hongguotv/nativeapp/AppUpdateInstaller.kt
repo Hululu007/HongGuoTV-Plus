@@ -3,12 +3,16 @@ package com.hongguotv.nativeapp
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.FileProvider
 import com.hongguotv.core.ApkBuildIdentity
 import com.hongguotv.core.AppUpdate
@@ -22,6 +26,11 @@ import java.io.IOException
  * 包名、版本号、最低系统版本、SHA-256 与签名证书任一不符都直接拒绝。
  */
 internal object AppUpdateInstaller {
+    private const val TAG = "AppUpdateInstaller"
+    private const val APK_MIME = "application/vnd.android.package-archive"
+    private const val ACTION_INSTALL_PACKAGE = "android.intent.action.INSTALL_PACKAGE"
+    private const val PUBLIC_SUBDIR = "红果TV"
+    private const val PUBLIC_APK_NAME = "HongGuoTV-update.apk"
 
     @Suppress("DEPRECATION")
     fun validate(context: Context, apk: File, update: AppUpdate) {
@@ -73,6 +82,7 @@ internal object AppUpdateInstaller {
      *
      * @return true 表示已经拉起系统安装器；false 表示先跳到了「允许安装未知应用」页面。
      */
+    @Suppress("DEPRECATION")
     fun installApk(activity: Activity, apk: File): Boolean {
         if (!apk.isFile) throw IOException("安装包不存在，请重新传输")
         // canRequestPackageInstalls() 是 API 26 才有的「安装未知应用」权限检查；
@@ -90,20 +100,153 @@ internal object AppUpdateInstaller {
                 return false
             }
         }
-        val installIntent = runCatching {
-            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)
-            // Android 14–16 对安装器 Intent 的路由更严格：ACTION_VIEW + 只读 URI + ClipData。
-            Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, "application/vnd.android.package-archive")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .apply { clipData = ClipData.newRawUri("红果TV 安装包", uri) }
-        }.getOrNull() ?: throw IOException("安装包无法读取，请重新传输后再试")
 
-        // 探测 + 启动都兜住，任何失败都转成人话，不把系统英文异常抛给界面。
-        val ok = installIntent.resolveActivity(activity.packageManager) != null &&
-            runCatching { activity.startActivity(installIntent) }.isSuccess
-        if (!ok) throw IOException("这台设备没有可用的安装程序，请在系统设置中允许本应用安装未知应用后重试")
-        return true
+        val failures = mutableListOf<String>()
+
+        // 第一组：FileProvider content://（适配 Android 7+，覆盖私有 cache 目录）。
+        // 注意：不能在 App 进程里给私有 cache 直接发 file://——API 24+ 必抛 FileUriExposedException，
+        // 且系统安装器跨 UID 读不到 /data/data/<pkg>/cache。ADB shell 里能发 file:// 是 shell UID 特殊。
+        val fpUri = runCatching {
+            FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)
+        }.onFailure { Log.w(TAG, "FileProvider uri failed: ${it.message}") }.getOrNull()
+            ?: throw IOException("安装包无法读取（路径未纳入安装映射），请重新传输后再试")
+
+        val candidates = mutableListOf<Pair<String, Intent>>().apply {
+            addAll(installerIntentsFor(fpUri))
+            // Android 6 及以下没有 FileUriExposed 限制，file:// 作为额外兜底（仅限公共存储可读路径）。
+            if (Build.VERSION.SDK_INT < 24 && isUnderPublicStorage(apk)) {
+                add("VIEW(file)" to newApkIntent(Intent.ACTION_VIEW, Uri.fromFile(apk), withClip = false))
+            }
+        }
+        if (tryLaunchCandidates(activity, candidates, failures)) return true
+
+        // 第二组兜底：部分 TV 定制安装器只认公共存储（Download 目录）下的外部存储 URI，
+        // 对 App 私有 FileProvider authority 直接过滤。把包复制一份到公共 Download/红果TV/ 再试。
+        val publicUri = runCatching { stageApkToPublicDownloads(activity, apk) }
+            .onFailure { Log.w(TAG, "stage public apk failed: ${it.message}") }
+            .getOrNull()
+        if (publicUri != null) {
+            val publicCandidates = installerIntentsFor(publicUri).toMutableList()
+            if (Build.VERSION.SDK_INT < 24) {
+                publicApkFile(activity)?.let {
+                    publicCandidates += "VIEW(public-file)" to newApkIntent(Intent.ACTION_VIEW, Uri.fromFile(it), withClip = false)
+                }
+            }
+            if (tryLaunchCandidates(activity, publicCandidates, failures)) return true
+        }
+
+        val hasSecurity = failures.any { it.contains("SecurityException") }
+        Log.w(TAG, "all installer candidates failed: ${failures.joinToString(" | ")}")
+        throw if (hasSecurity) {
+            IOException("系统拦截了安装，请在系统设置中允许本应用安装未知应用后重试（${failures.first()}）")
+        } else {
+            IOException("系统安装器未能启动（${failures.firstOrNull().orEmpty()}），可在文件管理中找到安装包手动打开")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun tryLaunchCandidates(
+        activity: Activity,
+        candidates: List<Pair<String, Intent>>,
+        failures: MutableList<String>,
+    ): Boolean {
+        val pm = activity.packageManager
+        for ((label, intent) in candidates) {
+            // 显式向候选安装器包名授予 content URI 读权限：部分 TV ROM 经过中转 Activity 拉起安装器时
+            // 不会把 FLAG_GRANT_READ_URI_PERMISSION / ClipData 继续往下传，导致安装器打不开流。
+            val uri = intent.data
+            if (uri != null && uri.scheme == "content") {
+                val pkgs = linkedSetOf<String>()
+                runCatching { pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY) }
+                    .getOrNull()?.forEach { info -> info.activityInfo?.packageName?.let(pkgs::add) }
+                runCatching { pm.resolveActivity(intent, 0) }
+                    .getOrNull()?.activityInfo?.packageName?.let(pkgs::add)
+                pkgs.filter { it != activity.packageName }.forEach { pkg ->
+                    runCatching { activity.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                }
+            }
+            // 不用 resolveActivity 做前置拦截（很多 TV 安装器 filter 特殊会误判 null），直接 try startActivity。
+            val result = runCatching { activity.startActivity(intent) }
+            if (result.isSuccess) {
+                Log.i(TAG, "installer launched via $label")
+                return true
+            }
+            val e = result.exceptionOrNull()
+            val reason = "$label:${e?.javaClass?.simpleName ?: "Unknown"}"
+            failures += reason
+            Log.w(TAG, "launch $label failed: ${e?.javaClass?.simpleName}: ${e?.message}")
+        }
+        return false
+    }
+
+    private fun newApkIntent(action: String, uri: Uri, withClip: Boolean): Intent =
+        Intent(action)
+            .setDataAndType(uri, APK_MIME)
+            .addCategory(Intent.CATEGORY_DEFAULT)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .apply { if (withClip) clipData = ClipData.newRawUri("红果TV 安装包", uri) }
+
+    private fun installerIntentsFor(uri: Uri): List<Pair<String, Intent>> = listOf(
+        "VIEW(content)" to newApkIntent(Intent.ACTION_VIEW, uri, withClip = true),
+        "INSTALL_PACKAGE(content)" to newApkIntent(ACTION_INSTALL_PACKAGE, uri, withClip = true),
+        // 个别安装器只读 intent.data、被 ClipData 干扰时，用不带 ClipData 的同 URI 再试一次。
+        "VIEW-noClip(content)" to newApkIntent(Intent.ACTION_VIEW, uri, withClip = false),
+    )
+
+    private fun isUnderPublicStorage(apk: File): Boolean {
+        val p = apk.absolutePath
+        return p.startsWith("/sdcard/") || p.startsWith("/storage/emulated/") || p.startsWith("/mnt/sdcard/")
+    }
+
+    private fun publicApkFile(activity: Activity): File? = runCatching {
+        File(publicDownloadDir(activity), PUBLIC_APK_NAME)
+    }.getOrNull()
+
+    private fun publicDownloadDir(activity: Activity): File =
+        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), PUBLIC_SUBDIR)
+
+    /** 把私有 cache 里的 APK 复制到公共 Download/红果TV/ 并返回外部存储 content:// URI（或 API<29 file 路径）。 */
+    private fun stageApkToPublicDownloads(activity: Activity, apk: File): Uri? {
+        val resolver = activity.contentResolver
+        val displayName = PUBLIC_APK_NAME
+        if (Build.VERSION.SDK_INT >= 29) {
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR"
+            // 同名旧副本先清掉，避免每次安装失败兜底都在 Download 里留一个 30MB+ 新文件。
+            runCatching {
+                resolver.delete(
+                    collection,
+                    "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
+                    arrayOf(displayName, "$relativePath/"),
+                )
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                put(MediaStore.Downloads.MIME_TYPE, APK_MIME)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+            }
+            val uri = resolver.insert(collection, values) ?: return null
+            val copied = runCatching {
+                resolver.openOutputStream(uri)?.use { out ->
+                    apk.inputStream().use { it.copyTo(out) }
+                } ?: throw IOException("公共目录写入失败")
+                true
+            }.getOrDefault(false)
+            if (!copied) {
+                runCatching { resolver.delete(uri, null, null) }
+                return null
+            }
+            return uri
+        }
+        // API 24–28：写公共 Download 目录（安装器为 system UID 可直接读公共存储），走 ExternalStorage 文档 URI。
+        val dir = publicDownloadDir(activity)
+        if (!dir.exists() && !dir.mkdirs()) return null
+        val target = File(dir, displayName)
+        apk.inputStream().use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+        if (!target.isFile || target.length() != apk.length()) return null
+        val docId = "primary:${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/$displayName"
+        val encoded = java.net.URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
+        return Uri.parse("content://com.android.externalstorage.documents/document/$encoded")
     }
 
     /** 应用是否已获得「安装未知应用」权限（API 26 以下天然具备）。 */
