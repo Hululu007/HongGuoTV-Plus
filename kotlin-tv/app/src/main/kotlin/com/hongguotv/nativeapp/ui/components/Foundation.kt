@@ -631,7 +631,9 @@ fun BoxScope.PlayerBufferingIndicator(buffering: Boolean, error: String?, label:
             showHint = false
         }
     }
-    if (showHint) {
+    // 同步校验 buffering：buffering 刚变 false 的那一帧 LaunchedEffect 尚未执行 showHint=false，
+    // 若只看 showHint 会先按旧值画一帧提示再消失（一闪而过的残影）。
+    if (showHint && buffering && error == null) {
         Column(
             Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally,

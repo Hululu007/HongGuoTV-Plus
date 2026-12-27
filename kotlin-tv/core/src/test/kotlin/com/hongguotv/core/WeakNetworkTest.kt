@@ -159,6 +159,17 @@ class WeakNetworkTest {
         assertEquals(540, d.onTick(3_000L, 2_000_000L, false))
     }
 
+    @Test fun `集内自动升档与接近缓冲完成时不触发重建`() {
+        assertEquals(false, WeakNetworkPolicy.shouldRebuildForCapChange(360, 480, 40))
+        assertEquals(false, WeakNetworkPolicy.shouldRebuildForCapChange(360, 540, 40))
+        assertEquals(false, WeakNetworkPolicy.shouldRebuildForCapChange(360, WeakNetworkPolicy.CAP_NONE, 40))
+        assertEquals(true, WeakNetworkPolicy.shouldRebuildForCapChange(540, 360, 40))
+        assertEquals(true, WeakNetworkPolicy.shouldRebuildForCapChange(WeakNetworkPolicy.CAP_NONE, 360, 0))
+        assertEquals(false, WeakNetworkPolicy.shouldRebuildForCapChange(540, 360, 95))
+        assertEquals(false, WeakNetworkPolicy.shouldRebuildForCapChange(540, 360, 100))
+        assertEquals(false, WeakNetworkPolicy.shouldRebuildForCapChange(360, 360, 20))
+    }
+
     @Test fun `isLooserCap 区分升档与降档方向`() {
         assertEquals(true, WeakNetworkPolicy.isLooserCap(540, 480))
         assertEquals(true, WeakNetworkPolicy.isLooserCap(0, 720))

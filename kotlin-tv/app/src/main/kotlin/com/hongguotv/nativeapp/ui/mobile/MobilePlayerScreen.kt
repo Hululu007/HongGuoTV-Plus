@@ -890,10 +890,11 @@ fun MobilePlayerScreen(
 
 
         // ── 缓冲指示（TV / 手机共用）───────────────────────────────────────
-        // 第二层首帧前由页面中央的暗色应用图标占位；出画后再出现真正的缓冲提示，
-        // 避免切集时叠一层「正在切换第 X 集」和脉冲点。
+        // 已出画后的普通缓冲按原逻辑提示；切集/换清晰度重建期间 firstFrameReady 会被 prepare 归零，
+        // 改由 switchOverlayActive 放行切换文案提示（组件内 350ms 延迟保证秒切不闪字），
+        // 页内暗色图标占位在 switchOverlayActive 期间让位，避免两层脉冲点叠在一起。
         PlayerBufferingIndicator(
-            buffering = session.buffering && session.firstFrameReady,
+            buffering = (session.buffering && session.firstFrameReady) || session.switchOverlayActive,
             error = session.error,
             label = session.loadingLabel,
         )
@@ -1539,10 +1540,12 @@ private fun MobileEpisodeVideoPage(session: PlayerSession, page: Int) {
     // 暗淡的应用图标等待首帧；首帧真正渲染后立即撤掉（保留上一帧的页面不会闪图标）。
     val boundPlayer = session.pagePlayers[page]
     val hasFrame = session.pageHasFrame(page)
+    // 当前页正在走带文案的切集/换档重建提示时，页内图标占位让位给外层居中提示，不画两层。
+    val switchOverlay = page == session.index && session.switchOverlayActive
     // 首帧迟迟不出（弱网/切集等待）：超过阈值后给一条文字提示，避免一直只有一枚暗色图标像卡死。
     var slowFirstFrameHint by remember(page, boundPlayer) { mutableStateOf(false) }
-    LaunchedEffect(hasFrame, boundPlayer) {
-        if (hasFrame) {
+    LaunchedEffect(hasFrame, boundPlayer, switchOverlay) {
+        if (hasFrame || switchOverlay) {
             slowFirstFrameHint = false
             return@LaunchedEffect
         }
@@ -1567,7 +1570,7 @@ private fun MobileEpisodeVideoPage(session: PlayerSession, page: Int) {
             },
             modifier = Modifier.fillMaxSize(),
         )
-        if (!hasFrame) {
+        if (!hasFrame && !switchOverlay) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Image(
                     painter = painterResource(R.drawable.ic_launcher_capsule),

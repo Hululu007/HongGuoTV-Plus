@@ -64,6 +64,19 @@ object WeakNetworkPolicy {
     /** newCap 是否比 currentCap 更宽松（升清晰度 / 解除限制）。 */
     fun isLooserCap(newCap: Int, currentCap: Int): Boolean =
         (TIER_WEIGHT[newCap] ?: 4) > (TIER_WEIGHT[currentCap] ?: 4)
+
+    /**
+     * 集内是否值得为了弱网档位变化「清空当前流并按原进度重建」：
+     * - 升档/放宽（如 360→540/720/不限）：一律不在集内重建。短剧集普遍只有 40~90s，
+     *   重建要重新解析 + 清缓冲 + 拉新流（实测 4~13s 黑屏），新上限留给下一集起播直接使用即可；
+     * - 已缓冲接近完成（>=95%）：剩余部分本地缓存就够播完，降档重下纯属打断；
+     * - 其余（向更严档位降档且未缓冲完）才允许集内重建。
+     */
+    fun shouldRebuildForCapChange(currentCap: Int, targetCap: Int, bufferedPercent: Int): Boolean {
+        if (targetCap == currentCap) return false
+        if (isLooserCap(targetCap, currentCap)) return false
+        return bufferedPercent < 95
+    }
 }
 
 /**

@@ -368,7 +368,17 @@ class PlayerSession(
     }
 
     private fun isSwitchLoadingLabel(label: String): Boolean =
-        label.startsWith("正在切换第") || label.startsWith("正在解析第")
+        label.startsWith("正在切换第") || label.startsWith("正在解析第") ||
+            label.startsWith("正在切换清晰度") || label.startsWith("正在切换到 ") ||
+            label.startsWith("当前网络较慢，正在切换") || label.startsWith("网络恢复中，正在切换")
+
+    /**
+     * 是否正处于「带切换文案、尚未出首帧」的切集/换清晰度重建中。
+     * prepare 会把 firstFrameReady 置 false，手机端若只按 firstFrameReady 放行缓冲提示，
+     * 会把整段换档黑屏期挡在提示之外；用这个标志给居中提示放行，同时让页内占位图标让位防叠字。
+     */
+    val switchOverlayActive: Boolean
+        get() = !firstFrameReady && error == null && isSwitchLoadingLabel(loadingLabel)
 
     /**
      * 「正在切换第 N 集」只属于切集过程本身：首帧出画 / READY / 用户拉进度之后必须清掉，
@@ -1011,9 +1021,8 @@ class PlayerSession(
     private var weakNetMisjudgeAtMs = 0L
     /** 换档后暂停邻集新预载的截止时刻（elapsedRealtime），让主路独享带宽完成验证。 */
     private var auxPreloadPausedUntilMs = 0L
-    /** 降档后主动测速：没有自然下载样本时由它来抢带宽证据。 */
-    private var weakNetProbeJob: Job? = null
-    private var weakNetLastProbeAtMs = 0L
+    /** 最近一次主路出画后发生重缓冲的时刻（elapsedRealtime），用于短期收缩预热点数。 */
+    private var weakNetLastMainBufferAtMs = 0L
     private var weakNetBufferStartAtMs = 0L
     private var weakNetBufferWindowAtMs = 0L
     private var weakNetBufferEvents = 0
@@ -1199,8 +1208,13 @@ class PlayerSession(
                 Player.STATE_BUFFERING -> {
                     buffering = true
                     // 已出首帧后的再次缓冲才计入弱网重缓冲统计（切集/冷起播本身不算）。
-                    if (firstFrameReady && owner.playWhenReady && weakNetBufferStartAtMs == 0L) {
-                        weakNetBufferStartAtMs = SystemClock.elapsedRealtime()
+                    if (firstFrameReady && owner.playWhenReady) {
+                        if (weakNetBufferStartAtMs == 0L) {
+                            weakNetBufferStartAtMs = SystemClock.elapsedRealtime()
+                        }
+                        weakNetLastMainBufferAtMs = SystemClock.elapsedRealtime()
+                        // 主路一卡缓冲，立刻停掉未出帧邻槽的在途下载并暂停新预载，让全部带宽回补主画面。
+                        if (auxPreloadEnabled) yieldAuxBandwidthForMainBuffer()
                     }
                     // 已经出过首帧后的再次缓冲（典型是拉进度 seek）：绝不能沿用「正在切换第 N 集」。
                     if (firstFrameReady) clearSwitchLoadingLabel()
@@ -1513,6 +1527,7 @@ class PlayerSession(
             firstFrameSettleAt = 0L
             lastVideoFrameAtMs = SystemClock.elapsedRealtime()
             firstFrameReady = true
+            clearSwitchLoadingLabel()
             if (!firstFrameEverRendered) {
                 firstFrameEverRendered = true
                 // 第一层首帧已出画：放行被闸门挂起的后台 JS（详情/弹幕/账号/剧内预热）。
@@ -2547,7 +2562,9 @@ class PlayerSession(
             // 离页暂停后异步 attach 不自动起播：否则会顶掉切 tab 时的暂停，后台偷偷播放。
             exo.playWhenReady = allowAutoPlay()
             exo.setPlaybackSpeed(speed)
-            loadingLabel = ""
+            // 这里不清 loadingLabel：attach 后往往还要重新缓冲数秒才真正出画，
+            // 换档/切集提示保留到首帧渲染或 STATE_READY 由 clearSwitchLoadingLabel() 撤掉，
+            // 避免「提示只闪一下、剩下十秒黑屏干等」。
             // 普通取流 attach 完成：第二层当前页重新绑回主播放器（预渲染未命中路径的页面恢复）。
             // 与 MyDouyin 在 session 解析完成后立刻 prefetchNext 一致：主路一挂上 MediaSource
             // 就马上启动邻集预渲染与更远集预解析，不等主路 READY。
@@ -2691,6 +2708,10 @@ class PlayerSession(
      */
     private fun auxSlotLimit(): Int {
         if (!isTvDevice()) {
+            // 弱网/带宽紧张或刚发生过重缓冲：只预热最近 1 集（+1），绝不同时开 5 路 1080P 抢主路带宽。
+            val recentBuffer = weakNetLastMainBufferAtMs > 0L &&
+                SystemClock.elapsedRealtime() - weakNetLastMainBufferAtMs < AUX_SHRINK_WINDOW_AFTER_STALL_MS
+            if (weakNetQualityCap > WeakNetworkPolicy.CAP_NONE || recentBuffer || constrainedNetwork()) return 1
             // 低内存设备：第二层并行路数减半（而非一刀切关闭），缓解多实例解码器与内存压力。
             return if (lowRamDevice()) (AUX_SLOT_COUNT + 1) / 2 else AUX_SLOT_COUNT
         }
@@ -2804,6 +2825,24 @@ class PlayerSession(
         pruneAuxPrepared(center)
         scheduleAuxLookahead(center)
         refreshPagePlayers()
+    }
+
+    /**
+     * 主路重缓冲时给主画面让带宽：取消所有「还没出首帧」的在途邻槽下载（close 会取消 OkHttp 在途 Range），
+     * 并把新预载暂停窗口顺延到主路恢复并稳定之后；已出首帧的冻结槽不占网络，保留用于秒切。
+     */
+    private fun yieldAuxBandwidthForMainBuffer() {
+        val now = SystemClock.elapsedRealtime()
+        val resumeAt = now + AUX_PAUSE_ON_MAIN_STALL_MS
+        if (resumeAt > auxPreloadPausedUntilMs) auxPreloadPausedUntilMs = resumeAt
+        var removed = false
+        for (slot in auxSlots.toList()) {
+            if (renderedFirstFrame[slot.exo] != true) {
+                clearAuxSlot(slot)
+                removed = true
+            }
+        }
+        if (removed) refreshPagePlayers()
     }
 
     /** Pager 手势阶段的提前预热提示：方向改变只调整窗口优先级，不清空在途首帧槽。 */
@@ -3061,14 +3100,11 @@ class PlayerSession(
         weakNetRawBps = 0L
         weakNetSampleWallMs = 0L
         weakNetConsumedSampleAtMs = 0L
-        weakNetLastProbeAtMs = 0L
         weakNetDetector.resetRecovery()
     }
 
     /** 弱网运行态复位：清重缓冲窗口与在途探测，不清已有档位/网络估计。 */
     private fun resetWeakNetworkRuntime() {
-        weakNetProbeJob?.cancel()
-        weakNetProbeJob = null
         weakNetMisjudgeCount = 0
         weakNetDowngradeBps = 0L
         weakNetFullQualityBitrate = 0L
@@ -3202,17 +3238,7 @@ class PlayerSession(
             now, bps, stalled,
             freshSample = freshEvidence || (!stalled && sampleFresh),
         )
-        // 已降档但没有自然下载样本时，主动发一次小请求测速，别让恢复干等稳定窗口。
-        if (weakNetQualityCap > WeakNetworkPolicy.CAP_NONE && !sampleFresh && steadyPlay) {
-            requestWeakNetworkProbe(now)
-        }
         if (cap == weakNetQualityCap) return
-        if (WeakNetworkPolicy.isLooserCap(cap, weakNetQualityCap) &&
-            now - weakNetLastApplyAtMs < WEAK_NET_UPGRADE_COOLDOWN_MS
-        ) {
-            // 升档需要更长的观察期（20s），避免刚换到低档还没验证稳定就切回高档。
-            return
-        }
         if (!ready) {
             // 当前这一路流还没完成过一次 STATE_READY（正在首次加载或换档重建中）：
             // 绝不中途打断重来，等它出画后再按当时的网络证据决定档位。
@@ -3227,24 +3253,19 @@ class PlayerSession(
                 "misjudgeCount" to weakNetMisjudgeCount,
             ))
         }
-        applyWeakNetCap(cap, bps)
-    }
-
-    /** 主动带宽探测：拿不到自然下载样本时，每 [WEAK_NET_PROBE_INTERVAL_MS] 发一次小 Range 请求。 */
-    private fun requestWeakNetworkProbe(now: Long) {
-        if (weakNetProbeJob?.isActive == true) return
-        if (now - weakNetLastProbeAtMs < WEAK_NET_PROBE_INTERVAL_MS) return
-        val video = remote ?: return
-        weakNetLastProbeAtMs = now
-        weakNetProbeJob = scope.launch(Dispatchers.IO) {
-            val bps = runCatching { video.probeBandwidth(WEAK_NET_PROBE_BYTES) }.getOrDefault(0L)
-            if (released) return@launch
-            if (bps > 0L) {
-                PlaybackDiagnostics.event("WEAK_NET_PROBE", "bandwidth probe", mapOf(
-                    "bps" to bps, "cap" to weakNetQualityCap, "episodeIndex" to index,
-                ))
-            }
+        val bufferedPct = runCatching { exo.bufferedPercentage }.getOrDefault(0)
+        if (!WeakNetworkPolicy.shouldRebuildForCapChange(weakNetQualityCap, cap, bufferedPct)) {
+            // 升档/放宽或已接近缓冲完：不在集内清空当前流重建（短剧集一次重建黑屏 4~13s）。
+            // 只把新上限同步给下一集起播使用；检测器内部 currentCap 与外部对齐，不会每跳重复触发。
+            val fromCap = weakNetQualityCap
+            weakNetQualityCap = cap
+            PlaybackDiagnostics.event("WEAK_NET_CAP_DEFER", "skip mid-episode rebuild, apply cap next episode", mapOf(
+                "fromCap" to fromCap, "cap" to cap, "bufferedPercent" to bufferedPct,
+                "bandwidthBps" to bps, "episodeIndex" to index, "positionMs" to position,
+            ))
+            return
         }
+        applyWeakNetCap(cap, bps)
     }
 
     /** 应用弱网档位上限：记录诊断、在档位变化时按原进度重建当前集。 */
@@ -3267,15 +3288,18 @@ class PlayerSession(
         if (before == after) return
         val resumeAt = (runCatching { player?.currentPosition }.getOrNull() ?: position).coerceAtLeast(0L)
         position = resumeAt
-        pendingPrepareLabel = if (cap > 0) {
-            "当前网络较慢，已自动切换到 ${PlaybackQuality.label(after)}"
+        // 文案按真实升/降方向写，且不写死档位数字：取流层对低档请求可能回退到更高一档（如请求 540 返回 720P）。
+        pendingPrepareLabel = if (WeakNetworkPolicy.isLooserCap(cap, prevCap)) {
+            "网络恢复中，正在切换更高清画质…"
         } else {
-            "网络已恢复，正在切换清晰度"
+            "当前网络较慢，正在切换更流畅画质…"
         }
-        // 不再 resetAuxForNavigate()：作废 5 路已出首帧的冻结槽会让它们同时重新下载，
-        // 与主路抢带宽并紧接着触发下一次降档（自激循环）。这里只暂停新预载 4s，
-        // 让主路独享干净带宽完成验证；未挂槽的预解析缓存与队列作废，避免切下一集命中旧高码率流。
+        // 降档重建前彻底停掉旧高清邻槽（含已出帧但画质高于新上限的冻结槽与仍在下 1080P 的在途槽），
+        // 防止旧槽后台继续拉高清首块与主路新流抢带宽，或切下一集时晋升旧高清流绕过新上限。
+        // 同时把新预载暂停 15s，主路出画并稳定后由心跳再补 1 路受限档位邻槽。
         auxPreloadPausedUntilMs = SystemClock.elapsedRealtime() + AUX_PAUSE_AFTER_QUALITY_CHANGE_MS
+        clearAllAuxSlots()
+        refreshPagePlayers()
         clearAuxPreparedCache()
         clearSharePool()
         discardQueue()
@@ -3305,20 +3329,25 @@ class PlayerSession(
      * 把邻集 512KB 首块挤到 10~20s（16:12 日志里 34 集首块被拖到 19.5s）。
      * 等待 [AUX_STEADY_BUFFER_DELAY_MS] 后仍停在同集才切，期间用 4s/8s 轻缓冲保证不断流。
      */
-    private fun scheduleSteadyBuffer(exo: ExoPlayer, targetIndex: Int) {
+    private fun scheduleSteadyBuffer(exo: ExoPlayer, targetIndex: Int, attempt: Int = 0) {
         pendingSteadyBuffer?.let { mainHandler.removeCallbacks(it) }
         pendingSteadyBuffer = null
         if (released) return
         val task = Runnable {
             pendingSteadyBuffer = null
-            if (released || player !== exo || index != targetIndex) return@Runnable
+            // 只按播放器实例归属判断（不按 index 判断，避免晋升/切剧时 index 尚未刷新导致任务被误丢）。
+            if (released || player !== exo) return@Runnable
             val state = runCatching { exo.playbackState }.getOrDefault(Player.STATE_IDLE)
             if (state == Player.STATE_READY || runCatching { exo.isPlaying }.getOrDefault(false)) {
                 runCatching { loadControl.endFastStart() }
+            } else if (attempt < 15) {
+                // 4s 到点时若正卡在 BUFFERING，旧实现直接放弃且不再重试，主路会整集停在 4s/8s lite 档。
+                // 改为每 2s 重试（最多 15 次），恢复 READY 后立即切回 15s/30s 稳态缓冲。
+                scheduleSteadyBuffer(exo, targetIndex, attempt + 1)
             }
         }
         pendingSteadyBuffer = task
-        mainHandler.postDelayed(task, AUX_STEADY_BUFFER_DELAY_MS)
+        mainHandler.postDelayed(task, if (attempt == 0) AUX_STEADY_BUFFER_DELAY_MS else 2_000L)
     }
 
     /**
@@ -3336,7 +3365,7 @@ class PlayerSession(
         if (released || exo == null || remote == null) return
         val task = Runnable {
             pendingWidenAhead = null
-            if (released || player !== exo || index != targetIndex) return@Runnable
+            if (released || player !== exo) return@Runnable
             runCatching { remote.widen(preloadAheadBytes()) }
             runCatching { remote.resumeAhead() }
         }
@@ -3883,6 +3912,8 @@ class PlayerSession(
         position = runCatching { newExo.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
         firstFrameSettleAt = 0L
         firstFrameReady = renderedFirstFrame[newExo] == true
+        // 槽位本身已出过首帧、画面立即可见：不要先挂一句「正在切换第 N 集」盖住画面等下一次回调再清。
+        if (firstFrameReady) clearSwitchLoadingLabel()
         // 槽位在极小缓冲档；晋升主路后先切到首帧快速档，已出画时延迟片刻再切稳态大缓冲，
         // 避免刚起步就被稳态 2.5s 起播阈值判定成缓冲。
         loadControl.beginFirstFrame()
@@ -4063,6 +4094,8 @@ class PlayerSession(
         position = runCatching { newExo.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
         firstFrameSettleAt = 0L
         firstFrameReady = renderedFirstFrame[newExo] == true
+        // 槽位本身已出过首帧、画面立即可见：不要先挂一句「正在切换第 N 集」盖住画面等下一次回调再清。
+        if (firstFrameReady) clearSwitchLoadingLabel()
         val atEnd = runCatching {
             val d = newExo.duration
             newExo.playbackState == Player.STATE_ENDED || (d > 0L && newExo.currentPosition >= d - 500L)
@@ -5627,10 +5660,9 @@ class PlayerSession(
         decodeRetries = 0
         weakNetQualityCap = WeakNetworkPolicy.CAP_NONE
         weakNetDetector.reset()
-        weakNetLastProbeAtMs = 0L
         resetWeakNetworkRuntime()
         resetWeakNetworkSample()
-        pendingPrepareLabel = null
+        pendingPrepareLabel = "正在切换到 ${PlaybackQuality.label(value)}"
         clearAuxPreparedCache()
         prepare(index, position)
     }
@@ -5840,8 +5872,6 @@ class PlayerSession(
         previousJob = null
         auxLookaheadJob?.cancel()
         auxLookaheadJob = null
-        weakNetProbeJob?.cancel()
-        weakNetProbeJob = null
         watchJob?.cancel()
         watchJob = null
         // 取消会话协程：挂起中的解析/预取立即中断，abortRemoteOnCancel 会走账本关闭在途数据源。
@@ -6028,18 +6058,17 @@ class PlayerSession(
         const val WEAK_NET_SAMPLE_FRESH_MS = 15_000L
         /** 超过此值的测速样本按异常丢弃（同 [com.hongguotv.core.WeakNetworkDetector] 上限）。 */
         const val WEAK_NET_MAX_BANDWIDTH_BPS = 10_000_000_000L
-        /** 已降档且无自然下载样本时，主动测速的间隔与探测块大小（尾部 Range 小请求）。 */
-        const val WEAK_NET_PROBE_INTERVAL_MS = 8_000L
-        const val WEAK_NET_PROBE_BYTES = 256 * 1024
-        /** 降档确认延长到 3s（检测器默认），换档冷却 6s，避免邻集预载瞬时争抢引发连环重建。 */
-        const val WEAK_NET_APPLY_COOLDOWN_MS = 6_000L
-        /** 升档/解除限制冷却 20s：每次换档都要清空重建播放器，升档必须等更长的稳定验证，防止来回振荡。 */
-        const val WEAK_NET_UPGRADE_COOLDOWN_MS = 20_000L
+        /** 降档重建冷却 15s：集内只允许「向更严档降档」重建一次（升档已改为下一集生效），避免连续清空重来。 */
+        const val WEAK_NET_APPLY_COOLDOWN_MS = 15_000L
         /** 码率余量门控：实测带宽需低于当前视频码率的 1.8 倍才算弱网；误判频发时提高到 2.5 倍（更保守地降档）。 */
         const val WEAK_NET_BITRATE_MARGIN_NUM = 18L
         const val WEAK_NET_CAUTIOUS_MARGIN_NUM = 25L
-        /** 换档后暂停邻集新预载 4s，既防带宽雪崩，也让主路拿到干净带宽验证是否误判。 */
-        const val AUX_PAUSE_AFTER_QUALITY_CHANGE_MS = 4_000L
+        /** 换档后暂停新预载 15s：让主路独享带宽完成新流起播与缓冲，不再 4s 一到就重新抢网。 */
+        const val AUX_PAUSE_AFTER_QUALITY_CHANGE_MS = 15_000L
+        /** 主路重缓冲后暂停新预载的时长：优先把带宽留给主路回补缓冲。 */
+        const val AUX_PAUSE_ON_MAIN_STALL_MS = 12_000L
+        /** 主路最近一次重缓冲后维持「只预 1 集」的收缩窗口。 */
+        const val AUX_SHRINK_WINDOW_AFTER_STALL_MS = 20_000L
         /** 首帧后 5 路邻集错峰起跑，削掉同时下载造成的瞬时带宽尖峰。 */
         const val AUX_STAGGER_MS = 350L
         const val WEAK_NET_REBUFFER_MIN_MS = 700L

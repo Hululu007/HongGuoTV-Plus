@@ -105,7 +105,7 @@ class RemoteVideo(
     }
     fun stats(): Stats = synchronized(lock) { Stats(readerChunks,aheadChunks,hitChunks,missChunks,fetchedBytes) }
 
-    private fun range(start: Long,end: Long,maxAttempts: Int = 3, trackAsAhead: Boolean = false): Range {
+    private fun range(start: Long,end: Long,maxAttempts: Int = 3, trackAsAhead: Boolean = false, recordSample: Boolean = true): Range {
         if(closed) throw IOException("播放请求已取消")
         require(start>=0 && end>=start && end-start<8*1024*1024)
         val local = localFile
@@ -166,7 +166,7 @@ class RemoteVideo(
                     val n=(last-start+1).toInt(); val body=response.body ?: throw IOException("视频分段为空")
                     val bytes=body.source().readByteArray(n.toLong())
                     if(bytes.size!=n) throw java.io.EOFException("视频分段长度不完整：期望 ${n} 字节，实际 ${bytes.size} 字节")
-                    recordDownloadSample(bytes.size,System.nanoTime()-attemptStartedNs)
+                    if (recordSample) recordDownloadSample(bytes.size,System.nanoTime()-attemptStartedNs)
                     Range(bytes,full)
                 }
             } finally {
@@ -485,14 +485,12 @@ class RemoteVideo(
         val start = (size - want).coerceAtLeast(0L)
         return try {
             val t0 = System.nanoTime()
-            val res = range(start, size - 1, maxAttempts = 1, trackAsAhead = false)
+            // 尾部分段探针只是主动测速，不代表正片连续分段的吞吐，绝不能写入 lastDownloadBps 污染自然播放样本。
+            val res = range(start, size - 1, maxAttempts = 1, trackAsAhead = false, recordSample = false)
             val elapsed = System.nanoTime() - t0
             if (res.bytes.size < 32 * 1024 || elapsed < MIN_SAMPLE_ELAPSED_NS) return 0L
             val bps = (res.bytes.size.toLong() * 8_000_000_000L) / elapsed
             if (bps <= 0L || bps > MAX_SAMPLE_BANDWIDTH_BPS) return 0L
-            lastDownloadBps = bps
-            lastDownloadBytes = res.bytes.size
-            lastDownloadAtMs = System.currentTimeMillis()
             bps
         } catch (t: Throwable) {
             0L
