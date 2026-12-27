@@ -57,6 +57,13 @@ object WeakNetworkPolicy {
         }
         return if (cap < base) cap else baseQuality
     }
+
+    /** 档位由严到宽的顺序权重：360 < 480 < 540 < 720 < 0（不限制）。 */
+    private val TIER_WEIGHT = mapOf(360 to 0, 480 to 1, 540 to 2, 720 to 3, 0 to 4)
+
+    /** newCap 是否比 currentCap 更宽松（升清晰度 / 解除限制）。 */
+    fun isLooserCap(newCap: Int, currentCap: Int): Boolean =
+        (TIER_WEIGHT[newCap] ?: 4) > (TIER_WEIGHT[currentCap] ?: 4)
 }
 
 /**

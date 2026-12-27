@@ -159,6 +159,25 @@ class WeakNetworkTest {
         assertEquals(540, d.onTick(3_000L, 2_000_000L, false))
     }
 
+    @Test fun `isLooserCap 区分升档与降档方向`() {
+        assertEquals(true, WeakNetworkPolicy.isLooserCap(540, 480))
+        assertEquals(true, WeakNetworkPolicy.isLooserCap(0, 720))
+        assertEquals(false, WeakNetworkPolicy.isLooserCap(480, 540))
+        assertEquals(false, WeakNetworkPolicy.isLooserCap(360, 480))
+        assertEquals(false, WeakNetworkPolicy.isLooserCap(480, 480))
+    }
+
+    @Test fun `日志复现-2950kbps 真实样本在 480P 下只升一档到 540 而非直跳 1080P`() {
+        val d = WeakNetworkDetector(confirmMs = 1_000L)
+        // 1.2Mbps 实测带宽降档到 480P
+        assertEquals(0, d.onTick(0L, 1_200_000L, false))
+        assertEquals(480, d.onTick(1_000L, 1_200_000L, false))
+        // 真实 2.95Mbps 样本（日志 14:11:23 原值）：不伪造 5.6Mbps 时应只放宽到 540，而非直接解除到 1080P
+        assertEquals(540, d.onTick(21_000L, 2_950_192L, false, freshSample = true))
+        // 480/540 期间若处于缓冲（stalled=true），即使测到高带宽也不得升档
+        assertEquals(540, d.onTick(30_000L, 9_000_000L, true, freshSample = true))
+    }
+
     @Test fun `误判降档后充足带宽证据可一次解除限制`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L)
         assertEquals(0, d.onTick(0L, 2_000_000L, false))

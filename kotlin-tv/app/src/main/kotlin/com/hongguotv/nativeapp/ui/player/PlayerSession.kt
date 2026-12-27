@@ -1004,6 +1004,8 @@ class PlayerSession(
     private var weakNetLastApplyAtMs = 0L
     /** 最近一次自动降档时的带宽证据，用于「误判解除」诊断。 */
     private var weakNetDowngradeBps = 0L
+    /** 未降档时的原始高清码率参考：避免降到 480P 后拿 480P 低码率去证明「1080P 也够带宽」而立刻升回。 */
+    private var weakNetFullQualityBitrate = 0L
     /** 60s 内误判解除次数；达到 2 次后收紧降档门限，避免来回重建。 */
     private var weakNetMisjudgeCount = 0
     private var weakNetMisjudgeAtMs = 0L
@@ -3069,6 +3071,7 @@ class PlayerSession(
         weakNetProbeJob = null
         weakNetMisjudgeCount = 0
         weakNetDowngradeBps = 0L
+        weakNetFullQualityBitrate = 0L
         auxPreloadPausedUntilMs = 0L
         weakNetBufferStartAtMs = 0L
         weakNetBufferWindowAtMs = 0L
@@ -3157,6 +3160,10 @@ class PlayerSession(
             }
             return
         }
+        // 未降档期间持续记录原始高清码率，作为后续「带宽是否足够支撑高清档」的参照。
+        if (weakNetQualityCap == WeakNetworkPolicy.CAP_NONE && videoBitrate > 0) {
+            weakNetFullQualityBitrate = videoBitrate.toLong()
+        }
         val sampleFresh = weakNetSmoothedBps > 0L && weakNetSampleWallMs > 0L &&
             wallNow - weakNetSampleWallMs in 0..WEAK_NET_SAMPLE_FRESH_MS
         val slowFresh = slowFirstChunkAt > 0L && now - slowFirstChunkAt < AUX_SLOW_WINDOW_MS
@@ -3164,10 +3171,10 @@ class PlayerSession(
             runCatching { exo.isPlaying }.getOrDefault(false)
         var freshEvidence = false
         val bps = when {
+            // 用平滑带宽而非 max(smoothed, raw)：单次小分块爆发测得的尖峰不能当成持续带宽直接升档。
             sampleFresh -> {
-                freshEvidence = true
-                // 升档对证据更敏感：原始样本与平滑值取大，网络一恢复就能尽快升回。
-                maxOf(weakNetSmoothedBps, weakNetRawBps)
+                freshEvidence = steadyPlay
+                weakNetSmoothedBps
             }
             slowFresh -> WeakNetworkPolicy.SLOW_CHUNK_FALLBACK_BPS
             weakNetQualityCap > WeakNetworkPolicy.CAP_NONE -> {
@@ -3183,31 +3190,40 @@ class PlayerSession(
             else -> return // 未降档且无新鲜带宽证据：保持现状。
         }
         if (now - weakNetLastApplyAtMs < WEAK_NET_APPLY_COOLDOWN_MS) return
-        val stalled = weakNetworkStalled(now)
-        val bitrate = videoBitrate.toLong()
+        // 非稳定播放（仍在缓冲/加载）一律视为 stalled 传给检测器：
+        // 检测器内部约定 stalled=true 时绝不升档，只按真实带宽评估是否继续降档。
+        val stalled = !steadyPlay || weakNetworkStalled(now)
+        val referenceBitrate = if (weakNetFullQualityBitrate > 0L) weakNetFullQualityBitrate else videoBitrate.toLong()
         val marginNum = if (weakNetMisjudgeCount >= 2) WEAK_NET_CAUTIOUS_MARGIN_NUM else WEAK_NET_BITRATE_MARGIN_NUM
-        // 码率余量门控：带宽足以流畅播放当前清晰度时不应按固定阈值降档。
-        // 短剧 720P 码率仅 ~0.64Mbps，邻集预载争抢把带宽压到 3~4Mbps 属误判，
-        // 此时把高于最高阈值的证据送给检测器，清掉待确认降档并解除已达成的误降档。
-        val bandwidthEnough = bitrate > 0L && bps > 0L && bps >= bitrate * marginNum / 10L
-        val effectiveBps = if (bandwidthEnough && !stalled) {
-            WeakNetworkPolicy.BANDWIDTH_720_BPS * 14L / 10L
-        } else bps
+        // 码率余量仅作诊断参考（参照未降档前的高清码率，而非已降低档后的低码率）：
+        // 不再把有效带宽伪造成固定 5.6Mbps 喂给检测器——那会把 480P 一步直放到 1080P 不限档，引发「降档→误判升回→再卡→再降」死循环。
+        val bandwidthEnough = referenceBitrate > 0L && bps > 0L && bps >= referenceBitrate * marginNum / 10L
         val cap = weakNetDetector.onTick(
-            now, effectiveBps, stalled,
-            freshSample = freshEvidence || (bandwidthEnough && !stalled),
+            now, bps, stalled,
+            freshSample = freshEvidence || (!stalled && sampleFresh),
         )
         // 已降档但没有自然下载样本时，主动发一次小请求测速，别让恢复干等稳定窗口。
         if (weakNetQualityCap > WeakNetworkPolicy.CAP_NONE && !sampleFresh && steadyPlay) {
             requestWeakNetworkProbe(now)
         }
         if (cap == weakNetQualityCap) return
+        if (WeakNetworkPolicy.isLooserCap(cap, weakNetQualityCap) &&
+            now - weakNetLastApplyAtMs < WEAK_NET_UPGRADE_COOLDOWN_MS
+        ) {
+            // 升档需要更长的观察期（20s），避免刚换到低档还没验证稳定就切回高档。
+            return
+        }
+        if (!ready) {
+            // 当前这一路流还没完成过一次 STATE_READY（正在首次加载或换档重建中）：
+            // 绝不中途打断重来，等它出画后再按当时的网络证据决定档位。
+            return
+        }
         if (bandwidthEnough && !stalled && freshEvidence && weakNetQualityCap > WeakNetworkPolicy.CAP_NONE) {
             weakNetMisjudgeCount = if (now - weakNetMisjudgeAtMs < 60_000L) weakNetMisjudgeCount + 1 else 1
             weakNetMisjudgeAtMs = now
-            PlaybackDiagnostics.event("WEAK_NET_MISJUDGE", "bandwidth enough for video bitrate, release cap", mapOf(
+            PlaybackDiagnostics.event("WEAK_NET_MISJUDGE", "bandwidth enough for full-quality reference", mapOf(
                 "fromCap" to weakNetQualityCap, "downgradeBps" to weakNetDowngradeBps,
-                "bandwidthBps" to bps, "videoBitrate" to bitrate,
+                "bandwidthBps" to bps, "referenceBitrate" to referenceBitrate,
                 "misjudgeCount" to weakNetMisjudgeCount,
             ))
         }
@@ -6017,6 +6033,8 @@ class PlayerSession(
         const val WEAK_NET_PROBE_BYTES = 256 * 1024
         /** 降档确认延长到 3s（检测器默认），换档冷却 6s，避免邻集预载瞬时争抢引发连环重建。 */
         const val WEAK_NET_APPLY_COOLDOWN_MS = 6_000L
+        /** 升档/解除限制冷却 20s：每次换档都要清空重建播放器，升档必须等更长的稳定验证，防止来回振荡。 */
+        const val WEAK_NET_UPGRADE_COOLDOWN_MS = 20_000L
         /** 码率余量门控：实测带宽需低于当前视频码率的 1.8 倍才算弱网；误判频发时提高到 2.5 倍（更保守地降档）。 */
         const val WEAK_NET_BITRATE_MARGIN_NUM = 18L
         const val WEAK_NET_CAUTIOUS_MARGIN_NUM = 25L
