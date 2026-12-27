@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.WeakReference
 import java.util.IdentityHashMap
 
 /**
@@ -31,11 +33,38 @@ class PlaybackResourceLedger {
         val isEmpty: Boolean get() = players.isEmpty() && remotes.isEmpty()
     }
 
-    private class Entry(var released: Boolean)
+    /**
+     * 按引用身份记录「已释放但对象仍存活」的实例，用于让重复释放仍返回 ALREADY_RELEASED；
+     * 只持弱引用，资源被业务侧松手后即可 GC，避免账本随长时间播放无限堆积对象与内存。
+     */
+    private class WeakIdentitySet {
+        private val refs = HashMap<WeakReference<Any>, Boolean>()
+        private val queue = ReferenceQueue<Any>()
+
+        @Synchronized fun add(value: Any) {
+            expunge()
+            refs[WeakReference(value, queue)] = true
+        }
+
+        @Synchronized fun contains(value: Any): Boolean {
+            expunge()
+            return refs.keys.any { it.get() === value }
+        }
+
+        private fun expunge() {
+            while (true) {
+                val cleared = queue.poll() ?: break
+                refs.remove(cleared)
+            }
+        }
+    }
 
     private val lock = Any()
-    private val players = IdentityHashMap<Any, Entry>()
-    private val remotes = IdentityHashMap<Any, Entry>()
+    /** 只保存仍存活（未释放）的资源；释放后立即摘除强引用。 */
+    private val players = IdentityHashMap<Any, Boolean>()
+    private val remotes = IdentityHashMap<Any, Boolean>()
+    private val releasedPlayersSet = WeakIdentitySet()
+    private val releasedRemotesSet = WeakIdentitySet()
     private var createdPlayers = 0L
     private var releasedPlayers = 0L
     private var createdRemotes = 0L
@@ -48,77 +77,71 @@ class PlaybackResourceLedger {
     fun trackPlayer(resource: Any) {
         synchronized(lock) {
             if (players.containsKey(resource)) return
-            players[resource] = Entry(false)
+            players[resource] = true
             createdPlayers++
-            val live = liveCount(players)
+            val live = players.size
             if (live > peakLivePlayers) peakLivePlayers = live
         }
     }
 
-    fun releasePlayer(resource: Any): ReleaseOutcome = release(players, resource, isPlayer = true)
+    fun releasePlayer(resource: Any): ReleaseOutcome =
+        release(players, releasedPlayersSet, resource, isPlayer = true)
 
     fun trackRemote(resource: Any) {
         synchronized(lock) {
             if (remotes.containsKey(resource)) return
-            remotes[resource] = Entry(false)
+            remotes[resource] = true
             createdRemotes++
-            val live = liveCount(remotes)
+            val live = remotes.size
             if (live > peakLiveRemotes) peakLiveRemotes = live
         }
     }
 
-    fun releaseRemote(resource: Any): ReleaseOutcome = release(remotes, resource, isPlayer = false)
+    fun releaseRemote(resource: Any): ReleaseOutcome =
+        release(remotes, releasedRemotesSet, resource, isPlayer = false)
 
     private fun release(
-        table: IdentityHashMap<Any, Entry>,
+        table: IdentityHashMap<Any, Boolean>,
+        released: WeakIdentitySet,
         resource: Any,
         isPlayer: Boolean,
     ): ReleaseOutcome = synchronized(lock) {
-        val entry = table[resource]
         when {
-            entry == null -> {
-                unknownReleases++
-                ReleaseOutcome.UNKNOWN
+            table.remove(resource) != null -> {
+                released.add(resource)
+                if (isPlayer) releasedPlayers++ else releasedRemotes++
+                ReleaseOutcome.RELEASED
             }
-            entry.released -> {
+            released.contains(resource) -> {
                 duplicateReleases++
                 ReleaseOutcome.ALREADY_RELEASED
             }
             else -> {
-                entry.released = true
-                if (isPlayer) releasedPlayers++ else releasedRemotes++
-                ReleaseOutcome.RELEASED
+                unknownReleases++
+                ReleaseOutcome.UNKNOWN
             }
         }
     }
 
-    private fun liveCount(table: IdentityHashMap<Any, Entry>): Int {
-        var count = 0
-        table.values.forEach { if (!it.released) count++ }
-        return count
-    }
+    fun openPlayers(): List<Any> = synchronized(lock) { players.keys.toList() }
 
-    fun openPlayers(): List<Any> = synchronized(lock) {
-        players.entries.filter { !it.value.released }.map { it.key }
-    }
-
-    fun openRemotes(): List<Any> = synchronized(lock) {
-        remotes.entries.filter { !it.value.released }.map { it.key }
-    }
+    fun openRemotes(): List<Any> = synchronized(lock) { remotes.keys.toList() }
 
     /** 取出仍存活资源并标记为已释放：会话退出时用来检测/回收泄漏。 */
     fun forceReleaseOpen(): Leaks = synchronized(lock) {
-        val openPlayers = players.entries.filter { !it.value.released }
-        val openRemotes = remotes.entries.filter { !it.value.released }
-        openPlayers.forEach { it.value.released = true; releasedPlayers++ }
-        openRemotes.forEach { it.value.released = true; releasedRemotes++ }
-        Leaks(openPlayers.map { it.key }, openRemotes.map { it.key })
+        val openPlayers = players.keys.toList()
+        val openRemotes = remotes.keys.toList()
+        players.clear()
+        remotes.clear()
+        openPlayers.forEach { releasedPlayersSet.add(it); releasedPlayers++ }
+        openRemotes.forEach { releasedRemotesSet.add(it); releasedRemotes++ }
+        Leaks(openPlayers, openRemotes)
     }
 
     fun snapshot(): Snapshot = synchronized(lock) {
         Snapshot(
-            livePlayers = liveCount(players),
-            liveRemotes = liveCount(remotes),
+            livePlayers = players.size,
+            liveRemotes = remotes.size,
             createdPlayers = createdPlayers,
             releasedPlayers = releasedPlayers,
             createdRemotes = createdRemotes,

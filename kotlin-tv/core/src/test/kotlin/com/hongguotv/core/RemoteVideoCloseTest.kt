@@ -2,6 +2,7 @@ package com.hongguotv.core
 
 import com.sun.net.httpserver.HttpServer
 import okhttp3.OkHttpClient
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -13,6 +14,13 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** RemoteVideo 多路径重复 close 必须幂等且不抛异常，关闭后读取应立即失败而非卡死。 */
 class RemoteVideoCloseTest {
+    @Suppress("UNCHECKED_CAST")
+    private fun cacheSize(remote: RemoteVideo): Int {
+        val field = RemoteVideo::class.java.getDeclaredField("cache")
+        field.isAccessible = true
+        return (field.get(remote) as Map<*, *>).size
+    }
+
     private fun server(): HttpServer {
         // 合法 MP4 容器头（ftyp + moov），否则 RemoteVideo.warm() 会在探测容器阶段失败。
         fun be32(v: Int) = byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
@@ -49,6 +57,7 @@ class RemoteVideoCloseTest {
                 aheadBytes = 0,
             ).warm()
             remote.read(0, 64 * 1024)
+            assertTrue("预热与读取后应有块缓存", cacheSize(remote) > 0)
 
             val threads = 8
             val pool = Executors.newFixedThreadPool(threads)
@@ -84,6 +93,7 @@ class RemoteVideoCloseTest {
                 true
             }
             assertTrue("关闭后读取应抛 IOException", failed)
+            assertEquals("关闭必须清空 512KB 块缓存，否则长播会渐进 OOM", 0, cacheSize(remote))
         } finally {
             server.stop(0)
             client.connectionPool.evictAll()

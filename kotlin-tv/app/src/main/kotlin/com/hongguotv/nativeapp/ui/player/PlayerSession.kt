@@ -705,7 +705,7 @@ class PlayerSession(
     private val auxPrefetchJobs = HashMap<String, PrefetchFlight>()
     private var auxLookaheadJob: Job? = null
     private var auxCacheGeneration = 0
-    /** 延迟启动主路后台预读的待执行任务：连续快切时不先把 8~32MB 预读拉起来抢邻集首块带宽。 */
+    /** 延迟启动主路后台预读的待执行任务：连续快切时不先把 8~16MB 预读拉起来抢邻集首块带宽。 */
     private var pendingWidenAhead: Runnable? = null
     /** 首帧后延迟切回稳态大缓冲（15s/30s）的待执行任务：快切期间只留在轻缓冲档。 */
     private var pendingSteadyBuffer: Runnable? = null
@@ -726,7 +726,7 @@ class PlayerSession(
 
     /**
      * 预载流的后台预读窗口：按当前正在播的码率估算「目标秒数」需要的字节，
-     * 低码率保底 8MB、高码率封顶 32MB。同剧同档，当前集码率可代表下一集。
+     * 低码率保底 8MB、高码率封顶 16MB。同剧同档，当前集码率可代表下一集。
      */
     private fun preloadAheadBytes(): Long {
         val bps = videoBitrate.toLong()
@@ -1554,6 +1554,16 @@ class PlayerSession(
         }
     }
 
+    /** 系统内存吃紧时收缩仍存活流的块缓存与预读窗口，避免多路 8~16MB ByteArray 把 192MB 堆吃穿。 */
+    private fun trimPlaybackMemory() {
+        val streams = ArrayList<RemoteVideo>()
+        remote?.let { streams.add(it) }
+        queuedStream?.video?.let { streams.add(it) }
+        previousPrepared?.video?.let { streams.add(it) }
+        streams.addAll(retiredRemotes)
+        streams.forEach { runCatching { it.trimMemory() } }
+    }
+
     /** 系统内存吃紧时第一时间释放首页预热槽，把内存和解码器让给主画面。 */
     private val memoryCallback = object : ComponentCallbacks2 {
         override fun onTrimMemory(level: Int) {
@@ -1570,6 +1580,7 @@ class PlayerSession(
                     clearSharePool()
                     refreshPagePlayers()
                 }
+                trimPlaybackMemory()
             }
         }
 
@@ -1584,6 +1595,7 @@ class PlayerSession(
                 clearSharePool()
                 refreshPagePlayers()
             }
+            trimPlaybackMemory()
         }
 
         override fun onConfigurationChanged(newConfig: Configuration) = Unit
@@ -3353,7 +3365,7 @@ class PlayerSession(
     /**
      * 主路稳定播 [AUX_AHEAD_WIDEN_DELAY_MS] 后再把后台预读扩到常规窗口。
      *
-     * 新集一晋升就 widen(8~32MB) 会立刻把这条流变成满速下载线程：连续切集时
+     * 新集一晋升就 widen(8~16MB) 会立刻把这条流变成满速下载线程：连续切集时
      * 「当前集预读 + 已播池里暂停集的预读 + 邻槽 512KB 首块 + 深集 512KB」同时抢带宽，
      * 日志里邻槽首块因此从 0.9s 拖到 3.5s、连续切换在 8 连切时卡 3.2s。
      * 在快切期间只保留邻槽与深集的 512KB 首块；等用户停下（仍停在目标集）再开预读。
@@ -3817,7 +3829,7 @@ class PlayerSession(
         // 离开旧集：先按旧播放器位置落盘进度（save 读 player 实时位置），再切换。
         saveLeavingEpisode(targetIndex)
         discardQueue()
-        // 旧集的预读立刻停掉（在途预读块一并取消）：切走后再继续灌 8~32MB 会饿死邻集首块。
+        // 旧集的预读立刻停掉（在途预读块一并取消）：切走后再继续灌 8~16MB 会饿死邻集首块。
         oldRemote?.let { runCatching { it.pauseAhead() } }
         val oldMainLc = loadControl
         val oldMainPosition = runCatching { oldExo?.currentPosition }.getOrNull()
@@ -6000,9 +6012,9 @@ class PlayerSession(
 
         /** 预载流后台预读的目标时长（秒）：按当前集码率换算成字节，让切集后首帧到连续播放不断流。 */
         const val PRELOAD_AHEAD_SECONDS = 12L
-        /** 预读窗口下限/上限：低码率保底 8MB（原值），高码率封顶 32MB 防内存峰值。 */
+        /** 预读窗口下限/上限：低码率保底 8MB，高码率封顶 16MB；192MB 堆上主路+预载双路同时预读仍需留出解码与 UI 空间。 */
         const val PRELOAD_AHEAD_MIN_BYTES = 8L * 1024 * 1024
-        const val PRELOAD_AHEAD_MAX_BYTES = 32L * 1024 * 1024
+        const val PRELOAD_AHEAD_MAX_BYTES = 16L * 1024 * 1024
         /** 预载流默认预读窗口（码率未知时兜底）。 */
         const val PRELOAD_AHEAD_DEFAULT_BYTES = 8L * 1024 * 1024
 
@@ -6040,9 +6052,9 @@ class PlayerSession(
         const val AUX_LOOKAHEAD_FETCH_WAIT_MS = 2_500L
         /** 邻槽解析中时，主路等待其挂上媒体源再主备互换的上限；宁可等槽完成也不取消重解析。 */
         const val AUX_PENDING_TAKEOVER_MS = 8_000L
-        /** 主路稳定停留这么久后才切稳态 15s/30s 缓冲、启动 8~32MB 后台预读。 */
+        /** 主路稳定停留这么久后才切稳态 15s/30s 缓冲、启动 8~16MB 后台预读。 */
         const val AUX_STEADY_BUFFER_DELAY_MS = 4_000L
-        /** 主路稳定播放这么久后再启动后台预读（8~32MB）：连续快切期间只留邻槽/深集首块占带宽。 */
+        /** 主路稳定播放这么久后再启动后台预读（8~16MB）：连续快切期间只留邻槽/深集首块占带宽。 */
         const val AUX_AHEAD_WIDEN_DELAY_MS = AUX_STEADY_BUFFER_DELAY_MS
         /** 邻槽/深集预取只为首帧服务，强网首块 256KB、弱网 64KB；主路弱网首块 128KB、强网 256KB。 */
         const val AUX_FIRST_CHUNK_PREFETCH_BYTES = 256 * 1024

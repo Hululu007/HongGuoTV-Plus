@@ -397,6 +397,19 @@ class RemoteVideo(
         val floor=chunkStartAt(lastRead)
         cache.keys.filter { it!=0L && it<floor }.forEach { cache.remove(it) }
 
+        // 硬预算兜底：前读游标停滞或预读窗口被 widen 后，仍不允许缓存无限膨胀。
+        // 从最远偏移往回淘汰，始终保留当前块与首块，避免解码所需块被挤掉。
+        val budget=aheadBytes+2L*chunkBytes
+        var cachedBytes=cache.values.sumOf { it.size.toLong() }
+        if(cachedBytes>budget) {
+            val candidates=cache.keys.filter { it!=0L && it!=floor }.sortedDescending()
+            for(key in candidates) {
+                val removed=cache.remove(key) ?: continue
+                cachedBytes-=removed.size
+                if(cachedBytes<=budget) break
+            }
+        }
+
         // Failure bookkeeping is only useful while a failed chunk is inside the active
         // prefetch window. Drop stale offsets after forward playback or a seek.
         val aheadEnd=if(lastRead>Long.MAX_VALUE-aheadBytes) Long.MAX_VALUE else lastRead+aheadBytes
@@ -404,6 +417,23 @@ class RemoteVideo(
         val stale = { offset: Long -> offset < floor || offset >= target }
         aheadFailed.removeAll(stale)
         aheadAttempts.keys.removeAll(stale)
+    }
+
+    /**
+     * 系统内存吃紧时主动瘦身：收紧预读窗口并释放除首块、当前块以外的全部内存块。
+     * 不关闭流，播放仍能通过 [beginRead] 按需补齐；避免 onTrimMemory 之后继续持有
+     * 8~32MB 的 ByteArray 把 192MB 堆吃穿。
+     */
+    @Synchronized fun trimMemory(bytes: Long = 2L * 1024 * 1024) {
+        synchronized(lock) {
+            if (closed) return
+            aheadBytes = minOf(aheadBytes, bytes)
+            val floor = chunkStartAt(lastRead)
+            cache.keys.filter { it != 0L && it != floor }.forEach { cache.remove(it) }
+            aheadFailed.clear()
+            aheadAttempts.clear()
+            lock.notifyAll()
+        }
     }
     private fun aheadLoop() {
         while(true) {
@@ -536,7 +566,16 @@ class RemoteVideo(
         // 多路径清理（主播放器/邻槽/已播池/取消协程）可能同时调用 close：
         // 只有第一条路径真正拆资源，后续调用直接返回，避免重复 cancel/close 干扰已移交的调用。
         if (!closeGuard.compareAndSet(false, true)) return
-        synchronized(lock) { closed=true; lock.notifyAll() }
+        // 关键：释放块缓存及失败记账。每条流预读 8~32MB 的 ByteArray，若不在这里清空，
+        // 流被账本/池引用时这些 512KB 数组会一直驻留，连续切集即可耗尽 192MB 堆。
+        synchronized(lock) {
+            closed=true
+            aheadBytes=0L
+            cache.clear()
+            aheadFailed.clear()
+            aheadAttempts.clear()
+            lock.notifyAll()
+        }
         aheadThread?.interrupt()
         synchronized(calls) {
             closed=true

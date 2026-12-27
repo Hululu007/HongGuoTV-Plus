@@ -197,4 +197,33 @@ class PlaybackResourceLedgerTest {
         assertEquals(0, snap.liveTotal)
         assertTrue("峰值存活数不应超过单次会话预期", snap.peakLivePlayers <= 2)
     }
+
+    /** 已释放资源不能被账本强引用，否则长播时每集一个 RemoteVideo/ExoPlayer 仍会累积到 OOM。 */
+    @Test
+    fun releasedResourcesAreNotRetainedByLedger() {
+        val ledger = PlaybackResourceLedger()
+        repeat(100) { i ->
+            val player = FakeResource("p$i")
+            val remote = FakeResource("r$i")
+            ledger.trackPlayer(player)
+            ledger.trackRemote(remote)
+            releaseOnce(ledger, remote)
+            when (ledger.releasePlayer(player)) {
+                PlaybackResourceLedger.ReleaseOutcome.RELEASED -> player.release()
+                PlaybackResourceLedger.ReleaseOutcome.ALREADY_RELEASED -> Unit
+                PlaybackResourceLedger.ReleaseOutcome.UNKNOWN -> player.release()
+            }
+            // 已释放但对象仍可达时，重复释放仍必须识别为重复而非未知。
+            assertEquals(PlaybackResourceLedger.ReleaseOutcome.ALREADY_RELEASED, ledger.releaseRemote(remote))
+        }
+        fun liveTableSize(name: String): Int {
+            val field = PlaybackResourceLedger::class.java.getDeclaredField(name)
+            field.isAccessible = true
+            return (field.get(ledger) as Map<*, *>).size
+        }
+        assertEquals(0, liveTableSize("players"))
+        assertEquals(0, liveTableSize("remotes"))
+        assertEquals(100L, ledger.snapshot().createdRemotes)
+        assertEquals(100L, ledger.snapshot().releasedRemotes)
+    }
 }
