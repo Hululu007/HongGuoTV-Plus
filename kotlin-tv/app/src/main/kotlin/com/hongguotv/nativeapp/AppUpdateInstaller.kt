@@ -3,6 +3,8 @@ package com.hongguotv.nativeapp
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -25,6 +27,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.UUID
 
 /**
  * 更新包的最后一道闸门：下载完先校验，安装前再校验一次。
@@ -38,9 +41,15 @@ internal object AppUpdateInstaller {
     private const val PUBLIC_APK_NAME = "HongGuoTV-update.apk"
     /** 公共目录备用 APK 的过期时长：安装完成或用户取消后不会永久滞留。 */
     private const val PUBLIC_STAGE_TTL_MS = 6 * 60 * 60 * 1000L
+    /** 临时/备份文件的过期时长：未被任务持有且超过该时长才清理，避免误删在写文件或刚失败待恢复的备份。 */
+    private const val PUBLIC_STAGE_TEMP_TTL_MS = 30 * 60 * 1000L
     /** 拉起安装器后的延迟清理：给安装器读取文件的时间，随后清残留 .tmp/.old 与过期副本。 */
     private const val PUBLIC_STAGE_CLEANUP_DELAY_MS = 10 * 60 * 1000L
     private val cleanupHandler = Handler(Looper.getMainLooper())
+    /** 暂存与替换全程互斥，防止并发安装任务竞争同一正式文件名或与清理互相踩踏。 */
+    private val stageLock = Any()
+    /** 当前安装任务持有的临时/备份文件名（在 [stageLock] 下访问），清理时必须跳过。 */
+    private val activeStageFiles = HashSet<String>()
 
     @Suppress("DEPRECATION")
     fun validate(context: Context, apk: File, update: AppUpdate) {
@@ -233,66 +242,80 @@ internal object AppUpdateInstaller {
         cleanupHandler.postDelayed({ cleanupStalePublicCopies(app) }, PUBLIC_STAGE_CLEANUP_DELAY_MS)
     }
 
-    /** 清理公共 Download/红果TV 中的临时分片、替换备份与超过 TTL 的备用 APK。 */
+    /** 清理公共 Download/红果TV 中「未被任务持有且已过期」的临时分片、替换备份与备用 APK。 */
     fun cleanupStalePublicCopies(context: Context) {
         val now = System.currentTimeMillis()
-        if (Build.VERSION.SDK_INT >= 29) {
-            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/"
-            val selection = "${MediaStore.Downloads.RELATIVE_PATH}=? AND (" +
-                "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ? " +
-                "OR ${MediaStore.Downloads.DISPLAY_NAME}=?)"
-            val args = arrayOf(relativePath, "$PUBLIC_APK_NAME.%.tmp", "$PUBLIC_APK_NAME.%.old", PUBLIC_APK_NAME)
-            runCatching {
-                context.contentResolver.query(
-                    collection,
-                    arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.DATE_MODIFIED),
-                    selection,
-                    args,
-                    null,
-                )?.use { cursor ->
-                    val idIdx = cursor.getColumnIndex(MediaStore.Downloads._ID)
-                    val nameIdx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
-                    val timeIdx = cursor.getColumnIndex(MediaStore.Downloads.DATE_MODIFIED)
-                    if (idIdx < 0) return@use
-                    while (cursor.moveToNext()) {
-                        val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
-                        val modified = if (timeIdx >= 0) cursor.getLong(timeIdx) * 1000L else 0L
-                        val isTemp = name.startsWith("$PUBLIC_APK_NAME.") && (name.endsWith(".tmp") || name.endsWith(".old"))
-                        if (isTemp || modified <= 0L || now - modified > PUBLIC_STAGE_TTL_MS) {
-                            runCatching {
-                                context.contentResolver.delete(collection, "${MediaStore.Downloads._ID}=?", arrayOf(cursor.getLong(idIdx).toString()))
+        synchronized(stageLock) {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/"
+                val selection = "${MediaStore.Downloads.RELATIVE_PATH}=? AND (" +
+                    "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ? " +
+                    "OR ${MediaStore.Downloads.DISPLAY_NAME}=?)"
+                val args = arrayOf(relativePath, "$PUBLIC_APK_NAME.%.tmp", "$PUBLIC_APK_NAME.%.old", PUBLIC_APK_NAME)
+                runCatching {
+                    context.contentResolver.query(
+                        collection,
+                        arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.DATE_MODIFIED),
+                        selection,
+                        args,
+                        null,
+                    )?.use { cursor ->
+                        val idIdx = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                        val nameIdx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                        val timeIdx = cursor.getColumnIndex(MediaStore.Downloads.DATE_MODIFIED)
+                        if (idIdx < 0) return@use
+                        while (cursor.moveToNext()) {
+                            val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
+                            val modified = if (timeIdx >= 0) cursor.getLong(timeIdx) * 1000L else 0L
+                            if (name in activeStageFiles) continue
+                            val isTemp = name.startsWith("$PUBLIC_APK_NAME.") && (name.endsWith(".tmp") || name.endsWith(".old"))
+                            val tempExpired = isTemp && (modified <= 0L || now - modified > PUBLIC_STAGE_TEMP_TTL_MS)
+                            val formalExpired = name == PUBLIC_APK_NAME && (modified <= 0L || now - modified > PUBLIC_STAGE_TTL_MS)
+                            if (tempExpired || formalExpired) {
+                                runCatching {
+                                    context.contentResolver.delete(collection, "${MediaStore.Downloads._ID}=?", arrayOf(cursor.getLong(idIdx).toString()))
+                                }
                             }
                         }
                     }
                 }
-            }
-        } else {
-            val dir = runCatching { publicDownloadDir(context) }.getOrNull() ?: return
-            dir.listFiles()?.forEach { file ->
-                if (!file.isFile) return@forEach
-                val isTemp = file.name.startsWith("$PUBLIC_APK_NAME.") && (file.name.endsWith(".tmp") || file.name.endsWith(".old"))
-                val expired = file.name == PUBLIC_APK_NAME && now - file.lastModified() > PUBLIC_STAGE_TTL_MS
-                if (isTemp || expired) runCatching { file.delete() }
+            } else {
+                val dir = runCatching { publicDownloadDir(context) }.getOrNull() ?: return
+                dir.listFiles()?.forEach { file ->
+                    if (!file.isFile || file.name in activeStageFiles) return@forEach
+                    val isTemp = file.name.startsWith("$PUBLIC_APK_NAME.") && (file.name.endsWith(".tmp") || file.name.endsWith(".old"))
+                    val modified = file.lastModified()
+                    val tempExpired = isTemp && (modified <= 0L || now - modified > PUBLIC_STAGE_TEMP_TTL_MS)
+                    val formalExpired = file.name == PUBLIC_APK_NAME && (modified <= 0L || now - modified > PUBLIC_STAGE_TTL_MS)
+                    if (tempExpired || formalExpired) runCatching { file.delete() }
+                }
             }
         }
     }
 
     /**
      * 把私有 cache 里的 APK 安全复制到公共 Download/红果TV/ 并返回外部存储 content:// URI。
-     * 先写临时文件并校验长度 + SHA-256，通过后再原子替换正式副本；任何中途异常都删除临时文件，
-     * 绝不留下半包或覆盖仍可用的旧副本。
+     * 全程持有 [stageLock]，临时/备份名使用 UUID 唯一标识；先写临时文件并校验长度 + SHA-256，
+     * 通过后再保留旧副本备份并替换正式副本；任何中途异常都优先恢复旧副本，绝不出现旧新双丢失。
      */
     private fun stageApkToPublicDownloads(activity: Activity, apk: File): Uri? {
-        cleanupStalePublicCopies(activity)
         val expectedLength = apk.length()
         val expectedSha = LanProtocol.sha256Hex(apk)
         if (expectedLength <= 0L || expectedSha.isBlank()) return null
-        val tempName = "$PUBLIC_APK_NAME.${System.currentTimeMillis()}.tmp"
-        return if (Build.VERSION.SDK_INT >= 29) {
-            stageViaMediaStore(activity, apk, tempName, expectedLength, expectedSha)
-        } else {
-            stageViaFile(activity, apk, tempName, expectedLength, expectedSha)
+        val tempName = "$PUBLIC_APK_NAME.${UUID.randomUUID()}.tmp"
+        return synchronized(stageLock) {
+            activeStageFiles += tempName
+            try {
+                cleanupStalePublicCopies(activity)
+                if (Build.VERSION.SDK_INT >= 29) {
+                    stageViaMediaStore(activity, apk, tempName, expectedLength, expectedSha)
+                } else {
+                    stageViaFile(activity, apk, tempName, expectedLength, expectedSha)
+                }
+            } finally {
+                activeStageFiles -= tempName
+            }
         }
     }
 
@@ -313,7 +336,13 @@ internal object AppUpdateInstaller {
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val tempUri = resolver.insert(collection, values) ?: return null
+        val backupName = "$PUBLIC_APK_NAME.${UUID.randomUUID()}.old"
+        activeStageFiles += backupName
         var committed = false
+        // true 表示存在尚未确认恢复的旧备份：任何失败路径都不得删掉它，
+        // 与 API 24–28 stageViaFile() 的保护等级保持一致。
+        var backupPreserved = false
+        var backupUri: Uri? = null
         try {
             val copied = runCatching {
                 resolver.openOutputStream(tempUri)?.use { out -> apk.inputStream().use { it.copyTo(out) } }
@@ -330,13 +359,19 @@ internal object AppUpdateInstaller {
                 }
             }.getOrDefault(false)
             if (!verified) return null
-            // 校验通过后才替换正式副本：先清旧目标，再同目录重命名临时条目（无需二次拷贝）。
-            runCatching {
-                resolver.delete(
-                    collection,
-                    "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
-                    arrayOf(PUBLIC_APK_NAME, "$relativePath/"),
-                )
+            // 先给旧正式条目改名备份而不是删除：整个替换窗口内旧 APK 始终存在，重命名失败可原样恢复。
+            backupUri = queryFormalMediaStoreUri(resolver, collection, relativePath)
+            if (backupUri != null) {
+                val backedUp = runCatching {
+                    resolver.update(
+                        backupUri,
+                        ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, backupName) },
+                        null,
+                        null,
+                    ) == 1
+                }.getOrDefault(false)
+                if (!backedUp) return null
+                backupPreserved = true
             }
             val renamed = runCatching {
                 resolver.update(
@@ -349,13 +384,59 @@ internal object AppUpdateInstaller {
                     null,
                 ) == 1
             }.getOrDefault(false)
-            if (!renamed) return null
+            if (!renamed) {
+                // 仅在确认旧备份已恢复到正式名称后才解除保留；恢复失败则保留备份供后续重试。
+                if (backupPreserved && backupUri?.let { restoreFormalMediaStoreUri(resolver, it) } == true) {
+                    backupPreserved = false
+                }
+                return null
+            }
+            // 新正式副本已成功提交，此时旧备份才可被安全清理。
+            if (backupPreserved) {
+                backupPreserved = false
+                backupUri?.let { runCatching { resolver.delete(it, null, null) } }
+            }
             committed = true
             return tempUri
         } finally {
+            activeStageFiles -= backupName
             if (!committed) runCatching { resolver.delete(tempUri, null, null) }
+            // 恢复失败的备份保留在公共目录中，由 30 分钟 TTL 的过期清理兜底，不永久占用活跃集合。
         }
     }
+
+    /** 查找公共 Download/红果TV 下当前正式 APK 的 MediaStore 条目。 */
+    private fun queryFormalMediaStoreUri(
+        resolver: ContentResolver,
+        collection: Uri,
+        relativePath: String,
+    ): Uri? = runCatching {
+        resolver.query(
+            collection,
+            arrayOf(MediaStore.Downloads._ID),
+            "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
+            arrayOf(PUBLIC_APK_NAME, "$relativePath/"),
+            null,
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(MediaStore.Downloads._ID)
+            if (idIdx >= 0 && cursor.moveToFirst()) {
+                ContentUris.withAppendedId(collection, cursor.getLong(idIdx))
+            } else null
+        }
+    }.getOrNull()
+
+    /** 将备份条目恢复为正式 APK 名称（含清除 pending 标记）。 */
+    private fun restoreFormalMediaStoreUri(resolver: ContentResolver, backupUri: Uri): Boolean = runCatching {
+        resolver.update(
+            backupUri,
+            ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, PUBLIC_APK_NAME)
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            },
+            null,
+            null,
+        ) == 1
+    }.getOrDefault(false)
 
     /** API 24–28：写公共 Download 目录，临时文件校验通过后同目录 rename 原子替换。 */
     private fun stageViaFile(
@@ -371,7 +452,9 @@ internal object AppUpdateInstaller {
         runCatching { dir.setExecutable(true, false); dir.setReadable(true, false) }
         val temp = File(dir, tempName)
         val target = File(dir, PUBLIC_APK_NAME)
-        val backup = File(dir, "$PUBLIC_APK_NAME.${System.currentTimeMillis()}.old")
+        val backupName = "$PUBLIC_APK_NAME.${UUID.randomUUID()}.old"
+        val backup = File(dir, backupName)
+        activeStageFiles += backupName
         var committed = false
         // true 表示存在尚未确认恢复的旧备份：任何失败路径都不得把它删掉，
         // 否则新文件 rename 失败且回滚也失败时，公共目录原本可用的备用 APK 会一并丢失。
@@ -402,6 +485,7 @@ internal object AppUpdateInstaller {
             val encoded = java.net.URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
             return Uri.parse("content://com.android.externalstorage.documents/document/$encoded")
         } finally {
+            activeStageFiles -= backupName
             if (!committed) {
                 runCatching { temp.delete() }
                 if (!backupPreserved) runCatching { backup.delete() }

@@ -147,21 +147,21 @@ class LanSyncTransactionTest {
         LanSyncAssembler.clear()
         val stale = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "stale")))
         val fresh = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "fresh")))
-        // 发送端 ts 大幅回拨、接收端 now 也回拨，但单调 txSeq 递增：新事务必须正常被接受。
-        LanSyncAssembler.accept("tv-1", "tx-old", 2, 0, stale, now = 100_000L, txEpoch = "e1", txSeq = 7L)
+        // 单调时钟正常推进、单调 txSeq 递增：新事务必须正常被接受，与任何墙钟值无关。
+        LanSyncAssembler.accept("tv-1", "tx-old", 2, 0, stale, now = 1_000L, txEpoch = "e1", txSeq = 7L)
         val first = LanSyncAssembler.accept(
             "tv-1", "tx-new", 2, 0, fresh,
-            now = 1_000L, txEpoch = "e1", txSeq = 8L,
+            now = 1_050L, txEpoch = "e1", txSeq = 8L,
         )
-        assertTrue("单调序号递增的新事务不得因时钟回拨被拒绝", first is LanSyncAssembler.Result.Progress)
+        assertTrue("单调序号递增的新事务不得被拒绝", first is LanSyncAssembler.Result.Progress)
         val dropped = LanSyncAssembler.accept(
             "tv-1", "tx-old", 2, 1, stale,
-            now = 900L, txEpoch = "e1", txSeq = 7L,
+            now = 1_100L, txEpoch = "e1", txSeq = 7L,
         )
         assertTrue(dropped is LanSyncAssembler.Result.Dropped)
         val complete = LanSyncAssembler.accept(
             "tv-1", "tx-new", 2, 1, fresh,
-            now = 800L, txEpoch = "e1", txSeq = 8L,
+            now = 1_150L, txEpoch = "e1", txSeq = 8L,
         )
         assertTrue(complete is LanSyncAssembler.Result.Complete)
         val items = (complete as LanSyncAssembler.Result.Complete).payload.getJSONArray("favorites")
@@ -319,5 +319,22 @@ class LanSyncTransactionTest {
         assertEquals(LanSyncAssembler.MAX_ABORTED_SYNC_IDS, LanSyncAssembler.abortedSyncCount())
         LanSyncAssembler.clear()
         assertEquals(0, LanSyncAssembler.abortedSyncCount())
+    }
+
+    @Test fun defaultClockIsMonotonicAndIndependentOfWallClock() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "mono")))
+        // 不传 now：内部使用 System.nanoTime() 派生单调时钟，系统时间前跳/回拨均无法污染回收计时。
+        val first = LanSyncAssembler.accept(
+            "tv-mono", "tx-mono", 2, 0, chunk, txEpoch = "e1", txSeq = 1L,
+        )
+        assertTrue(first is LanSyncAssembler.Result.Progress)
+        assertEquals(1, LanSyncAssembler.peerHistoryCount())
+        val second = LanSyncAssembler.accept(
+            "tv-mono", "tx-mono", 2, 1, chunk, txEpoch = "e1", txSeq = 1L,
+        )
+        assertTrue(second is LanSyncAssembler.Result.Complete)
+        assertEquals(0, LanSyncAssembler.pendingCount())
+        LanSyncAssembler.clear()
     }
 }

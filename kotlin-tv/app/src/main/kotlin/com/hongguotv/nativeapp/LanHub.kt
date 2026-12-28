@@ -1622,14 +1622,12 @@ class LanHub private constructor(private val app: Context) {
             applyRemoteSync(data)
             return
         }
-        val now = System.currentTimeMillis()
         val result = syncAssembler.accept(
             peerId = peerId,
             syncId = data.optString("syncId"),
             total = data.optInt("total", -1),
             seq = data.optInt("seq", -1),
             chunk = wrapped,
-            now = now,
             txEpoch = data.optString("txEpoch"),
             txSeq = data.optLong("txSeq", -1L),
         )

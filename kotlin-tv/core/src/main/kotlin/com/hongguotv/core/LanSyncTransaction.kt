@@ -18,7 +18,10 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * 接收端历史状态有明确生命周期上限：设备条目、单设备已知 epoch 与被中止 syncId 均按
  * 容量上限淘汰，空闲设备按 [PEER_TX_IDLE_TTL_MS] 回收；全量 abort 会清理对应设备的 epoch 历史。
- * 淘汰只用「空闲时长 + 容量」，不把系统时钟用于新旧事务判定。
+ *
+ * 时间概念严格分离：空闲回收与在途分片 TTL 只使用 [System.nanoTime] 派生的单调时钟（可注入用于单测），
+ * 事务新旧判定只使用 Epoch + 单调序号，两者都不依赖系统墙钟；系统时间前跳或回拨都不影响生命周期回收。
+ * 帧内的 `ts` 仅保留给旧端兼容与诊断。
  */
 object LanSyncSender {
     /** 与接收端一致的分片总数上限。 */
@@ -133,6 +136,12 @@ object LanSyncAssembler {
     /** 已中止事务的 "peerId|syncId" 有界集合，阻止迟到分片在被中止后复活。 */
     private val abortedSyncIds = LinkedHashSet<String>()
 
+    /**
+     * 单调时钟毫秒值：仅用于空闲回收与在途分片 TTL。
+     * System.nanoTime() 基准可为任意值甚至负数，差值运算在同一基准下始终正确，不受墙钟跳变影响。
+     */
+    private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+
     private fun rememberAborted(peerId: String, syncId: String) {
         if (syncId.isBlank()) return
         val key = "$peerId|${syncId.take(MAX_SYNC_ID_LENGTH)}"
@@ -162,7 +171,7 @@ object LanSyncAssembler {
         }
     }
 
-    /** 清理空闲超时的设备历史；使用单调 maxOf 记录活跃时间，避免时钟回拨导致历史永不回收。 */
+    /** 清理空闲超时的设备历史；[now] 为单调时钟毫秒，maxOf 防止注入时间倒退。 */
     private fun evictIdleHistories(now: Long) {
         val idle = peerTx.entries
             .filter { now - it.value.lastActiveAt > PEER_TX_IDLE_TTL_MS }
@@ -179,6 +188,8 @@ object LanSyncAssembler {
      * - 旧端不带序号的帧仍按 syncId 独立组装，保持向后兼容；
      * - 只有全部分片到齐且合并成功才返回 [Result.Complete]，否则绝不提交半包；
      * - 重复分片不重复累计字节数。
+     *
+     * @param now 单调时钟毫秒（默认 [System.nanoTime] 派生），仅用于空闲/TTL 过期，绝不参与事务新旧判定。
      */
     @Synchronized
     fun accept(
@@ -187,7 +198,7 @@ object LanSyncAssembler {
         total: Int,
         seq: Int,
         chunk: JSONObject,
-        now: Long = System.currentTimeMillis(),
+        now: Long = monotonicNowMs(),
         txEpoch: String = "",
         txSeq: Long = -1L,
     ): Result {
