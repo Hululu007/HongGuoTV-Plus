@@ -56,4 +56,10 @@ interface DanmakuRenderer {
 
     /** 诊断快照，供心跳日志确认弹幕状态。 */
     fun diagnostics(): String = "n/a"
+
+    /**
+     * 近期因轨道挤满排不下而被丢弃的官方弹幕（文本、原始时间点、热度倍数），
+     * 供局域网心跳上报手机端「互动弹幕一键生成」优先选用电视端真实没排进去的弹幕。
+     */
+    fun recentDroppedDanmaku(): List<com.hongguotv.core.LanModels.DroppedDanmaku> = emptyList()
 }

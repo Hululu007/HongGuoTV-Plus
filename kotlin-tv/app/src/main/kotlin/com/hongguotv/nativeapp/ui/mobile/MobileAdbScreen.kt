@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.mobile
 
-import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -18,8 +16,6 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,27 +36,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.VolumeDown
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.ArrowBackIosNew
-import androidx.compose.material.icons.rounded.ArrowDropUp
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.Tv
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -72,71 +60,204 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.hongguotv.core.LanProtocol
+import com.hongguotv.nativeapp.AdbConsole
 import com.hongguotv.nativeapp.AdbLink
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * 手机端「连接任意安卓电视」：正式 ADB 直连通道。
+ * 手机端「ADB 调试台」：面向任意安卓电视的正式 ADB 直连通道，与红果TV 应用内配对互相独立。
  *
- * 未连接时填电视局域网 IP（默认 5555，Android 11+ 无线调试可选配对），
- * 连接后提供遥控与安装/启动能力；未装红果TV 时也能用，装好后回连接电视页配对解锁完整互动。
+ * 未连接：电视 IP + 端口直连、自动扫描 IP、Android 11+ 无线调试配对（配对成功自动连接）。
+ * 已连接：概览 / 终端 / 截屏录屏 / 管理四页签，顶栏共用遥控图标切换 ADB 全局遥控；
+ * 管理页下钻应用管理（安装红果TV、启动/停止/停用/卸载）与文件管理（浏览/上传/下载/改名/删除）。
  */
 @Composable
-fun MobileAdbScreen(onBack: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+fun MobileAdbScreen(onBack: () -> Unit, initialRemote: Boolean = false) {
+    val context = LocalContext.current
     val status by AdbLink.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val remembered = remember(context) { AdbLink.lastTarget(context) }
-
-    var host by remember { mutableStateOf(status.host.ifBlank { remembered.first }) }
-    var port by remember {
-        mutableStateOf(
-            status.port.takeIf { it > 0 }?.toString()
+    val connectState = remember {
+        AdbConnectState(
+            initialHost = status.host.ifBlank { remembered.first },
+            initialPort = status.port.takeIf { it > 0 }?.toString()
                 ?: remembered.second.takeIf { it > 0 }?.toString()
                 ?: "5555",
         )
     }
-    var pairPort by remember { mutableStateOf("") }
-    var pairCode by remember { mutableStateOf("") }
-    var pairExpanded by remember { mutableStateOf(false) }
-    var localError by remember { mutableStateOf("") }
-    var scanning by remember { mutableStateOf(false) }
-    var scannedHosts by remember { mutableStateOf<List<String>>(emptyList()) }
-    var scanMessage by remember { mutableStateOf("") }
-
-    // 电视上完成本地安装后可一键刷新；确认弹窗避免误装覆盖。
+    // 终端与截屏录屏的会话态挂在调试台入口：切页签、看全局遥控或进管理子页都不丢。
+    val terminalState = remember { AdbTerminalState() }
+    val screenState = remember { AdbScreenUiState() }
     var installConfirm by remember { mutableStateOf(false) }
+    var tab by remember { mutableStateOf(AdbTab.OVERVIEW) }
+    var subPage by remember { mutableStateOf(AdbSubPage.CONSOLE) }
+    // 从「应用内遥控」跳来时直接落到 ADB 全局遥控；当时若未连接，连上后自动进入。
+    var showRemote by remember { mutableStateOf(initialRemote && status.connected) }
+    var pendingRemote by remember { mutableStateOf(initialRemote) }
 
     LaunchedEffect(status.host) {
-        if (status.host.isNotBlank() && host.isBlank()) host = status.host
+        if (status.host.isNotBlank() && connectState.host.isBlank()) connectState.host = status.host
+    }
+
+    LaunchedEffect(status.connected) {
+        if (status.connected) {
+            connectState.localError = ""
+            connectState.pairError = ""
+            if (pendingRemote) {
+                showRemote = true
+                pendingRemote = false
+            }
+        } else {
+            showRemote = false
+            subPage = AdbSubPage.CONSOLE
+            tab = AdbTab.OVERVIEW
+        }
+    }
+
+    // 定时探活：电视关机 / 断网 / ADB 失效时自动落回未连接页，避免状态一直停在「已连接」。
+    LaunchedEffect(status.connected, status.host, status.port) {
+        if (!status.connected) return@LaunchedEffect
+        while (true) {
+            delay(4_000L)
+            if (!AdbLink.probeAlive()) break
+        }
+    }
+
+    fun validateHost(): String? {
+        val ip = LanProtocol.parseLanIpv4(connectState.host.trim())
+        if (ip == null) {
+            connectState.localError = "请输入正确的电视 IP（如 192.168.1.23）"
+            return null
+        }
+        val portNum = connectState.port.toIntOrNull() ?: 5555
+        if (portNum !in 1..65535) {
+            connectState.localError = "端口应为 1–65535，ADB 默认 5555"
+            return null
+        }
+        return ip.hostAddress
+    }
+
+    fun pairConnect(ip: String, portNum: Int, pairPortNum: Int, code: String) {
+        connectState.localError = ""
+        connectState.pairError = ""
+        AdbLink.rememberTarget(context, ip, portNum)
+        scope.launch {
+            AdbLink.connect(context = context, host = ip, port = portNum, pairPort = pairPortNum, pairCode = code)
+                .onFailure { e ->
+                    connectState.pairError = AdbLink.friendlyAdbError(e, "无线调试配对失败，请核对电视上的配对端口与 6 位配对码")
+                }
+        }
+    }
+
+    fun connect() {
+        if (status.busy) return
+        connectState.localError = ""
+        connectState.pairError = ""
+        val ip = validateHost() ?: return
+        val portNum = connectState.port.toIntOrNull() ?: 5555
+        val pairPortNum = connectState.pairPort.toIntOrNull() ?: 0
+        val code = connectState.pairCode.filter { it.isDigit() }
+        // 与旧版一致：下方已填好配对端口与 6 位配对码时，点「连接」也会先配对再连接。
+        if (pairPortNum in 1..65535 && code.length == 6) {
+            pairConnect(ip, portNum, pairPortNum, code)
+            return
+        }
+        AdbLink.rememberTarget(context, ip, portNum)
+        scope.launch {
+            AdbLink.connect(context = context, host = ip, port = portNum)
+                .onFailure { e ->
+                    connectState.localError = AdbLink.friendlyAdbError(e, "无法连接电视，请确认电视已开启 ADB / 无线调试")
+                }
+        }
+    }
+
+    fun pairAndConnect() {
+        if (status.busy) return
+        connectState.localError = ""
+        connectState.pairError = ""
+        val ip = validateHost() ?: return
+        val portNum = connectState.port.toIntOrNull() ?: 5555
+        val pairPortNum = connectState.pairPort.toIntOrNull() ?: 0
+        if (pairPortNum !in 1..65535) {
+            connectState.pairError = "请填写电视「无线调试」中的配对端口（1–65535）"
+            return
+        }
+        val code = connectState.pairCode.filter { it.isDigit() }
+        if (code.length != 6) {
+            connectState.pairError = "请输入电视显示的 6 位配对码"
+            return
+        }
+        pairConnect(ip, portNum, pairPortNum, code)
     }
 
     fun startScan() {
-        if (scanning) return
-        scanning = true
-        scanMessage = ""
-        scannedHosts = emptyList()
+        if (connectState.scanning) return
+        connectState.scanning = true
+        connectState.scanRuns += 1
+        connectState.scannedHosts = emptyList()
+        connectState.scanSummary = ""
         scope.launch {
             val found = AdbLink.scanHosts(context)
-            scannedHosts = found
-            scanning = false
+            connectState.scannedHosts = found
+            connectState.scanSummary = AdbLink.lastScanSummary
+            connectState.scanning = false
             when {
                 found.size == 1 -> {
-                    host = found.first()
-                    port = "5555"
-                    localError = ""
+                    connectState.host = found.first()
+                    connectState.port = "5555"
+                    connectState.localError = ""
+                    adbToast(context, "已发现 ${found.first()}，已自动填入")
                 }
-                found.isEmpty() -> scanMessage =
-                    "未发现开启无线调试的电视，请检查电视 ADB 开关与端口（Android 11+ 无线调试端口随机，可手动填写）" +
-                        AdbLink.lastScanSummary.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+                found.isNotEmpty() -> adbToast(context, "扫描完成 · 发现 ${found.size} 台可连接设备")
             }
         }
+    }
+
+    fun pickHost(ip: String) {
+        connectState.host = ip
+        connectState.port = "5555"
+        connectState.localError = ""
+        connectState.pairError = ""
+        AdbLink.rememberTarget(context, ip, 5555)
+        adbToast(context, "已填入电视 IP · $ip")
+    }
+
+    fun disconnect() {
+        if (status.busy) return
+        // 录屏会独占一条 ADB 流：先发 SIGINT 并等它把文件拉回归档，再断开，避免刚录完的片子丢失。
+        scope.launch {
+            AdbConsole.stopRecordingAndAwait()
+            AdbLink.disconnect()
+            adbToast(context, "已断开 ADB 连接 · 应用内连接保持不变")
+        }
+    }
+
+    fun goBackInternal(): Boolean = when {
+        subPage != AdbSubPage.CONSOLE -> {
+            subPage = AdbSubPage.CONSOLE
+            tab = AdbTab.MANAGE
+            true
+        }
+        showRemote -> {
+            showRemote = false
+            true
+        }
+        else -> false
+    }
+
+    BackHandler(enabled = status.connected && (subPage != AdbSubPage.CONSOLE || showRemote)) {
+        goBackInternal()
     }
 
     Column(
@@ -145,135 +266,172 @@ fun MobileAdbScreen(onBack: () -> Unit) {
             .background(MobileColors.Canvas)
             .imePadding(),
     ) {
-        MobileTopBar(title = "连接任意安卓电视", onBack = onBack)
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-        ) {
-            AdbHero(
-                connected = status.connected,
-                model = status.deviceModel,
-                androidVersion = status.androidVersion,
-                busy = status.busy,
-                transferring = status.transferring,
-                installing = status.installing,
+        MobileTopBar(
+            title = when (subPage) {
+                AdbSubPage.APPS -> "应用管理"
+                AdbSubPage.FILES -> "文件管理"
+                AdbSubPage.CONSOLE -> "ADB 调试台"
+            },
+            onBack = { if (!goBackInternal()) onBack() },
+            trailing = {
+                if (status.connected && subPage == AdbSubPage.CONSOLE) {
+                    AdbTopBarIcon(
+                        icon = Icons.Rounded.SettingsRemote,
+                        desc = "ADB 全局遥控",
+                        active = showRemote,
+                        onClick = { showRemote = !showRemote },
+                    )
+                }
+            },
+        )
+        when {
+            !status.connected -> AdbConnectPage(
+                status = status,
+                state = connectState,
+                onConnect = { connect() },
+                onPairConnect = { pairAndConnect() },
+                onScan = { startScan() },
+                onPickHost = { pickHost(it) },
             )
-            Spacer(Modifier.height(14.dp))
-
-            if (!status.connected) {
-                AdbConnectCard(
-                    host = host,
-                    onHostChange = { host = it; localError = ""; scanMessage = "" },
-                    port = port,
-                    onPortChange = { port = it.filter { c -> c.isDigit() }.take(5) },
-                    pairExpanded = pairExpanded,
-                    onPairToggle = { pairExpanded = !pairExpanded },
-                    pairPort = pairPort,
-                    onPairPortChange = { pairPort = it.filter { c -> c.isDigit() }.take(5) },
-                    pairCode = pairCode,
-                    onPairCodeChange = { pairCode = it.filter { c -> c.isDigit() }.take(6) },
-                    busy = status.busy,
-                    scanning = scanning,
-                    scannedHosts = scannedHosts,
-                    scanMessage = scanMessage,
-                    onScan = { startScan() },
-                    onPickHost = {
-                        host = it
-                        port = "5555"
-                        localError = ""
-                        AdbLink.rememberTarget(context, it, 5555)
-                    },
-                    onConnect = {
-                        val p = port.toIntOrNull() ?: 5555
-                        if (host.isBlank()) {
-                            localError = "请输入电视的局域网 IP，如 192.168.1.3"
-                            return@AdbConnectCard
-                        }
-                        localError = ""
-                        AdbLink.rememberTarget(context, host, p)
-                        scope.launch {
-                            AdbLink.connect(
-                                context = context,
-                                host = host,
-                                port = p,
-                                pairPort = pairPort.toIntOrNull() ?: 0,
-                                pairCode = pairCode,
-                            )
-                        }
-                    },
-                )
-                Spacer(Modifier.height(12.dp))
-                AdbGuideCard()
-            } else {
-                AdbRemoteCard(
-                    enabled = !status.busy,
-                    onKey = { code -> scope.launch { AdbLink.sendKey(code) } },
-                )
-                Spacer(Modifier.height(12.dp))
-                AdbInstallCard(
-                    status = status,
-                    onInstall = { installConfirm = true },
-                    onLaunch = { scope.launch { AdbLink.launchApp() } },
-                    onRefresh = { scope.launch { AdbLink.refresh() } },
-                    onDisconnect = { scope.launch { AdbLink.disconnect() } },
-                    onOpenInstaller = { scope.launch { AdbLink.openInstallerOnTv() } },
-                )
-                Spacer(Modifier.height(12.dp))
-                AdbNextStepCard(installed = status.appInstalled)
-            }
-
-            val notice = localError.ifBlank { status.message }
-            if (notice.isNotBlank() && !status.transferring && !status.installing) {
-                Spacer(Modifier.height(12.dp))
-                val isError = localError.isNotBlank() || listOf("失败", "拦截", "拒绝", "超时", "找不到", "中断", "未授权", "授权未")
-                    .any { status.message.contains(it) }
-                AdbNotice(text = notice, isError = isError)
-            }
-            Spacer(Modifier.height(24.dp))
+            subPage == AdbSubPage.APPS -> AdbAppsPage(status = status)
+            subPage == AdbSubPage.FILES -> AdbFilesPage()
+            showRemote -> AdbRemotePane(
+                onBack = { showRemote = false },
+                onKey = { code -> scope.launch { AdbLink.sendKey(code) } },
+            )
+            else -> AdbConsolePane(
+                tab = tab,
+                onTab = { tab = it },
+                status = status,
+                terminalState = terminalState,
+                screenState = screenState,
+                scope = scope,
+                onDisconnect = { disconnect() },
+                onOpenApps = { subPage = AdbSubPage.APPS },
+                onOpenFiles = { subPage = AdbSubPage.FILES },
+                onInstall = { installConfirm = true },
+                onLaunch = { scope.launch { AdbLink.launchApp() } },
+                onRefresh = { scope.launch { AdbLink.refresh() } },
+                onOpenInstaller = { scope.launch { AdbLink.openInstallerOnTv() } },
+            )
         }
     }
 
     if (installConfirm) {
-        AlertDialog(
-            onDismissRequest = { installConfirm = false },
-            title = { Text("推送并安装到电视", color = MobileColors.Ink, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "会把当前红果TV 安装包推送到电视 /sdcard/Download/红果TV/，再尝试通过 ADB 安装。部分电视（TCL/雷鸟等）会拦截 ADB 安装，届时可在电视上从该目录本地安装。",
-                    color = MobileColors.Muted,
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
-                )
+        LanConfirmDialog(
+            title = "推送并安装到电视",
+            message = "会把当前红果TV 安装包推送到电视 /sdcard/Download/红果TV/，再尝试通过 ADB 安装。部分电视（TCL/雷鸟等）会拦截 ADB 安装，届时可在电视上从该目录本地安装。",
+            okText = "推送并安装",
+            onConfirm = {
+                installConfirm = false
+                scope.launch { AdbLink.installApp(context) }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    installConfirm = false
-                    scope.launch {
-                        AdbLink.installApp(context)
-                    }
-                }) { Text("开始", color = MobileColors.AccentText, fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { installConfirm = false }) { Text("取消", color = MobileColors.Muted) }
-            },
-            containerColor = MobileColors.Card,
+            onDismiss = { installConfirm = false },
         )
     }
 }
 
-/** 顶部状态 Hero：连接态用呼吸点 + 柔光电视图标，未连接态给出清晰定位。 */
+private enum class AdbSubPage { CONSOLE, APPS, FILES }
+
+/** 连接页表单草稿：跨越页面重组保留输入，不随 status 刷新被清空。 */
+private class AdbConnectState(initialHost: String, initialPort: String) {
+    var host by mutableStateOf(initialHost)
+    var port by mutableStateOf(initialPort)
+    var pairPort by mutableStateOf("")
+    var pairCode by mutableStateOf("")
+    var pairExpanded by mutableStateOf(false)
+    var localError by mutableStateOf("")
+    var pairError by mutableStateOf("")
+    var scanning by mutableStateOf(false)
+    var scanRuns by mutableIntStateOf(0)
+    var scannedHosts by mutableStateOf<List<String>>(emptyList())
+    var scanSummary by mutableStateOf("")
+}
+
 @Composable
-private fun AdbHero(
-    connected: Boolean,
-    model: String,
-    androidVersion: String,
-    busy: Boolean,
-    transferring: Boolean,
-    installing: Boolean,
+private fun AdbTopBarIcon(icon: ImageVector, desc: String, active: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        Modifier
+            .size(40.dp)
+            .clip(shape)
+            .background(if (active) MobileColors.SoftAccent else Color.Transparent)
+            .border(1.dp, if (active) MobileColors.AccentBorder else Color.Transparent, shape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            icon,
+            desc,
+            tint = if (active) MobileColors.AccentText else MobileColors.Ink,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 连接页：IP + 端口直连、自动扫描 IP、Android 11+ 无线调试配对
+// ──────────────────────────────────────────────────────────────────────────────
+
+@Composable
+private fun AdbConnectPage(
+    status: AdbLink.Status,
+    state: AdbConnectState,
+    onConnect: () -> Unit,
+    onPairConnect: () -> Unit,
+    onScan: () -> Unit,
+    onPickHost: (String) -> Unit,
 ) {
+    val busy = status.busy
+    val notice = state.localError
+        .ifBlank { state.pairError }
+        .ifBlank { if (!busy) status.message else "" }
+    val authIssue = notice.contains("未授权") || notice.contains("授权未")
+    val isError = state.localError.isNotBlank() || state.pairError.isNotBlank() ||
+        listOf("失败", "拦截", "拒绝", "超时", "找不到", "中断", "未授权", "授权未").any { status.message.contains(it) }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        AdbHero(
+            busy = busy,
+            transferring = status.transferring,
+            installing = status.installing,
+        )
+        AdbConnectCard(
+            status = status,
+            state = state,
+            onConnect = onConnect,
+            onPairConnect = onPairConnect,
+            onScan = onScan,
+            onPickHost = onPickHost,
+        )
+        if (authIssue) {
+            AdbAuthBanner()
+        } else if (notice.isNotBlank() && !status.transferring && !status.installing) {
+            AdbNotice(text = notice, isError = isError)
+        }
+        AdbGuideCard()
+        Text(
+            "仅局域网直连 · 不经云端 · 与红果TV 应用内配对互相独立",
+            color = MobileColors.Subtle,
+            fontSize = 11.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp),
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+/** 顶部状态 Hero：未连接时给出清晰定位与操作预期，连接 / 传输中切换状态点与文案。 */
+@Composable
+private fun AdbHero(busy: Boolean, transferring: Boolean, installing: Boolean) {
     val pulse = rememberInfiniteTransition(label = "adbPulse")
     val dotAlpha by pulse.animateFloat(
         initialValue = 0.4f, targetValue = 1f,
@@ -285,16 +443,14 @@ private fun AdbHero(
         animationSpec = infiniteRepeatable(tween(2200, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "adbHalo",
     )
+    val active = busy || transferring || installing
     Box(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(22.dp))
             .background(
                 Brush.linearGradient(
-                    listOf(
-                        MobileColors.SoftAccent,
-                        MobileColors.Card,
-                    ),
+                    listOf(MobileColors.SoftAccent, MobileColors.Card),
                 ),
             )
             .border(1.dp, MobileColors.Line, RoundedCornerShape(22.dp))
@@ -305,15 +461,15 @@ private fun AdbHero(
                 Box(
                     Modifier
                         .size(52.dp)
-                        .graphicsLayer { scaleX = if (connected) halo else 0.92f; scaleY = if (connected) halo else 0.92f }
+                        .graphicsLayer { scaleX = if (active) halo else 0.92f; scaleY = if (active) halo else 0.92f }
                         .clip(CircleShape)
-                        .background(MobileColors.Accent.copy(alpha = if (connected) 0.16f else 0.08f)),
+                        .background(MobileColors.Accent.copy(alpha = if (active) 0.16f else 0.08f)),
                 )
                 Box(
                     Modifier
                         .size(42.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(MobileColors.Accent.copy(alpha = if (connected) 0.9f else 0.55f)),
+                        .background(MobileColors.Accent.copy(alpha = if (active) 0.9f else 0.55f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(Icons.Rounded.Tv, null, tint = Color.White, modifier = Modifier.size(22.dp))
@@ -327,9 +483,11 @@ private fun AdbHero(
                             .size(7.dp)
                             .clip(CircleShape)
                             .background(
-                                if (busy) MobileColors.Gold
-                                else if (connected) MobileColors.Accent.copy(alpha = dotAlpha)
-                                else MobileColors.Muted,
+                                when {
+                                    transferring || installing -> MobileColors.Gold
+                                    busy -> MobileColors.Gold.copy(alpha = dotAlpha)
+                                    else -> MobileColors.Muted
+                                },
                             ),
                     )
                     Spacer(Modifier.width(7.dp))
@@ -338,27 +496,22 @@ private fun AdbHero(
                             transferring -> "正在传输安装包"
                             installing -> "正在安装"
                             busy -> "正在连接"
-                            connected -> "ADB 已连接"
                             else -> "任意安卓电视 · ADB"
                         },
-                        color = if (connected) MobileColors.AccentText else MobileColors.Muted,
+                        color = if (active) MobileColors.AccentText else MobileColors.Muted,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                     )
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (connected) model.ifBlank { "Android TV" } else "未安装红果TV 也能遥控与安装",
+                    "未安装红果TV 也能遥控与安装",
                     color = MobileColors.Ink,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    when {
-                        connected && androidVersion.isNotBlank() -> "Android $androidVersion · 遥控与安装已就绪"
-                        connected -> "遥控与安装已就绪"
-                        else -> "开启电视无线调试后直连 5555 端口"
-                    },
+                    "开启电视无线调试后直连 5555 端口",
                     color = MobileColors.Muted,
                     fontSize = 11.5.sp,
                 )
@@ -367,27 +520,18 @@ private fun AdbHero(
     }
 }
 
+/** 连接信息卡：IP + 端口直连、自动扫描 IP（结果点选回填）、可折叠的 Android 11+ 无线调试配对。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AdbConnectCard(
-    host: String,
-    onHostChange: (String) -> Unit,
-    port: String,
-    onPortChange: (String) -> Unit,
-    pairExpanded: Boolean,
-    onPairToggle: () -> Unit,
-    pairPort: String,
-    onPairPortChange: (String) -> Unit,
-    pairCode: String,
-    onPairCodeChange: (String) -> Unit,
-    busy: Boolean,
-    scanning: Boolean,
-    scannedHosts: List<String>,
-    scanMessage: String,
+    status: AdbLink.Status,
+    state: AdbConnectState,
+    onConnect: () -> Unit,
+    onPairConnect: () -> Unit,
     onScan: () -> Unit,
     onPickHost: (String) -> Unit,
-    onConnect: () -> Unit,
 ) {
+    val busy = status.busy
     Column(
         Modifier
             .fillMaxWidth()
@@ -400,28 +544,36 @@ private fun AdbConnectCard(
         Spacer(Modifier.height(14.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
-                value = host,
-                onValueChange = onHostChange,
+                value = state.host,
+                onValueChange = {
+                    state.host = it
+                    state.localError = ""
+                    state.pairError = ""
+                },
                 modifier = Modifier.weight(1f),
                 label = { Text("电视 IP", fontSize = 12.sp) },
                 placeholder = { Text("192.168.1.3", fontSize = 12.sp) },
                 singleLine = true,
+                textStyle = TextStyle(fontSize = 13.sp),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                 shape = RoundedCornerShape(14.dp),
-                colors = adbTextFieldColors(),
+                colors = adbFieldColors(),
             )
             Spacer(Modifier.width(8.dp))
             OutlinedTextField(
-                value = port,
-                onValueChange = onPortChange,
+                value = state.port,
+                onValueChange = {
+                    state.port = it.filter { c -> c.isDigit() }.take(5)
+                    state.localError = ""
+                },
                 modifier = Modifier.width(84.dp),
                 label = { Text("端口", fontSize = 12.sp) },
                 placeholder = { Text("5555", fontSize = 12.sp) },
                 singleLine = true,
+                textStyle = TextStyle(fontSize = 13.sp, textAlign = TextAlign.Center),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, textAlign = TextAlign.Center),
                 shape = RoundedCornerShape(14.dp),
-                colors = adbTextFieldColors(),
+                colors = adbFieldColors(),
             )
         }
         Spacer(Modifier.height(10.dp))
@@ -432,12 +584,12 @@ private fun AdbConnectCard(
                 .clip(RoundedCornerShape(14.dp))
                 .background(MobileColors.CanvasDeep)
                 .border(1.dp, MobileColors.Line, RoundedCornerShape(14.dp))
-                .clickable(enabled = !scanning, onClick = onScan)
+                .clickable(enabled = !state.scanning, onClick = onScan)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (scanning) {
+            if (state.scanning) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(14.dp),
                     strokeWidth = 1.8.dp,
@@ -448,14 +600,14 @@ private fun AdbConnectCard(
             }
             Spacer(Modifier.width(7.dp))
             Text(
-                if (scanning) "正在扫描局域网…" else "自动扫描 IP",
+                if (state.scanning) "正在扫描局域网…" else "自动扫描 IP",
                 color = MobileColors.InkSoft,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
             )
         }
         AnimatedVisibility(
-            visible = scannedHosts.isNotEmpty(),
+            visible = state.scanRuns > 0 && !state.scanning,
             enter = expandVertically(animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(160)),
             exit = shrinkVertically(animationSpec = tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(120)),
         ) {
@@ -468,60 +620,74 @@ private fun AdbConnectCard(
                     .border(1.dp, MobileColors.Line, RoundedCornerShape(14.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("局域网设备", color = MobileColors.Muted, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.weight(1f))
-                    Text("${scannedHosts.size} 台", color = MobileColors.Muted, fontSize = 11.sp)
-                }
-                Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    scannedHosts.forEach { ip ->
-                        val picked = host == ip
-                        Row(
-                            Modifier
-                                .height(32.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(if (picked) MobileColors.Accent.copy(alpha = 0.16f) else MobileColors.Canvas)
-                                .border(1.dp, if (picked) MobileColors.Accent else MobileColors.Line, RoundedCornerShape(50))
-                                .clickable { onPickHost(ip) }
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Rounded.Tv,
-                                null,
-                                tint = if (picked) MobileColors.Accent else MobileColors.Muted,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                ip,
-                                color = if (picked) MobileColors.AccentText else MobileColors.Ink,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                if (state.scannedHosts.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("局域网设备", color = MobileColors.Muted, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.weight(1f))
+                        Text("${state.scannedHosts.size} 台", color = MobileColors.Muted, fontSize = 11.sp)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        state.scannedHosts.forEach { ip ->
+                            val picked = state.host == ip
+                            Row(
+                                Modifier
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (picked) MobileColors.SoftAccent else MobileColors.Card)
+                                    .border(1.dp, if (picked) MobileColors.Accent else MobileColors.Line, RoundedCornerShape(50))
+                                    .clickable { onPickHost(ip) }
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Tv,
+                                    null,
+                                    tint = if (picked) MobileColors.Accent else MobileColors.Muted,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    ip,
+                                    color = if (picked) MobileColors.AccentText else MobileColors.Ink,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
+                } else {
+                    Text(
+                        "未发现开启无线调试的电视，请检查电视 ADB 开关与端口（Android 11+ 无线调试端口随机，可手动填写）",
+                        color = MobileColors.Muted,
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
+                if (state.scanSummary.isNotBlank()) {
+                    Spacer(Modifier.height(7.dp))
+                    Text(
+                        state.scanSummary,
+                        color = MobileColors.Subtle,
+                        fontSize = 10.5.sp,
+                        lineHeight = 16.sp,
+                    )
                 }
             }
-        }
-        if (scanMessage.isNotBlank()) {
-            Spacer(Modifier.height(8.dp))
-            Text(scanMessage, color = MobileColors.Muted, fontSize = 11.5.sp)
         }
         Spacer(Modifier.height(10.dp))
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onPairToggle)
+                .clickable(enabled = !busy) { state.pairExpanded = !state.pairExpanded }
                 .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                if (pairExpanded) "收起无线调试配对" else "Android 11+ 无线调试配对（可选）",
+                if (state.pairExpanded) "收起无线调试配对" else "Android 11+ 无线调试配对（可选）",
                 color = MobileColors.AccentText,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -533,11 +699,11 @@ private fun AdbConnectCard(
                 tint = MobileColors.Accent,
                 modifier = Modifier
                     .size(16.dp)
-                    .graphicsLayer { rotationZ = if (pairExpanded) 90f else 0f },
+                    .graphicsLayer { rotationZ = if (state.pairExpanded) 90f else 0f },
             )
         }
         AnimatedVisibility(
-            visible = pairExpanded,
+            visible = state.pairExpanded,
             enter = expandVertically(animationSpec = tween(280, easing = FastOutSlowInEasing)) + fadeIn(tween(200)),
             exit = shrinkVertically(animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeOut(tween(150)),
         ) {
@@ -545,38 +711,92 @@ private fun AdbConnectCard(
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
-                        value = pairPort,
-                        onValueChange = onPairPortChange,
+                        value = state.pairPort,
+                        onValueChange = {
+                            state.pairPort = it.filter { c -> c.isDigit() }.take(5)
+                            state.pairError = ""
+                        },
                         modifier = Modifier.weight(1f),
                         label = { Text("配对端口", fontSize = 12.sp) },
                         placeholder = { Text("如 37412", fontSize = 12.sp) },
                         singleLine = true,
+                        textStyle = TextStyle(fontSize = 13.sp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         shape = RoundedCornerShape(14.dp),
-                        colors = adbTextFieldColors(),
+                        colors = adbFieldColors(),
                     )
                     Spacer(Modifier.width(8.dp))
                     OutlinedTextField(
-                        value = pairCode,
-                        onValueChange = onPairCodeChange,
+                        value = state.pairCode,
+                        onValueChange = {
+                            state.pairCode = it.filter { c -> c.isDigit() }.take(6)
+                            state.pairError = ""
+                        },
                         modifier = Modifier.width(110.dp),
                         label = { Text("配对码", fontSize = 12.sp) },
                         placeholder = { Text("6 位", fontSize = 12.sp) },
                         singleLine = true,
+                        textStyle = TextStyle(fontSize = 13.sp, textAlign = TextAlign.Center),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         shape = RoundedCornerShape(14.dp),
-                        colors = adbTextFieldColors(),
+                        colors = adbFieldColors(),
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "配对地址沿用上方电视 IP，配对端口与 6 位配对码以电视「无线调试 → 使用配对码配对设备」显示为准；配对成功后自动连接。",
+                    color = MobileColors.Muted,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                AdbGhostButton(
+                    text = "配对并连接",
+                    onClick = onPairConnect,
+                    icon = Icons.Rounded.Security,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 44.dp,
+                    fontSize = 12.5.sp,
+                )
             }
         }
         Spacer(Modifier.height(16.dp))
-        AdbActionButton(
-            label = if (busy) "连接中…" else "连接电视",
+        AdbAccentButton(
+            text = if (busy) "连接中…" else "连接电视",
+            onClick = onConnect,
             icon = Icons.Rounded.Tv,
             enabled = !busy,
-            onClick = onConnect,
             modifier = Modifier.fillMaxWidth(),
+            height = 50.dp,
+            fontSize = 14.sp,
+        )
+    }
+}
+
+/** ADB 尚未授权时的强调横幅：说明电视弹窗与无线调试配对两种授权路径。 */
+@Composable
+private fun AdbAuthBanner() {
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color(0x1AE79B3A))
+            .border(1.dp, Color(0x66E79B3A), shape)
+            .padding(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Security, null, tint = Color(0xFFE79B3A), modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(7.dp))
+            Text("ADB 尚未获得电视授权", color = MobileColors.Ink, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "请在电视弹窗勾选「始终允许使用这台计算机」，或在下方通过 Android 11+ 无线调试配对码完成授权。应用内配对不等于 ADB 授权。",
+            color = MobileColors.Muted,
+            fontSize = 11.5.sp,
+            lineHeight = 17.sp,
         )
     }
 }
@@ -597,7 +817,7 @@ private fun AdbGuideCard() {
     ) {
         Text("怎么开启电视 ADB", color = MobileColors.Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
-        steps.forEachIndexed { i, step ->
+        steps.forEachIndexed { index, step ->
             Row(verticalAlignment = Alignment.Top) {
                 Box(
                     Modifier
@@ -606,362 +826,31 @@ private fun AdbGuideCard() {
                         .background(MobileColors.SoftAccent),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("${i + 1}", color = MobileColors.AccentText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text("${index + 1}", color = MobileColors.AccentText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(step, color = MobileColors.Muted, fontSize = 11.5.sp, lineHeight = 17.sp, modifier = Modifier.weight(1f))
-            }
-            if (i < steps.lastIndex) Spacer(Modifier.height(7.dp))
-        }
-    }
-}
-
-/** 连接后遥控盘：紧凑十字方向键 + 居中 OK，下方两行等宽功能键（返回/主页、音量减/音量加）。 */
-@Composable
-private fun AdbRemoteCard(enabled: Boolean, onKey: (Int) -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .mobileCard(20.dp)
-            .padding(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.Tv, null, tint = MobileColors.Accent, modifier = Modifier.size(17.dp))
-            Spacer(Modifier.width(7.dp))
-            Text("电视遥控", color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.weight(1f))
-            Text("无需安装红果TV", color = MobileColors.Muted, fontSize = 11.sp)
-        }
-        Spacer(Modifier.height(16.dp))
-        // 淡色十字底托把五个方向键连成一个整体，按键紧凑对称，不再松垮散开。
-        Box(Modifier.size(180.dp), contentAlignment = Alignment.Center) {
-            Box(
-                Modifier
-                    .width(56.dp)
-                    .height(180.dp)
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(MobileColors.SoftAccent),
-            )
-            Box(
-                Modifier
-                    .width(180.dp)
-                    .height(56.dp)
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(MobileColors.SoftAccent),
-            )
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Spacer(Modifier.size(56.dp))
-                    AdbKeyButton(Icons.Rounded.ArrowDropUp, "上", enabled, KeyEvent.KEYCODE_DPAD_UP, onKey, iconRotation = 0f)
-                    Spacer(Modifier.size(56.dp))
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AdbKeyButton(Icons.Rounded.ArrowDropUp, "左", enabled, KeyEvent.KEYCODE_DPAD_LEFT, onKey, iconRotation = -90f)
-                    AdbKeyButton(Icons.Rounded.Check, "确定", enabled, KeyEvent.KEYCODE_DPAD_CENTER, onKey, accent = true)
-                    AdbKeyButton(Icons.Rounded.ArrowDropUp, "右", enabled, KeyEvent.KEYCODE_DPAD_RIGHT, onKey, iconRotation = 90f)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Spacer(Modifier.size(56.dp))
-                    AdbKeyButton(Icons.Rounded.ArrowDropUp, "下", enabled, KeyEvent.KEYCODE_DPAD_DOWN, onKey, iconRotation = 180f)
-                    Spacer(Modifier.size(56.dp))
-                }
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AdbKeyButton(Icons.Rounded.ArrowBackIosNew, "返回", enabled, KeyEvent.KEYCODE_BACK, onKey, modifier = Modifier.weight(1f), compact = true)
-            AdbKeyButton(Icons.Rounded.Home, "主页", enabled, KeyEvent.KEYCODE_HOME, onKey, modifier = Modifier.weight(1f), compact = true)
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AdbKeyButton(Icons.AutoMirrored.Rounded.VolumeDown, "音量减", enabled, KeyEvent.KEYCODE_VOLUME_DOWN, onKey, modifier = Modifier.weight(1f), compact = true)
-            AdbKeyButton(Icons.AutoMirrored.Rounded.VolumeUp, "音量加", enabled, KeyEvent.KEYCODE_VOLUME_UP, onKey, modifier = Modifier.weight(1f), compact = true)
-        }
-    }
-}
-
-@Composable
-private fun AdbKeyButton(
-    icon: ImageVector,
-    desc: String,
-    enabled: Boolean,
-    keyCode: Int,
-    onKey: (Int) -> Unit,
-    accent: Boolean = false,
-    modifier: Modifier = Modifier,
-    compact: Boolean = false,
-    iconRotation: Float = 0f,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed && enabled) 0.91f else 1f, tween(120, easing = FastOutSlowInEasing), label = "adbKeyPress")
-    val shape = if (compact) RoundedCornerShape(14.dp) else CircleShape
-    Box(
-        modifier
-            .then(if (compact) Modifier else Modifier.size(56.dp))
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(shape)
-            .background(if (accent) MobileColors.Accent else if (compact) MobileColors.CanvasDeep else MobileColors.Card)
-            .border(1.dp, if (accent) MobileColors.Accent else MobileColors.Line, shape)
-            .clickable(enabled = enabled, interactionSource = interaction, indication = null) { onKey(keyCode) },
-        contentAlignment = Alignment.Center,
-    ) {
-        if (compact) {
-            Row(
-                Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-            ) {
-                Icon(icon, desc, tint = MobileColors.InkSoft, modifier = Modifier.size(17.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(desc, color = MobileColors.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            }
-        } else if (accent) {
-            Text("OK", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        } else {
-            Icon(
-                icon, desc,
-                tint = MobileColors.Ink,
-                modifier = Modifier
-                    .size(24.dp)
-                    .graphicsLayer { rotationZ = iconRotation },
-            )
-        }
-    }
-}
-
-/** 安装与启动：区分「已安装 / 可安装 / 厂商拦截本地安装」三种状态。 */
-@Composable
-private fun AdbInstallCard(
-    status: AdbLink.Status,
-    onInstall: () -> Unit,
-    onLaunch: () -> Unit,
-    onRefresh: () -> Unit,
-    onDisconnect: () -> Unit,
-    onOpenInstaller: () -> Unit,
-) {
-    val progress by animateFloatAsState(
-        targetValue = status.transferPercent.coerceAtLeast(0) / 100f,
-        animationSpec = tween(160, easing = FastOutSlowInEasing),
-        label = "adbTransferProgress",
-    )
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .mobileCard(20.dp)
-            .padding(16.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.Download, null, tint = MobileColors.Accent, modifier = Modifier.size(17.dp))
-            Spacer(Modifier.width(7.dp))
-            Text("安装与启动", color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.weight(1f))
-            if (status.appInstalled) {
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(99.dp))
-                        .background(MobileColors.SoftAccent)
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text("已安装", color = MobileColors.AccentText, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            when {
-                status.appInstalled -> "电视已安装红果TV，可启动后回「连接电视」配对解锁视频流转与数据同步。"
-                status.installBlocked && status.installerOpened ->
-                    "电视系统拦截了 ADB 安装，已在电视上打开系统安装界面，请用遥控器确认。"
-                status.installBlocked ->
-                    "电视系统拦截了 ADB 安装，APK 已推送到电视本地目录，可点下方「在电视上打开安装」或在文件管理中打开。"
-                status.installerOpened ->
-                    "ADB 静默安装未完成，已在电视上打开系统安装界面，请用遥控器确认。"
-                else -> "把当前安装包推送到电视 /sdcard/Download/红果TV/ 并尝试安装。"
-            },
-            color = MobileColors.Muted,
-            fontSize = 11.5.sp,
-            lineHeight = 17.sp,
-        )
-        if (status.transferring || status.installing) {
-            Spacer(Modifier.height(12.dp))
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MobileColors.CanvasDeep)
-                    .border(1.dp, MobileColors.Line, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                // 进度条走到 100% 即淡入「正在安装」，两个子阶段保持同高，切换不跳动。
-                Crossfade(
-                    targetState = status.installing,
-                    animationSpec = tween(180, easing = FastOutSlowInEasing),
-                    label = "adbInstallPhase",
-                ) { installing ->
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                if (installing) "正在安装" else "传输安装包",
-                                color = MobileColors.Ink,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Spacer(Modifier.weight(1f))
-                            if (installing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(15.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MobileColors.Accent,
-                                )
-                            } else if (status.transferPercent >= 0) {
-                                Text(
-                                    "${status.transferPercent}%",
-                                    color = MobileColors.AccentText,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(CircleShape)
-                                .background(MobileColors.Line),
-                        ) {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth(if (installing) 1f else progress)
-                                    .height(6.dp)
-                                    .clip(CircleShape)
-                                    .background(MobileColors.Accent),
-                            )
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            if (installing) {
-                                "正在电视上安装，完成后可启动并配对，请稍候…"
-                            } else if (status.totalBytes > 0L) {
-                                buildString {
-                                    append(formatAdbMb(status.transferredBytes))
-                                    append(" / ").append(formatAdbMb(status.totalBytes))
-                                    if (status.speedText.isNotBlank()) append(" · ").append(status.speedText)
-                                }
-                            } else {
-                                "正在准备安装包…"
-                            },
-                            color = MobileColors.Muted,
-                            fontSize = 11.sp,
-                        )
-                    }
-                }
-            }
-        }
-        if (!status.appInstalled && !status.busy && status.apkPathOnTv.isNotBlank()) {
-            Spacer(Modifier.height(10.dp))
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MobileColors.SoftAccent)
-                    .border(1.dp, MobileColors.AccentBorder, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            ) {
                 Text(
-                    "本地安装路径：${status.apkPathOnTv}\n" + if (status.installerOpened) {
-                        "已在电视上唤起系统安装器，请用遥控器确认；若界面被关闭，可点下方按钮重新打开。"
-                    } else {
-                        "可点下方「在电视上打开安装」唤起系统安装器，也可在电视「文件管理」中打开，装完点刷新。"
-                    },
-                    color = MobileColors.AccentText,
+                    step,
+                    color = MobileColors.Muted,
                     fontSize = 11.5.sp,
                     lineHeight = 17.sp,
+                    modifier = Modifier.weight(1f),
                 )
             }
-            Spacer(Modifier.height(8.dp))
-            AdbActionButton(
-                label = if (status.installerOpened) "再次在电视上打开安装" else "在电视上打开安装",
-                icon = Icons.Rounded.Tv,
-                enabled = !status.busy,
-                onClick = onOpenInstaller,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (index < steps.lastIndex) Spacer(Modifier.height(7.dp))
         }
-        Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (status.appInstalled) {
-                AdbActionButton(
-                    label = "启动红果TV", icon = Icons.Rounded.PlayArrow,
-                    enabled = !status.busy, onClick = onLaunch, modifier = Modifier.weight(1f),
-                )
-            } else {
-                AdbActionButton(
-                    label = if (status.busy) "处理中…" else "推送并安装",
-                    icon = Icons.Rounded.Download,
-                    enabled = !status.busy, onClick = onInstall, modifier = Modifier.weight(1f),
-                )
-            }
-            AdbSecondaryButton(
-                label = "刷新状态", icon = Icons.Rounded.Refresh,
-                enabled = !status.busy, onClick = onRefresh,
-            )
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clickable(enabled = !status.busy, onClick = onDisconnect)
-                .padding(vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Text("断开 ADB 连接", color = MobileColors.Muted, fontSize = 12.5.sp)
-        }
-    }
-}
-
-@Composable
-private fun AdbNextStepCard(installed: Boolean) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .mobileCard(20.dp)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-    ) {
-        Text(
-            if (installed) "下一步 · 配对解锁完整互动" else "ADB 能做什么",
-            color = MobileColors.Ink,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(5.dp))
-        Text(
-            if (installed) {
-                "回「连接电视」页输入电视「互联」里的 6 位配对码，即可使用视频流转、手机播控、数据同步与传送文件。"
-            } else {
-                "未装红果TV 时可通过 ADB 遥控电视、推送安装包；安装并配对后，解锁视频流转、播控、数据同步与文件传送。"
-            },
-            color = MobileColors.Muted,
-            fontSize = 11.5.sp,
-            lineHeight = 17.sp,
-        )
     }
 }
 
 @Composable
 private fun AdbNotice(text: String, isError: Boolean) {
+    val shape = RoundedCornerShape(14.dp)
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(shape)
             .background(if (isError) MobileColors.Card else MobileColors.SoftAccent)
-            .border(1.dp, if (isError) MobileColors.Line else MobileColors.AccentBorder, RoundedCornerShape(14.dp))
+            .border(1.dp, if (isError) MobileColors.Line else MobileColors.AccentBorder, shape)
             .padding(horizontal = 13.dp, vertical = 10.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -978,73 +867,9 @@ private fun AdbNotice(text: String, isError: Boolean) {
             color = if (isError) MobileColors.Ink else MobileColors.AccentText,
             fontSize = 11.5.sp,
             lineHeight = 17.sp,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
     }
 }
-
-@Composable
-private fun AdbActionButton(
-    label: String,
-    icon: ImageVector,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed && enabled) 0.97f else 1f, tween(130, easing = FastOutSlowInEasing), label = "adbBtnPress")
-    Row(
-        modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (enabled) MobileColors.Accent else MobileColors.Line)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, null, tint = Color.White, modifier = Modifier.size(17.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
-@Composable
-private fun AdbSecondaryButton(
-    label: String,
-    icon: ImageVector,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    Row(
-        Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(MobileColors.CanvasDeep)
-            .border(1.dp, MobileColors.Line, RoundedCornerShape(14.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, null, tint = MobileColors.InkSoft, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(5.dp))
-        Text(label, color = MobileColors.InkSoft, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-@Composable
-private fun adbTextFieldColors() = androidx.compose.material3.TextFieldDefaults.colors(
-    focusedTextColor = MobileColors.Ink,
-    unfocusedTextColor = MobileColors.Ink,
-    focusedContainerColor = MobileColors.CanvasDeep,
-    unfocusedContainerColor = MobileColors.CanvasDeep,
-    focusedIndicatorColor = MobileColors.Accent,
-    // 未聚焦也保持可见描边，与项目其它输入框一致，用户一眼能看出这是可输入区域。
-    unfocusedIndicatorColor = MobileColors.Muted.copy(alpha = 0.55f),
-    focusedLabelColor = MobileColors.Accent,
-    unfocusedLabelColor = MobileColors.Muted,
-    cursorColor = MobileColors.Accent,
-)
-
-private fun formatAdbMb(bytes: Long): String =
-    "%.1f MB".format(bytes / (1024.0 * 1024.0))

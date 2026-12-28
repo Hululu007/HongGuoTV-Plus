@@ -233,16 +233,18 @@ class LanFrameCipher(
     private val sendLock = Any()
     private var sendCounter = 0L
     @Volatile private var recvMaxCounter = -1L
+    // Cipher.getInstance 开销不小（尤其大文件逐块加解密）；同一方向复用实例，每帧只重新 init(nonce)。
+    private val sendCipher = Cipher.getInstance("AES/GCM/NoPadding")
+    private val recvCipher = Cipher.getInstance("AES/GCM/NoPadding")
 
     fun seal(baseFlags: Int, plain: ByteArray): ByteArray = synchronized(sendLock) {
         val counter = sendCounter++
         val nonce = ByteArray(LanCrypto.NONCE_BYTES)
         System.arraycopy(sendPrefix, 0, nonce, 0, 4)
         for (i in 0..7) nonce[4 + i] = (counter shr (56 - 8 * i)).toByte()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, sendKeySpec, GCMParameterSpec(LanCrypto.TAG_BYTES * 8, nonce))
-        cipher.updateAAD(byteArrayOf(baseFlags.toByte()))
-        nonce + cipher.doFinal(plain)
+        sendCipher.init(Cipher.ENCRYPT_MODE, sendKeySpec, GCMParameterSpec(LanCrypto.TAG_BYTES * 8, nonce))
+        sendCipher.updateAAD(byteArrayOf(baseFlags.toByte()))
+        nonce + sendCipher.doFinal(plain)
     }
 
     @Synchronized
@@ -256,10 +258,9 @@ class LanFrameCipher(
         if (counter <= recvMaxCounter) throw IOException("重放或乱序帧")
         val nonce = sealed.copyOfRange(0, LanCrypto.NONCE_BYTES)
         val body = sealed.copyOfRange(LanCrypto.NONCE_BYTES, sealed.size)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, recvKeySpec, GCMParameterSpec(LanCrypto.TAG_BYTES * 8, nonce))
-        cipher.updateAAD(byteArrayOf(baseFlags.toByte()))
-        val plain = cipher.doFinal(body)
+        recvCipher.init(Cipher.DECRYPT_MODE, recvKeySpec, GCMParameterSpec(LanCrypto.TAG_BYTES * 8, nonce))
+        recvCipher.updateAAD(byteArrayOf(baseFlags.toByte()))
+        val plain = recvCipher.doFinal(body)
         recvMaxCounter = counter
         return plain
     }

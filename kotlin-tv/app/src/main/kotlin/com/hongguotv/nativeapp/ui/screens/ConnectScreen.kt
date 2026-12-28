@@ -24,11 +24,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -91,6 +95,7 @@ import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.CastPhase
 import com.hongguotv.nativeapp.ui.data.CastState
 import com.hongguotv.nativeapp.ui.data.LanState
+import com.hongguotv.nativeapp.ui.data.TrustedPhone
 import com.hongguotv.nativeapp.ui.idleAware
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Ink
@@ -498,6 +503,7 @@ private fun PhoneLinkStatus(
 ) {
     val lan by vm.lan.state.collectAsStateWithLifecycle()
     val peer = lan.connected
+    var showDevices by remember { mutableStateOf(false) }
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             ConnectDot(if (peer != null) Gold.Core else if (lan.available) Gold.Core else Rouge.Bright)
@@ -542,8 +548,178 @@ private fun PhoneLinkStatus(
             if (peer != null) {
                 Spacer(Modifier.width(d(12)))
                 ConnectAction("数据同步", Icons.Rounded.CloudSync, actionFocus, onSync)
+            } else {
+                // 只在未连接时提供设备管理入口：避免误删当前正在连接的手机。
+                Spacer(Modifier.width(d(12)))
+                ConnectAction("设备管理", Icons.Rounded.PhoneAndroid, actionFocus) { showDevices = true }
             }
         }
+    }
+    if (showDevices) {
+        TrustedPhonesDialog(
+            phones = lan.trustedPhones,
+            onRemove = { id -> vm.lan.removeTrustedPhone(id) },
+            onDismiss = { showDevices = false },
+        )
+    }
+}
+
+/** 电视端「设备管理」弹窗：展示已配对手机，按确定键一次即可移除信任。 */
+@Composable
+private fun TrustedPhonesDialog(
+    phones: List<TrustedPhone>,
+    onRemove: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val firstFocus = remember { FocusRequester() }
+    // 进入弹窗焦点落首行；列表缩短后重新落回首行，遥控器不丢焦点。
+    LaunchedEffect(phones.size) {
+        repeat(20) {
+            if (firstFocus.tryRequestFocus()) return@LaunchedEffect
+            withFrameNanos { }
+        }
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth(0.58f)
+                .widthIn(max = d(700))
+                .idleAware()
+                .clip(RoundedCornerShape(d(26)))
+                .background(Brush.verticalGradient(listOf(Color(0xFF171B24), Color(0xFF0C0F17))))
+                .border(d(1f), Gold.Core.copy(alpha = 0.22f), RoundedCornerShape(d(26)))
+                .padding(d(26)),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.width(d(22)).height(d(2)).clip(RoundedCornerShape(99.dp))
+                                .background(Brush.horizontalGradient(listOf(Rouge.Bright, Gold.Core))),
+                        )
+                        Spacer(Modifier.width(d(8)))
+                        Text(
+                            "TRUSTED DEVICES",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Gold.Core,
+                            letterSpacing = 1.6.sp,
+                        )
+                    }
+                    Spacer(Modifier.height(d(10)))
+                    Text(
+                        "设备管理",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = Paper.Pure,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(d(6)))
+                    Text(
+                        "已配对手机 ${phones.size} 台 · 按确定键直接移除，下次需重新输入电视上的配对码",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Paper.Tertiary,
+                    )
+                }
+                RoundIconButton(Icons.Rounded.Close, onDismiss, size = d(40), iconSize = d(17), contentDescription = "关闭")
+            }
+            Spacer(Modifier.height(d(18)))
+            when {
+                phones.isEmpty() -> {
+                    Text(
+                        "暂无已配对手机",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Paper.Tertiary,
+                        modifier = Modifier.padding(vertical = d(18)),
+                    )
+                }
+                else -> {
+                    LazyColumn(
+                        Modifier.fillMaxWidth().heightIn(max = d(400)),
+                        verticalArrangement = Arrangement.spacedBy(d(10)),
+                    ) {
+                        itemsIndexed(phones, key = { _, p -> p.id }) { index, phone ->
+                            TrustedPhoneRow(
+                                phone = phone,
+                                focusRequester = if (index == 0) firstFocus else null,
+                            ) { onRemove(phone.id) }
+                        }
+                    }
+                    Spacer(Modifier.height(d(12)))
+                    Text(
+                        "移除后该手机再次连接时需重新输入配对码；其它已配对手机不受影响。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Paper.Tertiary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrustedPhoneRow(
+    phone: TrustedPhone,
+    focusRequester: FocusRequester? = null,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shortId = phone.id.takeLast(6).ifBlank { phone.id.take(6) }
+    val displayName = phone.name.trim().ifBlank { "未命名手机" }
+    val pairedAt = remember(phone.pairedAt) {
+        if (phone.pairedAt > 0L) {
+            java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(phone.pairedAt))
+        } else ""
+    }
+    val subtitle = listOfNotNull(
+        phone.address.trim().takeIf { it.isNotBlank() },
+        pairedAt.takeIf { it.isNotBlank() }?.let { "配对于 $it" },
+        "ID $shortId",
+    ).joinToString(" · ")
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(d(16)))
+            .background(if (focused) Color(0x1FFFFFFF) else Color(0x0AFFFFFF))
+            .border(d(1.2f), if (focused) Gold.Core else Ink.LineSoft, RoundedCornerShape(d(16)))
+            .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = d(16), vertical = d(12)),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.Rounded.PhoneAndroid,
+            null,
+            tint = if (focused) Gold.Core else Paper.Secondary,
+            modifier = Modifier.size(d(22)),
+        )
+        Spacer(Modifier.width(d(12)))
+        Column(Modifier.weight(1f)) {
+            Text(
+                displayName,
+                style = MaterialTheme.typography.titleSmall,
+                color = Paper.Pure,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(d(4)))
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = Paper.Tertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(d(10)))
+        Text(
+            "移除",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (focused) Gold.Core else Rouge.Bright,
+        )
     }
 }
 
@@ -829,7 +1005,6 @@ private fun ConnectAction(
             .background(if (focused) Color(0x24FFFFFF) else Color(0x0BFFFFFF))
             .border(d(1.2f), if (focused) Gold.Core else Ink.LineSoft, RoundedCornerShape(d(12)))
             .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
-            .focusable(interactionSource = interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = d(16), vertical = d(9)),
         verticalAlignment = Alignment.CenterVertically,

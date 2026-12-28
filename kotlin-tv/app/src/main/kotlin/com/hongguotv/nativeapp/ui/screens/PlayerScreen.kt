@@ -72,6 +72,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -817,10 +818,8 @@ internal fun PlayerScreen(
         val rotation = session.screenRotation
         val config = LocalConfiguration.current
         val swapped = rotation.degree % 180 != 0
-        // surface 类型分流：0° 用 SurfaceView（合成更轻、避免 TextureView 的额外一层合成开销），
+        // surface 类型分流：0° 默认用 SurfaceView（合成更轻，避免 TextureView 的额外一层合成开销），
         // 非 0° 旋转用 TextureView（SurfaceView 的 View.rotation 在部分系统上不可靠）。
-        // 该布尔值是 AndroidView 的 key：跨边界（0°↔非0°）时重建 view，让 surface 类型真正切换；
-        // 非 0° 之间（90↔180↔270）key 不变，只更新角度不重建。
         val needsTexture = rotation.degree != 0
         // 横屏 TV：90/270° 时把 view 布局宽高对调（宽=屏高、高=屏宽），旋转后视觉尺寸正好铺满屏幕。
         // 尺寸交给 Compose modifier 控制（fillMaxSize 或交换后的尺寸）——AndroidView 的 measure
@@ -2218,6 +2217,11 @@ internal fun PlayerScreen(
             onDismiss = { qualityDialog = false },
             rotation = controlRotation,
         )
+    }
+    // 打开倍速面板时把会话倍速重新下发一次：若播放器实际倍速与会话值不一致（如重建后丢速），
+    // 面板一打开就自动校准，不必先切到别的档再切回来。
+    LaunchedEffect(speedDialog) {
+        if (speedDialog) session.reapplySpeed()
     }
     if (speedDialog) {
         SliderDialog(

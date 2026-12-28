@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -25,12 +26,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -41,7 +46,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 /**
- * 手机端「连接电视设置」：五个自动化开关 + 弹幕位置 + 设备信任列表。
+ * 手机端「连接电视设置」：自动化开关、设备信任列表。
  *
  * 从「连接电视」顶栏右侧齿轮进入，设置即时生效并持久化（[LanPrefs]），仅作用于局域网互动。
  */
@@ -52,6 +57,8 @@ fun MobileLanSettingsScreen(
 ) {
     val context = LocalContext.current
     val lanState by vm.lan.state.collectAsStateWithLifecycle()
+    var pendingDelete by remember { mutableStateOf<TrustedTv?>(null) }
+
     Column(
         Modifier
             .fillMaxSize()
@@ -63,144 +70,131 @@ fun MobileLanSettingsScreen(
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            MobileSwitchRow(
-                title = "自动连接电视",
-                subtitle = "回到同一 Wi-Fi 自动重连上次电视，免输配对码",
-                checked = LanPrefs.autoConnect,
-                onCheckedChange = { LanPrefs.setAutoConnect(context, it) },
-            )
-            MobileSwitchRow(
-                title = "自动同步数据",
-                subtitle = "连接后自动同步收藏、历史、预约与观看进度",
-                checked = LanPrefs.autoSync,
-                onCheckedChange = { LanPrefs.setAutoSync(context, it) },
-            )
-            MobileSwitchRow(
-                title = "自动流转在看视频",
-                subtitle = "进入全屏观看时自动把当前进度流转到电视继续播",
-                checked = LanPrefs.autoHandoff,
-                onCheckedChange = { LanPrefs.setAutoHandoff(context, it) },
-            )
-            MobileSwitchRow(
-                title = "自动流转最近观看",
-                subtitle = "连上电视且电视未在播时，把手机历史里最近观看的一条流转到电视；电视在播不打断",
-                checked = LanPrefs.autoFlowRecent,
-                onCheckedChange = { LanPrefs.setAutoFlowRecent(context, it) },
-            )
-            MobileSwitchRow(
-                title = "同步观看统计",
-                subtitle = "同步观看时长与时段；关闭后两端统计各自独立，互不影响",
-                checked = LanPrefs.syncWatchStats,
-                onCheckedChange = { LanPrefs.setSyncWatchStats(context, it) },
-            )
-            LanDanmakuPositionRow(
-                selected = LanPrefs.danmakuPosition,
-                onSelect = { LanPrefs.setDanmakuPosition(context, it) },
-            )
+            LanSettingSectionHead("自动化")
+            LanSettingGroup {
+                MobileSwitchRow(
+                    title = "自动连接电视",
+                    subtitle = "回到同一 Wi-Fi 自动重连上次电视，免输配对码",
+                    checked = LanPrefs.autoConnect,
+                    onCheckedChange = { LanPrefs.setAutoConnect(context, it) },
+                )
+                LanSettingDivider()
+                MobileSwitchRow(
+                    title = "自动同步数据",
+                    subtitle = "连接后自动同步收藏、历史、预约与观看进度",
+                    checked = LanPrefs.autoSync,
+                    onCheckedChange = { LanPrefs.setAutoSync(context, it) },
+                )
+                LanSettingDivider()
+                MobileSwitchRow(
+                    title = "自动流转在看视频",
+                    subtitle = "进入全屏观看时自动把当前进度流转到电视继续播",
+                    checked = LanPrefs.autoHandoff,
+                    onCheckedChange = { LanPrefs.setAutoHandoff(context, it) },
+                )
+                LanSettingDivider()
+                MobileSwitchRow(
+                    title = "自动流转最近观看",
+                    subtitle = "连上电视且电视未在播时，把手机最近观看流转到电视；电视在播不打断",
+                    checked = LanPrefs.autoFlowRecent,
+                    onCheckedChange = { LanPrefs.setAutoFlowRecent(context, it) },
+                )
+                LanSettingDivider()
+                MobileSwitchRow(
+                    title = "同步观看统计",
+                    subtitle = "同步观看时长与时段；关闭后两端统计各自独立",
+                    checked = LanPrefs.syncWatchStats,
+                    onCheckedChange = { LanPrefs.setSyncWatchStats(context, it) },
+                )
+            }
 
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "设备信任列表",
-                color = MobileColors.Ink,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-            Text(
-                "已连接过并信任的电视，免输配对码；删除后需重新配对",
-                color = MobileColors.Muted,
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-            val trusted = lanState.trustedDevices
-            if (trusted.isEmpty()) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(MobileColors.Card)
-                        .padding(horizontal = 16.dp, vertical = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("暂无信任的电视 · 配对连接后会出现在这里", color = MobileColors.Subtle, fontSize = 13.sp)
-                }
-            } else {
-                trusted.forEach { tv ->
-                    LanTrustedDeviceRow(
-                        device = tv,
-                        connected = lanState.connected?.id == tv.id,
-                        onDelete = { vm.lan.removeTrustedTv(tv.id) },
+            LanSettingSectionHead("设备信任列表", meta = "免输配对码")
+            LanSettingGroup {
+                val trusted = lanState.trustedDevices
+                if (trusted.isEmpty()) {
+                    Text(
+                        "暂无信任的电视 · 配对连接后会出现在这里",
+                        color = MobileColors.Subtle,
+                        fontSize = 12.5.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
                     )
+                } else {
+                    trusted.forEachIndexed { index, tv ->
+                        if (index > 0) LanSettingDivider()
+                        LanTrustedDeviceRow(
+                            device = tv,
+                            connected = lanState.connected?.id == tv.id,
+                            onDelete = { pendingDelete = tv },
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(4.dp))
             Text(
-                "设置即时生效 · 仅局域网，不经云端",
+                "设置即时生效并持久化 · 仅作用于局域网互动，不经云端",
                 color = MobileColors.Subtle,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(horizontal = 4.dp),
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp),
             )
+        }
+    }
+
+    pendingDelete?.let { target ->
+        LanConfirmDialog(
+            title = "删除信任设备",
+            message = "确认删除「${target.name}」？\n删除后再次连接需要重新配对或输入配对码。",
+            okText = "删除",
+            danger = true,
+            onConfirm = {
+                vm.lan.removeTrustedTv(target.id)
+                vm.toast("已移除 ${target.name}")
+                pendingDelete = null
+            },
+            onDismiss = { pendingDelete = null },
+        )
+    }
+}
+
+@Composable
+private fun LanSettingSectionHead(title: String, meta: String? = null) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.weight(1f))
+        if (meta != null) {
+            Text(meta, color = MobileColors.Subtle, fontSize = 11.sp, fontWeight = FontWeight.Medium)
         }
     }
 }
 
-/** 跨端弹幕落点区域：四档均为「所选区域内随机选行」，不是固定单行，避免与官方弹幕抢轨道。 */
 @Composable
-private fun LanDanmakuPositionRow(
-    selected: Int,
-    onSelect: (Int) -> Unit,
-) {
-    val options = listOf("随机", "屏幕上部", "屏幕中部", "屏幕下部")
+private fun LanSettingGroup(content: @Composable () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(MobileColors.Card)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .mobileCard(18.dp)
+            .padding(vertical = 3.dp),
     ) {
-        Text("弹幕位置", color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "发到电视的弹幕在对应区域内随机落点 · 字号与颜色跟随播放页设置",
-            color = MobileColors.Muted,
-            fontSize = 12.sp,
-            lineHeight = 17.sp,
-        )
-        Spacer(Modifier.height(12.dp))
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(MobileColors.CanvasDeep)
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            options.forEachIndexed { index, label ->
-                val active = selected == index
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (active) MobileColors.Accent else Color.Transparent)
-                        .clickable { onSelect(index) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        label,
-                        color = if (active) Color.White else MobileColors.Muted,
-                        fontSize = 11.5.sp,
-                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
+        content()
     }
+}
+
+@Composable
+private fun LanSettingDivider() {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .height(1.dp)
+            .background(MobileColors.Line),
+    )
 }
 
 @Composable
@@ -211,12 +205,12 @@ private fun LanTrustedDeviceRow(
 ) {
     val timeText = if (device.lastConnectedAt > 0L) {
         SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(java.util.Date(device.lastConnectedAt))
-    } else ""
+    } else {
+        ""
+    }
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(MobileColors.Card)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -224,41 +218,68 @@ private fun LanTrustedDeviceRow(
             Modifier
                 .size(38.dp)
                 .clip(RoundedCornerShape(11.dp))
-                .background(MobileColors.SoftAccent),
+                .background(if (connected) MobileColors.SoftAccent else MobileColors.CanvasDeep),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Tv, null, tint = MobileColors.Accent, modifier = Modifier.size(20.dp))
+            Icon(
+                Icons.Rounded.Tv,
+                null,
+                tint = if (connected) MobileColors.Accent else MobileColors.Muted,
+                modifier = Modifier.size(19.dp),
+            )
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(device.name, color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(
+                    device.name,
+                    color = MobileColors.Ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
                 if (connected) {
                     Spacer(Modifier.width(6.dp))
-                    Text("已连接", color = MobileColors.AccentText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MobileColors.SoftAccent)
+                            .border(1.dp, MobileColors.AccentBorder, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text("当前", color = MobileColors.AccentText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
             Spacer(Modifier.height(3.dp))
             Text(
-                listOf(device.address.takeIf { it.isNotBlank() }, timeText.takeIf { it.isNotBlank() })
-                    .filterNotNull().joinToString(" · "),
-                color = MobileColors.Subtle,
+                listOfNotNull(
+                    device.address.takeIf { it.isNotBlank() },
+                    if (connected) "已连接" else "已信任",
+                    timeText.takeIf { it.isNotBlank() },
+                ).joinToString(" · "),
+                color = MobileColors.Muted,
                 fontSize = 11.sp,
                 maxLines = 1,
             )
         }
         Spacer(Modifier.width(8.dp))
-        Row(
+        Box(
             Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .border(1.dp, MobileColors.Danger.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                .clickable(onClick = onDelete)
-                .padding(horizontal = 11.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(MobileColors.CanvasDeep)
+                .border(1.dp, MobileColors.Line, CircleShape)
+                .clickable(onClick = onDelete),
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.DeleteOutline, null, tint = MobileColors.Danger, modifier = Modifier.size(15.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("删除", color = MobileColors.Danger, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Icon(
+                Icons.Rounded.DeleteOutline,
+                "删除信任 ${device.name}",
+                tint = MobileColors.Danger,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }

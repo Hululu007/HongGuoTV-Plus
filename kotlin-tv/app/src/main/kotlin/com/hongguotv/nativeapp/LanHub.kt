@@ -24,7 +24,9 @@ import com.hongguotv.core.LanDiscovery
 import com.hongguotv.core.LanModels
 import com.hongguotv.core.LanNode
 import com.hongguotv.core.LanProtocol
+import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.nativeapp.ui.data.LanState
+import com.hongguotv.nativeapp.ui.data.TrustedPhone
 import com.hongguotv.nativeapp.ui.data.TrustedTv
 import com.hongguotv.nativeapp.ui.player.PlaybackDiagnostics
 import kotlinx.coroutines.flow.update
@@ -141,6 +143,8 @@ class LanHub private constructor(private val app: Context) {
     private var lastRemotePlayStateAt = 0L
     /** 手机侧最近一次发出 STATE_REQUEST 的时刻，避免 1.5s 心跳反复重问。 */
     private var lastStateRequestAt = 0L
+    /** 电视空闲心跳已携带过的「最近观看」指纹：未变化时不重复发送整份剧集列表。 */
+    private var lastIdleRecentKey: String? = null
     /** 仅约束后台自动同步：频繁断连重连不反复全量同步；手动点同步不受此限制。 */
     @Volatile private var lastAutoSyncAt = 0L
     /** 同步发送失败后的静默重试任务，避免首包撞上握手窗口就长期挂「发送失败」。 */
@@ -168,6 +172,8 @@ class LanHub private constructor(private val app: Context) {
 
     /** 手机端已配对并信任的电视列表（按最近连接时间倒序）；删除某台后其 clientToken 轮换，须重新配对。 */
     private var trustedTvs: List<TrustedTv> = readTrustedTvs()
+    /** 电视端已配对并信任的手机列表（未连接时在「设备管理」查看与移除）。 */
+    private var trustedPhones: List<TrustedPhone> = readTrustedPhones()
     /** 每台电视独立使用的手机侧 clientToken：仅在删除信任时轮换对应 id，不影响其它已信任电视。 */
     private val tvClientTokens: MutableMap<String, String> = readTvClientTokens()
     /** 本次建连实际发出的 clientToken（connectExecutor 单线程设置，握手线程读取）。 */
@@ -182,6 +188,7 @@ class LanHub private constructor(private val app: Context) {
             deviceId = deviceId,
             deviceName = deviceName,
             trustedDevices = trustedTvs,
+            trustedPhones = trustedPhones,
             pairedTvId = latest?.id.orEmpty(),
             pairedTvAddress = latest?.address.orEmpty(),
             pairedTvPort = latest?.port ?: 0,
@@ -204,11 +211,11 @@ class LanHub private constructor(private val app: Context) {
         private const val REPORT_INTERVAL_MS = 1_500L
         private const val RECONNECT_INTERVAL_MS = 1_500L
         /** 手机切后台时的心跳容忍窗口；配合前台保活服务，避免短暂调度抖动被误判掉线。 */
-        private const val BACKGROUND_PONG_TIMEOUT_MS = 45_000L
+        private const val BACKGROUND_PONG_TIMEOUT_MS = 120_000L
         /** 后台广播丢失导致设备表为空时，用已信任电视地址直连兜底的最小间隔。 */
         private const val FALLBACK_RECONNECT_INTERVAL_MS = 3_000L
         /** 切后台时无连接但已配对电视时的短时前台保活窗口，避免进程在重连前被冻结。 */
-        private const val BACKGROUND_RECONNECT_WINDOW_MS = 20_000L
+        private const val BACKGROUND_RECONNECT_WINDOW_MS = 120_000L
         private const val SYNC_INTERVAL_MS = 60_000L
         /** 同一轮资料同步的最小发送间隔，防止建连与心跳叠加发双份。 */
         private const val SYNC_MIN_INTERVAL_MS = 3_000L
@@ -468,6 +475,7 @@ class LanHub private constructor(private val app: Context) {
                 selfToken = clientToken,
                 trustedTokens = trustedTokens.toMap(),
                 onPairBound = { id, token -> bindTrustedToken(id, token) },
+                onTrustRevoked = { device -> forgetStaleTrustedTv(device) },
                 connectSocketBinder = { sock, target -> bindLanTcpToPhysicalNetwork(sock, target) },
             )
             val d = LanDiscovery(
@@ -527,6 +535,14 @@ class LanHub private constructor(private val app: Context) {
     fun hasActiveLanLink(): Boolean = started &&
         (currentPeer != null || transfers.isNotEmpty() || backgroundReconnectWindowActive())
 
+    /** 后台保活总判定：局域网链路或 ADB 会话任一存活都需要前台服务维持进程优先级。 */
+    fun hasKeepAliveWork(): Boolean = hasActiveLanLink() || AdbLink.hasLiveSession()
+
+    /** ADB 连接/断开时刷新保活服务、唤醒锁与心跳超时；可在任意线程调用。 */
+    fun refreshKeepAlive() {
+        syncTransferLocks()
+    }
+
     /**
      * App 前后台切换：
      * - 后台有连接或在途传输：启动 LAN 前台服务 + CPU/Wi-Fi/多播锁，放宽心跳超时，保证不断联；
@@ -559,7 +575,9 @@ class LanHub private constructor(private val app: Context) {
      */
     private fun syncTransferLocks() {
         synchronized(transferLock) {
-            val needWakeLocks = started && (transfers.isNotEmpty() || (backgroundIdle && currentPeer != null))
+            val adbAlive = AdbLink.hasLiveSession()
+            val needWakeLocks = transfers.isNotEmpty() ||
+                (backgroundIdle && (currentPeer != null || adbAlive))
             if (needWakeLocks) {
                 if (transferWakeLock == null) {
                     val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -605,7 +623,7 @@ class LanHub private constructor(private val app: Context) {
         // 只在手机端需要；服务启停不放在 transferLock 内，避免与系统回调互等。
         val needForeground = role == LanProtocol.Role.PHONE &&
             started && backgroundIdle &&
-            (currentPeer != null || transfers.isNotEmpty() || backgroundReconnectWindowActive())
+            (currentPeer != null || transfers.isNotEmpty() || backgroundReconnectWindowActive() || AdbLink.hasLiveSession())
         LanKeepAliveService.sync(app, needForeground)
     }
 
@@ -633,7 +651,7 @@ class LanHub private constructor(private val app: Context) {
         // 在途文件接收流必须关闭并清理临时块，避免反复前后台切换累积文件句柄。
         clearAllTransfers()
         syncTransferLocks()
-        update { it.copy(available = false, selfAddress = "", connected = null, pin = "", devices = emptyList(), remotePlayback = null, homeResume = null) }
+        update { it.copy(available = false, selfAddress = "", connected = null, pin = "", devices = emptyList(), remotePlayback = null, homeResume = null, tvRecent = null) }
     }
 
     fun restart() {
@@ -909,6 +927,32 @@ class LanHub private constructor(private val app: Context) {
     }
 
     /**
+     * 未播放态「继续观看」：让电视继续播放它自己的最近观看。
+     * 复用视频流转链路（HANDOFF），由电视端按剧集与进度起播；
+     * [episodeIndex] 传入有效集号时从该集开头播放，否则续播最近一集的原进度。
+     */
+    fun playTvRecent(episodeIndex: Int = -1) {
+        val recent = stateFlow.value.tvRecent?.takeIf { it.seriesId.isNotBlank() } ?: run {
+            hooks?.toast("电视端暂无可继续观看的内容")
+            return
+        }
+        val episodeTotal = recent.episodeCount.coerceAtLeast(recent.episodes.size)
+        val target = if (recent.episodes.isNotEmpty() && episodeIndex in recent.episodes.indices) {
+            recent.copy(
+                episodeIndex = episodeIndex,
+                episodeId = recent.episodes[episodeIndex],
+                episodeLabel = "第${episodeIndex + 1}集",
+                episodeCount = episodeTotal,
+                positionMs = 0L,
+                playing = true,
+            )
+        } else {
+            recent.copy(episodeCount = episodeTotal, playing = true)
+        }
+        handoff(target)
+    }
+
+    /**
      * 手动流转的无活跃播放器兜底：取手机历史里最近观看的一条。
      * 若与电视当前正在播的是同剧同集，进度取两者较大值，避免二次流转把电视进度拉回旧位置。
      */
@@ -985,11 +1029,13 @@ class LanHub private constructor(private val app: Context) {
                 pairMessage = "",
                 remotePlayback = null,
                 homeResume = null,
+                tvRecent = null,
             )
         }
         cancelAutoFlowRecentFallback()
         lastRemotePlayStateAt = 0L
         lastStateRequestAt = 0L
+        lastIdleRecentKey = null
     }
 
     /** 对端连接丢失（网络断联 / 主动断开）时清理连接态并给手机端明确提示。 */
@@ -998,7 +1044,7 @@ class LanHub private constructor(private val app: Context) {
         // 会导致心跳继续发给已死对端、needForeground/hasActiveLanLink 长期误判在线。
         currentPeer = null
         clearTransientPeerState()
-        update { it.copy(connected = null, remotePlayback = null, homeResume = null) }
+        update { it.copy(connected = null, remotePlayback = null, homeResume = null, tvRecent = null) }
         syncTransferLocks()
         if (notify && role == LanProtocol.Role.PHONE) hooks?.toast("已与电视断开")
         // 断连后立刻复位直连兜底节流并补一次自动重连，不必等下一轮 tick 或手动点扫描。
@@ -1022,10 +1068,57 @@ class LanHub private constructor(private val app: Context) {
         volume: Int = -1,
         seriesId: String = "",
         keyCode: Int = 0,
+        speed: Float = 0f,
+        sleepMode: Int = LanModels.Sleep.OFF,
+        sleepValue: Int = 0,
+        sleepAction: Int = LanModels.Sleep.ACTION_PAUSE,
     ) {
         val peer = currentPeer ?: return
-        val cmd = LanModels.Command(action, positionMs, deltaMs, episodeIndex, volume, seriesId, keyCode)
+        val cmd = LanModels.Command(
+            action = action,
+            positionMs = positionMs,
+            deltaMs = deltaMs,
+            episodeIndex = episodeIndex,
+            volume = volume,
+            seriesId = seriesId,
+            keyCode = keyCode,
+            speed = speed,
+            sleepMode = sleepMode,
+            sleepValue = sleepValue,
+            sleepAction = sleepAction,
+        )
         node?.send(peer.id, LanProtocol.Type.COMMAND, cmd.toJson())
+    }
+
+    /** 实时调节对端播放倍速（自动归一到 0.75×..3× 档位）。 */
+    fun setRemoteSpeed(speed: Float) {
+        sendCommand(LanProtocol.Action.SPEED, speed = PlaybackSpeed.normalize(speed))
+    }
+
+    /**
+     * 设置/更新/取消对端睡眠定时。
+     * [mode] 取 [LanModels.Sleep.OFF] / [LanModels.Sleep.MINUTES] / [LanModels.Sleep.EPISODES]；
+     * [action] 取 [LanModels.Sleep.ACTION_PAUSE] / [LanModels.Sleep.ACTION_EXIT]。
+     */
+    fun setRemoteSleep(
+        mode: Int,
+        value: Int = 0,
+        action: Int = LanModels.Sleep.ACTION_PAUSE,
+    ) {
+        val normalizedMode = LanModels.Sleep.mode(mode)
+        sendCommand(
+            LanProtocol.Action.SLEEP,
+            sleepMode = normalizedMode,
+            sleepValue = if (normalizedMode == LanModels.Sleep.OFF) 0 else value.coerceIn(1, 999),
+            sleepAction = LanModels.Sleep.action(action),
+        )
+    }
+
+    /** 刷新手机端最近观看快照；由页面打开「视频流转」时调用，避免高频刷新整个局域网状态。 */
+    fun refreshPhoneRecent() {
+        if (role != LanProtocol.Role.PHONE) return
+        val recent = runCatching { hooks?.recentPlayback() }.getOrNull()?.takeIf { it.seriesId.isNotBlank() }
+        if (stateFlow.value.phoneRecent != recent) update { it.copy(phoneRecent = recent) }
     }
 
     /**
@@ -1138,6 +1231,9 @@ class LanHub private constructor(private val app: Context) {
         }
         // 单帧上限 512KB；收藏/历史/观看流水较多的设备整包会超限，必须按条目分片，
         // 否则连接成功后首次自动同步就会失败（旧实现还会把会话直接关掉）。
+        // 标记本轮是否用户手动发起：自动同步静默合并，只有手动同步才在两端提示结果，
+        // 避免每 60 秒一次的后台同步隔一会儿就弹一次提示。
+        runCatching { payload.put("manualSync", manual) }
         val parts = com.hongguotv.core.LanSyncChunker.split(payload)
         val syncId = UUID.randomUUID().toString()
         var failed = false
@@ -1167,7 +1263,8 @@ class LanHub private constructor(private val app: Context) {
         }
         if (failed) {
             android.util.Log.w("LanHub", "sync send failed (peer=${peer.name}, chunks=${parts.size})")
-            setSyncStatus(SYNC_SEND_FAILED)
+            // 自动同步失败只退避重试，不持续挂提示；手动点击时仍给出明确失败文案。
+            if (manual) setSyncStatus(SYNC_SEND_FAILED)
             scheduleSyncRetry(peer, manual, askReply)
         } else {
             clearSyncSendFailure()
@@ -1238,14 +1335,28 @@ class LanHub private constructor(private val app: Context) {
                     // 对端显式上报「当前未在播放」：两处远端播放卡片都清空，回到「电视端尚未开始播放」。
                     lastRemotePlayStateAt = System.currentTimeMillis()
                     lastStateRequestAt = 0L
+                    // 电视空闲包附带的最近观看：更新「继续观看」数据；
+                    // 字段存在但为 null 表示电视端已无观看记录，需要清空；旧版对端无此字段则保留原值。
+                    val hasRecent = data.has("recent")
+                    val tvRecent = if (hasRecent) {
+                        data.optJSONObject("recent")
+                            ?.let { LanModels.Playback.fromJson(it) }
+                            ?.takeIf { it.seriesId.isNotBlank() }
+                    } else {
+                        null
+                    }
                     update {
-                        it.copy(remotePlayback = null, homeResume = if (role == LanProtocol.Role.PHONE) null else it.homeResume)
+                        it.copy(
+                            remotePlayback = null,
+                            homeResume = if (role == LanProtocol.Role.PHONE) null else it.homeResume,
+                            tvRecent = if (role == LanProtocol.Role.PHONE && hasRecent) tvRecent else it.tvRecent,
+                        )
                     }
                     if (role == LanProtocol.Role.PHONE) autoFlowRecentIfEnabled(null)
                 }
                 LanProtocol.Type.STATE_REQUEST -> {
                     // 手机刚连上主动索取：电视立刻回一条当前播放态，不必等 1.5s 心跳。
-                    if (role == LanProtocol.Role.TV) reportPlayState(peer)
+                    if (role == LanProtocol.Role.TV) reportPlayState(peer, forceRecent = true)
                 }
                 LanProtocol.Type.COMMAND -> {
                     val cmd = LanModels.Command.fromJson(data) ?: return@post
@@ -1316,8 +1427,12 @@ class LanHub private constructor(private val app: Context) {
                         var complete = false
                         runCatching {
                             val digest = java.security.MessageDigest.getInstance("SHA-256")
+                            // 双方握手协商的单块上限（新版 256KB / 旧版 64KB），大块显著减少加密封帧开销。
+                            val chunkBytes = node?.maxChunkData(targetId)
+                                ?.coerceIn(LanProtocol.LEGACY_CHUNK_DATA, LanProtocol.MAX_CHUNK_DATA)
+                                ?: LanProtocol.LEGACY_CHUNK_DATA
                             t.file.inputStream().buffered().use { input ->
-                                val buffer = ByteArray(LanProtocol.MAX_CHUNK_DATA)
+                                val buffer = ByteArray(chunkBytes)
                                 var seqNo = 0
                                 while (started && currentPeer?.id == targetId) {
                                     val read = input.read(buffer)
@@ -1545,15 +1660,19 @@ class LanHub private constructor(private val app: Context) {
     private fun applyRemoteSync(data: JSONObject) {
         // 记录对端本轮同步是否开启观看统计（供回包协商），合并时 AppViewModel 亦按包内标记判断。
         LanPrefs.peerWatchStats = data.optBoolean("watchStats")
+        val manualSync = data.optBoolean("manualSync", false)
         // 合并可能涉及数千条收藏/历史/观看时长，放后台线程，避免卡 UI。
         val run = {
             Thread({
                 val summary = runCatching { hooks?.applySyncPayload(data) }.getOrDefault(null)
                 lastSyncAt = System.currentTimeMillis()
-                if (!summary.isNullOrBlank()) {
+                // 自动同步没有变化时 applySyncPayload 返回空，这里只在手动同步时提示结果；
+                // 自动同步即便有变化也静默合并，避免「隔一会儿就提示一下」。
+                if (manualSync) {
+                    val text = summary?.takeIf { it.isNotBlank() } ?: "已与对端同步，资料已是最新"
                     main.post {
-                        setSyncStatus(summary)
-                        hooks?.toast(summary)
+                        setSyncStatus(text)
+                        hooks?.toast(text)
                     }
                 }
             }, "hongguotv-lan-sync").apply { isDaemon = true; start() }
@@ -1607,6 +1726,7 @@ class LanHub private constructor(private val app: Context) {
                 if (role == LanProtocol.Role.TV) {
                     // 身份凭证由 onPairBound 绑定并持久化（trustedTokens）；trusted id 集合仅留作兼容记录。
                     prefs.edit().putStringSet("trusted", trustedIds() + peer.id).apply()
+                    rememberTrustedPhone(peer)
                     update { it.copy(pin = "") }
                     showPairMessage("已与 ${peer.name} 配对", 4_000L)
                 } else {
@@ -1676,7 +1796,7 @@ class LanHub private constructor(private val app: Context) {
                 // 1.5s 周期心跳单向推送，若此刻电视会话尚未注册或状态包刚好错过，
                 // 手机连接页就会显示「电视端尚未开始播放」，即使电视正在播。
                 if (role == LanProtocol.Role.TV) {
-                    reportPlayState(peer)
+                    reportPlayState(peer, forceRecent = true)
                 } else {
                     node?.send(peer.id, LanProtocol.Type.STATE_REQUEST)
                 }
@@ -1686,6 +1806,7 @@ class LanHub private constructor(private val app: Context) {
                 // 连上电视后不立刻推手机历史：先等电视第一条心跳（约 1.5s），
                 // 电视在播就不推、不打断（进度同步由「自动同步数据」负责）；电视没播再由「自动流转最近观看」推手机历史。
                 if (role == LanProtocol.Role.PHONE) {
+                    refreshPhoneRecent()
                     // 电视的即时 PLAY_STATE 可能先于本回调落地；若已据此决策，
                     // 就不能再重置，否则「电视正在播」会被误判成没播而推手机历史。
                     if (stateFlow.value.remotePlayback?.seriesId?.isNotBlank() == true) {
@@ -1852,6 +1973,43 @@ class LanHub private constructor(private val app: Context) {
     }
 
     /**
+     * 电视端已移除本机信任（或电视重装/凭证失效）：把本地这条「已信任」记录清掉，
+     * 设备列表立刻回到「需配对」，下次连接直接走 6 位配对码，而不是继续拿旧凭证撞墙。
+     */
+    private fun forgetStaleTrustedTv(device: LanProtocol.Device) {
+        main.post {
+            val target = trustedTvs.firstOrNull {
+                it.id == device.id || (it.address == device.address && it.port == device.tcpPort)
+            } ?: return@post
+            val wasConnected = currentPeer?.id == target.id
+            trustedTvs = trustedTvs.filter { it.id != target.id }
+            saveTrustedTvs(trustedTvs)
+            tvClientTokens[target.id] = randomHex(16)
+            saveTvClientTokens()
+            persistLatestTv()
+            val latest = recentTv()
+            if (wasConnected) {
+                node?.disconnect(target.id)
+                currentPeer = null
+                clearTransientPeerState()
+            }
+            update {
+                it.copy(
+                    trustedDevices = trustedTvs,
+                    pairedTvId = latest?.id.orEmpty(),
+                    pairedTvAddress = latest?.address.orEmpty(),
+                    pairedTvPort = latest?.port ?: 0,
+                    connected = if (wasConnected) null else it.connected,
+                    remotePlayback = if (wasConnected) null else it.remotePlayback,
+                    homeResume = if (wasConnected) null else it.homeResume,
+                    tvRecent = if (wasConnected) null else it.tvRecent,
+                )
+            }
+            logLan("forgetStaleTrustedTv id=${target.id} name=${target.name} addr=${target.address} remaining=${trustedTvs.size}")
+        }
+    }
+
+    /**
      * 删除一台受信任电视：从列表移除并轮换该电视专属的 clientToken，
      * 使电视端保存的旧身份绑定立即失效，下次连接必须重新输 6 位配对码；
      * 其它已信任电视的 clientToken 不变，仍可免码直连。若当前正连着该电视则一并断开。
@@ -1868,7 +2026,7 @@ class LanHub private constructor(private val app: Context) {
             node?.disconnect(id)
             currentPeer = null
             clearTransientPeerState()
-            update { it.copy(connected = null, remotePlayback = null, homeResume = null) }
+            update { it.copy(connected = null, remotePlayback = null, homeResume = null, tvRecent = null) }
         }
         resetAutoHandoff()
         // 取消信任后重配同一台电视时允许重新自动流转一次。
@@ -1888,6 +2046,104 @@ class LanHub private constructor(private val app: Context) {
         }
         logLan("removeTrustedTv id=$id name=${target.name} addr=${target.address} remaining=${trustedTvs.size}")
         hooks?.toast("已移除信任：${target.name}，下次需重新配对")
+    }
+
+    // ---------------------------------------------------------------- 电视端已配对手机管理
+
+    private fun trustedPhoneFallbackName(id: String): String {
+        val shortId = id.takeLast(4).ifBlank { id.take(4) }
+        return "手机 ${shortId.ifBlank { "未知" }}"
+    }
+
+    /** 电视端记录一台刚配对成功的手机；未连接时「设备管理」据此展示名称与时间。 */
+    private fun rememberTrustedPhone(peer: LanProtocol.Device) {
+        val entry = TrustedPhone(
+            id = peer.id,
+            name = peer.name.trim().ifBlank { trustedPhoneFallbackName(peer.id) },
+            address = peer.address,
+            pairedAt = System.currentTimeMillis(),
+        )
+        trustedPhones = (trustedPhones.filter { it.id != peer.id } + entry)
+            .sortedByDescending { it.pairedAt }
+        saveTrustedPhones(trustedPhones)
+        update { it.copy(trustedPhones = trustedPhones) }
+    }
+
+    private fun saveTrustedPhones(list: List<TrustedPhone>) {
+        val arr = JSONArray()
+        list.forEach { p ->
+            runCatching {
+                arr.put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("name", p.name)
+                        .put("address", p.address)
+                        .put("pairedAt", p.pairedAt),
+                )
+            }
+        }
+        prefs.edit().putString("trusted_phones", arr.toString()).apply()
+    }
+
+    private fun readTrustedPhones(): List<TrustedPhone> {
+        val list = mutableListOf<TrustedPhone>()
+        val raw = prefs.getString("trusted_phones", null)
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val id = o.optString("id")
+                    if (id.isBlank()) continue
+                    val savedName = o.optString("name").trim()
+                    list.add(
+                        TrustedPhone(
+                            id = id,
+                            name = if (savedName.isBlank() || savedName == "已配对手机" || savedName == "安卓手机") {
+                                trustedPhoneFallbackName(id)
+                            } else savedName,
+                            address = o.optString("address"),
+                            pairedAt = o.optLong("pairedAt", 0L),
+                        ),
+                    )
+                }
+            }
+        }
+        // 旧版本只保存了 trustedTokens（id → 密钥），没有名称记录：补占位行，至少能移除。
+        trustedTokens.keys.forEach { id ->
+            if (list.none { it.id == id }) {
+                list.add(TrustedPhone(id = id, name = trustedPhoneFallbackName(id)))
+            }
+        }
+        return list.sortedByDescending { it.pairedAt }
+    }
+
+    /**
+     * 电视端移除一台受信任手机：撤销其免码凭证并同步到 LanNode，使该手机下次必须重新输入配对码。
+     * 「设备管理」入口只在未连接时显示；这里仍兜底处理正在连接同一台的情况。
+     */
+    fun removeTrustedPhone(id: String) {
+        if (id.isBlank()) return
+        val target = trustedPhones.firstOrNull { it.id == id } ?: TrustedPhone(id, trustedPhoneFallbackName(id))
+        val had = trustedTokens.remove(id) != null
+        val obj = JSONObject()
+        trustedTokens.forEach { (k, v) -> runCatching { obj.put(k, v) } }
+        prefs.edit()
+            .putString("trustedTokens", obj.toString())
+            .putStringSet("trusted", trustedIds() - id)
+            .apply()
+        node?.untrustDevice(id)
+        trustedPhones = trustedPhones.filter { it.id != id }
+        saveTrustedPhones(trustedPhones)
+        if (currentPeer?.id == id) {
+            node?.disconnect(id)
+            currentPeer = null
+            clearTransientPeerState()
+            update { it.copy(connected = null, remotePlayback = null, homeResume = null, tvRecent = null) }
+        }
+        update { it.copy(trustedPhones = trustedPhones) }
+        logLan("removeTrustedPhone id=$id name=${target.name} remaining=${trustedPhones.size} hadToken=$had")
+        hooks?.toast("已移除信任：${target.name}，下次需重新输入配对码")
     }
 
     /**
@@ -1957,12 +2213,37 @@ class LanHub private constructor(private val app: Context) {
      * 旧写法直接 return 不发包，导致对端把「收不到包」当成「维持上一次正在播放」，退出后卡片永久残留。
      * 独立消息类型而非空 seriesId 的 PLAY_STATE，是为了避免旧版对端误把空包渲染成空标题卡片。
      */
-    private fun reportPlayState(peer: LanProtocol.Device) {
+    private fun reportPlayState(peer: LanProtocol.Device, forceRecent: Boolean = false) {
         val pb = hooks?.currentPlayback()?.takeIf { it.seriesId.isNotBlank() }
         if (pb != null) {
+            // 播放态已上报实时进度；退出播放回到空闲时要让下一条 PLAY_IDLE 重新带上最近观看。
+            lastIdleRecentKey = null
             node?.send(peer.id, LanProtocol.Type.PLAY_STATE, pb.toJson())
         } else {
-            node?.send(peer.id, LanProtocol.Type.PLAY_IDLE, JSONObject().put("senderName", stateFlow.value.deviceName))
+            val payload = JSONObject().put("senderName", stateFlow.value.deviceName)
+            // 电视空闲时顺带一条「最近观看」，手机端未播放态据此展示「继续观看」卡并支持选集起播；
+            // 旧版手机端忽略该字段，仍按纯空闲包处理。仅内容变化时携带，避免 1.5s 心跳重复传整份剧集列表。
+            if (role == LanProtocol.Role.TV) {
+                val recent = hooks?.recentPlayback()?.takeIf { it.seriesId.isNotBlank() }
+                if (recent != null) {
+                    val key = listOf(
+                        recent.seriesId, recent.episodeId, recent.episodeIndex.toString(),
+                        recent.positionMs.toString(), recent.episodeCount.toString(),
+                        recent.episodes.size.toString(),
+                        recent.episodes.firstOrNull().orEmpty(), recent.episodes.lastOrNull().orEmpty(),
+                    ).joinToString("|")
+                    if (forceRecent || key != lastIdleRecentKey) {
+                        payload.put("recent", recent.toJson())
+                        lastIdleRecentKey = key
+                    }
+                } else {
+                    // 电视端没有任何观看记录：显式带 null 通知手机端清掉残留的「继续观看」，
+                    // 不能在手机页面继续展示旧剧。区分「无字段」（旧版电视，保留原值）。
+                    payload.put("recent", JSONObject.NULL)
+                    lastIdleRecentKey = null
+                }
+            }
+            node?.send(peer.id, LanProtocol.Type.PLAY_IDLE, payload)
         }
     }
 
@@ -2172,6 +2453,41 @@ object LanSyncCodec {
                 .put("duration", p.duration).put("completed", p.completed)
                 .put("updatedAt", p.updatedAt).put("episodeCount", p.episodeCount)
         })
+
+    /**
+     * 每集观看进度（选集面板进度环）：seriesId -> { 集号: 0..1 }。
+     * 旧版本同步包没有该字段时安全返回空表；比例保留 4 位小数控制体积。
+     */
+    fun episodeProgress(json: JSONObject): Map<String, Map<Int, Float>> =
+        json.optJSONObject("episodeProgress")?.let { root ->
+            val out = HashMap<String, Map<Int, Float>>()
+            root.keys().forEach { sid ->
+                val obj = root.optJSONObject(sid) ?: return@forEach
+                val perSeries = HashMap<Int, Float>()
+                obj.keys().forEach { key ->
+                    val idx = key.toIntOrNull() ?: return@forEach
+                    val ratio = obj.optDouble(key, 0.0).toFloat()
+                    if (ratio > 0f && ratio.isFinite()) {
+                        perSeries[idx] = ratio.coerceIn(0f, 1f)
+                    }
+                }
+                if (sid.isNotBlank() && perSeries.isNotEmpty()) out[sid] = perSeries
+            }
+            out
+        }.orEmpty()
+
+    fun episodeProgressJson(rows: Map<String, Map<Int, Float>>): JSONObject =
+        JSONObject().also { root ->
+            rows.forEach { (sid, perSeries) ->
+                if (sid.isBlank() || perSeries.isEmpty()) return@forEach
+                root.put(sid, JSONObject().also { obj ->
+                    perSeries.forEach { (idx, ratio) ->
+                        val rounded = kotlin.math.round(ratio.coerceIn(0f, 1f) * 10000.0) / 10000.0
+                        if (rounded > 0.0) obj.put(idx.toString(), rounded)
+                    }
+                })
+            }
+        }
 }
 
 /**
@@ -2181,21 +2497,34 @@ object LanSyncCodec {
 object LanIncomingFiles {
     const val FOLDER = "红果TV"
     const val DISPLAY_DIR = "Download/红果TV"
+    /** ADB 截屏/录屏归档子目录（Download/红果TV/截屏|录屏）。 */
+    const val SHOT_SUBDIR = "截屏"
+    const val REC_SUBDIR = "录屏"
+    /** ADB 应用安装包下载子目录（Download/红果TV/应用）。 */
+    const val APK_SUBDIR = "应用"
 
     fun canWrite(context: Context): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-    /** 把已通过完整性校验的临时文件发布到公共下载目录；成功返回展示路径，失败清理临时文件并返回 null。 */
-    fun publish(context: Context, name: String, temp: File): String? {
+    /**
+     * 把临时文件发布到公共下载目录 `Download/红果TV[/subDir]`；
+     * 成功返回展示路径，失败清理临时文件并返回 null。
+     */
+    fun publish(context: Context, name: String, temp: File, subDir: String = ""): String? {
         val safeName = File(name).name.takeIf {
             it.isNotBlank() && it != "." && it != ".." && it.none { c -> c == '/' || c == '\\' || c.isISOControl() }
         } ?: run { temp.delete(); return null }
+        val safeSub = subDir.trim().trim('/').takeIf {
+            it.isNotBlank() && it != "." && it != ".." && ".." !in it &&
+                it.none { c -> c == '\\' || c == ':' || c.isISOControl() }
+        }
+        val displayDir = if (safeSub != null) "$DISPLAY_DIR/$safeSub" else DISPLAY_DIR
         val mime = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(safeName.substringAfterLast('.', "").lowercase())
             ?: "application/octet-stream"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val relative = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER"
+            val relative = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER" + if (safeSub != null) "/$safeSub" else ""
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -2218,7 +2547,7 @@ object LanIncomingFiles {
                     if (cursor.moveToFirst()) cursor.getString(0) else null
                 }?.takeIf { it.isNotBlank() } ?: safeName
                 temp.delete()
-                "$DISPLAY_DIR/$actualName"
+                "$displayDir/$actualName"
             } catch (e: Throwable) {
                 runCatching { context.contentResolver.delete(uri, null, null) }
                 temp.delete()
@@ -2232,9 +2561,10 @@ object LanIncomingFiles {
         @Suppress("DEPRECATION")
         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), FOLDER)
             .also { it.mkdirs() }
-        val base = File(dir, safeName)
+        val bucket = if (safeSub != null) File(dir, safeSub).also { it.mkdirs() } else dir
+        val base = File(bucket, safeName)
         val target = if (!base.exists()) base
-        else File(dir, "${base.nameWithoutExtension}-${System.currentTimeMillis()}.${base.extension}")
+        else File(bucket, "${base.nameWithoutExtension}-${System.currentTimeMillis()}.${base.extension}")
         return try {
             temp.copyTo(target, overwrite = false)
             temp.delete()

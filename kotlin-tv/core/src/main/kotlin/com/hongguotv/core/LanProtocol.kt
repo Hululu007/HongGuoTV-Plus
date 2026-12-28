@@ -33,11 +33,15 @@ object LanProtocol {
     const val FLAG_FILE_CHUNK = 1
     /** 帧 flags 最高位置 1 表示 payload 为 AES-256-GCM 密文（nonce + ciphertext + tag）。 */
     const val FLAG_ENCRYPTED = 0x80
-    /** 控制消息最大 512 KB；文件块最大 64 KB（含 12 字节头）。 */
+    /** 控制消息最大 512 KB；文件块单帧上限 256 KB（含 12 字节头），实际大小握手协商。 */
     const val MAX_JSON_BYTES = 512 * 1024
-    const val MAX_CHUNK_BYTES = 64 * 1024
+    /** 旧版本单帧文件块上限（64 KB），握手未声明 chunk 能力时按此兼容发送。 */
+    const val LEGACY_CHUNK_BYTES = 64 * 1024
+    /** 支持能力协商后的文件块单帧上限；大块减少逐帧加密/帧头/flush 开销，显著提升传输速度。 */
+    const val MAX_CHUNK_BYTES = 256 * 1024
     const val CHUNK_HEADER_BYTES = 12 // transferId(8) + seq(4)
     const val MAX_CHUNK_DATA = MAX_CHUNK_BYTES - CHUNK_HEADER_BYTES
+    const val LEGACY_CHUNK_DATA = LEGACY_CHUNK_BYTES - CHUNK_HEADER_BYTES
 
     /** UDP 发现端口与心跳周期。 */
     const val DISCOVERY_PORT = 9898
@@ -92,6 +96,10 @@ object LanProtocol {
         VOLUME("volume"),
         /** 注入按键（keyCode 为 Android KeyEvent.KEYCODE_*，用于方向/确定/返回）。 */
         KEY("key"),
+        /** 实时调节对端播放倍速（speed 为 0.75..3.0 档位值）。 */
+        SPEED("speed"),
+        /** 设置/更新/取消对端睡眠定时（sleepMode 0 关闭 / 1 按分钟 / 2 按集数）。 */
+        SLEEP("sleep"),
         ;
         companion object { fun from(wire: String?): Action? = entries.firstOrNull { it.wire == wire } }
     }

@@ -21,6 +21,9 @@ object PlaybackCoordinator {
     interface Owner {
         /** 被另一个播放源抢占：立刻停止出声，并压制在途异步起播。 */
         fun pauseBecauseOtherStarted()
+
+        /** 每集进度被跨端同步改写后回调；已打开的播放会话据此刷新选集面板进度环。 */
+        fun onEpisodeProgressMerged() {}
     }
 
     private val owners = CopyOnWriteArrayList<Owner>()
@@ -40,6 +43,11 @@ object PlaybackCoordinator {
                 runCatching { other.pauseBecauseOtherStarted() }
             }
         }
+    }
+
+    /** 通知所有存活的播放持有方：本地每集进度已被同步合并，刷新各自进度环。 */
+    fun notifyEpisodeProgressMerged() {
+        owners.forEach { owner -> runCatching { owner.onEpisodeProgressMerged() } }
     }
 
     /** 仅供单测观察当前存活持有方数量。 */

@@ -4,6 +4,14 @@ package com.hongguotv.nativeapp.ui.data
 import com.hongguotv.core.LanModels
 import com.hongguotv.core.LanProtocol
 
+/** 电视端已配对并信任的手机：未连接时在「设备管理」里查看与移除，移除后需重新输配对码。 */
+data class TrustedPhone(
+    val id: String,
+    val name: String,
+    val address: String = "",
+    val pairedAt: Long = 0L,
+)
+
 /** 手机端已配对并信任的一台电视：删除后需重新输配对码才能连回。 */
 data class TrustedTv(
     val id: String,
@@ -42,10 +50,16 @@ data class LanState(
     val danmakuSeq: Int = 0,
     /** 手机端「回家续播」提示：电视正在播放一部剧，可一键接过来。 */
     val homeResume: LanModels.Playback? = null,
+    /** 手机端最近观看的一条历史；供「视频流转」弹窗展示要推给电视的内容。 */
+    val phoneRecent: LanModels.Playback? = null,
+    /** 电视端最近观看的一条历史（空闲心跳附带）；供未播放态「继续观看」卡展示与选集起播。 */
+    val tvRecent: LanModels.Playback? = null,
     /** 手机端是否需要输入配对码。 */
     val pairingWith: LanProtocol.Device? = null,
     /** 手机端已配对并信任的电视列表（设置页「设备信任列表」展示，可删除）。 */
     val trustedDevices: List<TrustedTv> = emptyList(),
+    /** 电视端已配对并信任的手机列表（未连接时「设备管理」展示，可移除）。 */
+    val trustedPhones: List<TrustedPhone> = emptyList(),
     /** 手机端已记住（曾配对成功）的电视身份，用于提示「可免码直连」。 */
     val pairedTvId: String = "",
     val pairedTvAddress: String = "",

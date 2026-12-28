@@ -73,6 +73,7 @@ import com.hongguotv.js.JsPriority
 import com.hongguotv.js.JsScriptUpdater
 import com.hongguotv.js.ScriptUpdateOutcome
 import com.hongguotv.nativeapp.ui.components.qrPngBytes
+import com.hongguotv.nativeapp.AdbLink
 import com.hongguotv.nativeapp.AppUpdateInstaller
 import com.hongguotv.nativeapp.BuildConfig
 import com.hongguotv.nativeapp.HeroSource
@@ -3344,6 +3345,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** App 回到前台：只在正停在展示云端数据的页面时补拉；切后台期间云端可能已变。 */
     fun onAppForeground() {
         appInForeground = true
+        AdbLink.setAppForeground(true)
         lan.setBackground(false)
         lan.start()
         // 回到前台先检查本机预约是否到点上线（与登录/云同步无关）。
@@ -3364,6 +3366,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** App 切后台：停掉云端轮询省电，但局域网通道必须常驻，否则切后台传文件/收文件/同步会秒断。 */
     fun onAppBackground() {
         appInForeground = false
+        // ADB 会话也需要后台保活：先标记后台，再让局域网保活服务把 ADB 会话一并纳入锁与前台服务。
+        AdbLink.setAppForeground(false)
         // 刻意不调用 lan.stop()：此前切后台即关闭 UDP 发现、TCP 长连接与在途文件流，
         // 用户一按 Home 就断连，文件根本传不完。后台空闲时由 setBackground 释放多播锁省电，
         // 有连接或在途传输时仍保持 LAN 与传输锁常驻。
@@ -3426,6 +3430,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 Triple(-1, 0, -1)
             }
         }.getOrDefault(Triple(-1, 0, -1))
+        // 睡眠定时同样随播控状态上报：手机端重连后能还原剩下的分钟/集数，不会显示成已关闭。
+        val sleep = _sleepState.value
+        val sleepActive = sleep.active && sleep.mode != SleepMode.OFF
         return com.hongguotv.core.LanModels.Playback(
             seriesId = session.series.id,
             title = session.series.title,
@@ -3446,6 +3453,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             volume = audio.third,
             volumeLevel = audio.first,
             volumeMax = audio.second,
+            speed = PlaybackSpeed.normalize(session.speed),
+            sleepMode = when {
+                !sleepActive -> com.hongguotv.core.LanModels.Sleep.OFF
+                sleep.mode == SleepMode.MINUTES -> com.hongguotv.core.LanModels.Sleep.MINUTES
+                else -> com.hongguotv.core.LanModels.Sleep.EPISODES
+            },
+            sleepValue = if (sleepActive) sleep.value else 0,
+            sleepRemainingMs = if (sleepActive && sleep.mode == SleepMode.MINUTES) {
+                sleepTimer.remainingMillis() ?: 0L
+            } else 0L,
+            sleepEpisodesLeft = if (sleepActive && sleep.mode == SleepMode.EPISODES) sleepTimer.episodesLeft else 0,
+            sleepAction = if (sleep.action == SleepAction.EXIT) {
+                com.hongguotv.core.LanModels.Sleep.ACTION_EXIT
+            } else com.hongguotv.core.LanModels.Sleep.ACTION_PAUSE,
+            droppedDanmaku = session.recentDroppedDanmaku(),
         )
     }
 
@@ -3527,7 +3549,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     return
                 }
-                val s = livePlayer() ?: return
+                // 倍速与睡眠定时属于应用级能力：没有活跃播放器时也应生效（如首页遥控定时关闭）。
+                when (command.action) {
+                    com.hongguotv.core.LanProtocol.Action.SPEED -> {
+                        val speed = PlaybackSpeed.normalize(command.speed)
+                        library.playbackSpeed = speed
+                        livePlayer()?.takeIf { !it.isReleased }?.changeSpeed(speed)
+                        return
+                    }
+                    com.hongguotv.core.LanProtocol.Action.SLEEP -> {
+                        val mode = com.hongguotv.core.LanModels.Sleep.mode(command.sleepMode)
+                        if (mode == com.hongguotv.core.LanModels.Sleep.OFF) {
+                            cancelSleep()
+                            return
+                        }
+                        // 非法数值直接忽略：定时器要求 1..999，异常报文不应打断当前正在计的定时。
+                        if (command.sleepValue !in 1..999) return
+                        val action = if (command.sleepAction == com.hongguotv.core.LanModels.Sleep.ACTION_EXIT) {
+                            SleepAction.EXIT
+                        } else SleepAction.PAUSE
+                        val sleepMode = if (mode == com.hongguotv.core.LanModels.Sleep.MINUTES) {
+                            SleepMode.MINUTES
+                        } else SleepMode.EPISODES
+                        setSleep(sleepMode, command.sleepValue, action)
+                        return
+                    }
+                    else -> Unit
+                }
+                val s = livePlayer()
+                if (s == null) {
+                    // 未播放态在「继续观看」里切到另一季：没有会话可切，直接按流转入口在电视端开播目标剧。
+                    if (command.action == com.hongguotv.core.LanProtocol.Action.SERIES) {
+                        openSeriesFromRemote(command.seriesId, command.episodeIndex)
+                    }
+                    return
+                }
                 if (s.isReleased) return
                 when (command.action) {
                     com.hongguotv.core.LanProtocol.Action.PLAY -> s.play()
@@ -3576,6 +3632,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     // 已在上面提前注入 KeyEvent，不依赖 activePlayer
                     com.hongguotv.core.LanProtocol.Action.KEY -> Unit
+                    // SPEED / SLEEP 已在上方提前处理，不受活跃播放器限制
+                    else -> Unit
+                }
+            }
+
+            /** 未播放时由遥控换季直接开播目标剧：拉详情后复用流转入口，电视端按新剧从头起播。 */
+            private fun openSeriesFromRemote(seriesId: String, episodeIndex: Int) {
+                if (seriesId.isBlank()) return
+                viewModelScope.launch {
+                    val detail = withContext(Dispatchers.IO) {
+                        runCatching { repository.detail(seriesId) }.getOrNull()
+                    } ?: return@launch
+                    val episodes = detail.episodes.ifEmpty { detail.series.episodes }
+                    if (episodes.isEmpty()) return@launch
+                    val seed = (if (library.isLoaded) library.favorites().firstOrNull { it.id == seriesId } else null)
+                        ?: detail.series
+                    _state.update {
+                        it.copy(
+                            lanOpen = LanOpen(
+                                seed.copy(episodes = episodes),
+                                episodes,
+                                episodeIndex.coerceIn(0, episodes.lastIndex),
+                                0L,
+                                nonce = lanOpenSeq.incrementAndGet(),
+                            ),
+                        )
+                    }
                 }
             }
 
@@ -3651,6 +3734,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 put("favorites", com.hongguotv.nativeapp.LanSyncCodec.favoritesJson(favorites))
                 put("history", com.hongguotv.nativeapp.LanSyncCodec.historyJson(history))
+                // 每集观看进度（选集面板的进度环）随同步包一并走，跨端看到「每集看到哪儿」。
+                put("episodeProgress", com.hongguotv.nativeapp.LanSyncCodec.episodeProgressJson(library.allEpisodeProgress()))
                 // 本机预约（含取消墓碑）随同步包双向 LWW 合并，实现手机/电视跨端预约与取消一致。
                 put("reservations", com.hongguotv.nativeapp.LanSyncCodec.reservationsJson(library.localReservationRecords()))
                 // 观看统计由「同步观看统计」开关控制（本机或对端开启均纳入并随包协商），
@@ -3707,6 +3792,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     com.hongguotv.nativeapp.LanSyncCodec.history(data),
                     clockOffset,
                 )
+                // 选集面板每集的进度环同样随同步包双向合并（每集取较大值，不回退）。
+                val remoteEpisodeProgress = com.hongguotv.nativeapp.LanSyncCodec.episodeProgress(data)
                 // 本机预约同样按两端时钟偏移归一化，避免远端时钟快/慢让本地较新的取消或预约在 LWW 里判错。
                 val rawRemoteReservations = com.hongguotv.nativeapp.LanSyncCodec.reservations(data)
                 val remoteReservations = if (clockOffset == 0L) rawRemoteReservations else rawRemoteReservations.map { row ->
@@ -3770,6 +3857,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     else runBlocking(Dispatchers.Main) { block() }
                 }
                 var libraryReady = false
+                var favChanged = false
+                var histChanged = false
+                var resChanged = false
+                var watchChanged = false
+                var epChanged = false
                 onMain {
                     if (!library.isLoaded) return@onMain
                     libraryReady = true
@@ -3781,35 +3873,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                     val mergedHist = com.hongguotv.core.LanModels.SyncMerge.history(localHist, remoteHist)
-                    val favChanged = library.replaceFavoritesMerged(mergedFav)
-                    val histChanged = library.replaceHistoryMerged(mergedHist)
+                    favChanged = library.replaceFavoritesMerged(mergedFav)
+                    histChanged = library.replaceHistoryMerged(mergedHist)
+                    epChanged = if (remoteEpisodeProgress.isNotEmpty()) {
+                        library.mergeEpisodeProgressMerged(remoteEpisodeProgress).isNotEmpty()
+                    } else false
                     // 本机预约按 LWW 合并：活跃记录比 updatedAt，活跃与墓碑由「reservedAt 是否晚于 removedAt」判定，
                     // 取消后未重约的旧快照不会把预约复活。
-                    val resChanged = if (remoteReservations.isNotEmpty()) {
+                    resChanged = if (remoteReservations.isNotEmpty()) {
                         library.replaceLocalReservationsMerged(
                             com.hongguotv.core.LocalReservations.merge(
                                 library.localReservationRecords(), remoteReservations,
                             ),
                         )
                     } else false
-                    val watchChanged = if (syncWatchStats) {
+                    watchChanged = if (syncWatchStats) {
                         library.watchTime.mergeRemote(remoteDays, remoteSessions, remoteTitles, remoteHours)
                     } else false
-                    if (favChanged || histChanged || resChanged) {
+                    if (favChanged || histChanged || resChanged || epChanged) {
                         refreshLibraryState()
+                        if (histChanged || epChanged) {
+                            // 详情页选集区的每集进度环：重读当前详情剧的进度。
+                            runCatching { refreshDetailResume() }
+                        }
+                        if (epChanged) {
+                            // 已打开的播放会话（选集抽屉）同步刷新进度环。
+                            runCatching {
+                                com.hongguotv.nativeapp.ui.player.PlaybackCoordinator.notifyEpisodeProgressMerged()
+                            }
+                        }
                         syncWatchHistoryDeferred()
                     } else if (watchChanged) {
                         syncWatchHistoryDeferred()
                     }
                 }
                 if (!libraryReady) return ""
+                // 无任何实际变化时保持静默：自动同步每轮都会互发全量快照，
+                // 以前无论变没变都返回「已是最新」，导致两端隔一会儿就弹一次同步提示。
+                if (!favChanged && !histChanged && !resChanged && !watchChanged && !epChanged) return ""
                 val changes = listOfNotNull(
-                    if (remoteFav.isNotEmpty()) "收藏 ${remoteFav.size} 部" else null,
-                    if (remoteHist.isNotEmpty()) "历史 ${remoteHist.size} 条" else null,
-                    if (remoteReservations.any { it.active }) "预约 ${remoteReservations.count { it.active }} 部" else null,
-                    if (syncWatchStats && remoteDays.isNotEmpty()) "观看时长" else null,
+                    if (favChanged && remoteFav.isNotEmpty()) "收藏 ${remoteFav.size} 部" else null,
+                    if (histChanged && remoteHist.isNotEmpty()) "历史 ${remoteHist.size} 条" else null,
+                    if (epChanged && remoteEpisodeProgress.isNotEmpty()) "每集进度" else null,
+                    if (resChanged && remoteReservations.any { it.active }) {
+                        "预约 ${remoteReservations.count { it.active }} 部"
+                    } else null,
+                    if (watchChanged && syncWatchStats && remoteDays.isNotEmpty()) "观看时长" else null,
                 )
-                return if (changes.isEmpty()) "局域网资料已是最新" else "已与对端同步：${changes.joinToString("、")}"
+                return if (changes.isEmpty()) "已与对端同步更新" else "已与对端同步：${changes.joinToString("、")}"
             }
 
             override fun incomingTempDir(): java.io.File {

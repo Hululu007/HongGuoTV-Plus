@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -105,11 +106,14 @@ fun ComponentLicenseDialog(onDismiss: () -> Unit) {
             )
 
             Spacer(Modifier.height(d(18)))
-            // 三大核心组件：横向三卡
-            Row(horizontalArrangement = Arrangement.spacedBy(d(10))) {
-                CoreComponentCard(CORE_COMPONENTS[0], Modifier.weight(1f))
-                CoreComponentCard(CORE_COMPONENTS[1], Modifier.weight(1f))
-                CoreComponentCard(CORE_COMPONENTS[2], Modifier.weight(1f))
+            // 三大核心组件：横向三卡，等高对齐（名称一行/两行时卡片不会被拉成不同高度）
+            Row(
+                Modifier.height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(d(10)),
+            ) {
+                CORE_COMPONENTS.forEach { component ->
+                    CoreComponentCard(component, Modifier.weight(1f).fillMaxHeight())
+                }
             }
 
             Spacer(Modifier.height(d(18)))
@@ -164,38 +168,6 @@ fun ComponentLicenseDialog(onDismiss: () -> Unit) {
         LaunchedEffect(Unit) { firstItemFocus.requestFocusWithRetry() }
     }
 }
-
-private data class CoreComponent(
-    val name: String,
-    val role: String,
-    val icon: ImageVector,
-    val tint: Color,
-)
-
-private data class Dependency(
-    val name: String,
-    val version: String,
-    val license: String,
-)
-
-private val CORE_COMPONENTS = listOf(
-    CoreComponent("Jetpack Compose", "界面", Icons.Rounded.AutoAwesome, Gold.Core),
-    CoreComponent("Media3 ExoPlayer", "播放", Icons.Rounded.PlayCircle, Rouge.Bright),
-    CoreComponent("QuickJS", "脚本引擎", Icons.Rounded.Code, Color(0xFF63A9FF)),
-)
-
-private val ALL_COMPONENTS = listOf(
-    Dependency("Jetpack Compose", "BOM 2025.06.01", "Apache-2.0"),
-    Dependency("Media3 ExoPlayer (+HLS)", "1.11.1", "Apache-2.0"),
-    Dependency("QuickJS (quickjs-kt)", "1.0.18", "MIT"),
-    Dependency("OkHttp", "4.12.0", "Apache-2.0"),
-    Dependency("Coil", "2.7.0", "Apache-2.0"),
-    Dependency("ZXing", "3.5.3", "Apache-2.0"),
-    Dependency("Kotlin / Coroutines", "2.4.21 / 1.11.0", "Apache-2.0"),
-    Dependency("Bouncy Castle", "1.79", "Bouncy Castle License"),
-    Dependency("jsoup", "1.23.2", "MIT"),
-    Dependency("AndroidX Core / RecyclerView", "1.16.0 / 1.3.2", "Apache-2.0"),
-)
 
 @Composable
 private fun CoreComponentCard(component: CoreComponent, modifier: Modifier = Modifier) {

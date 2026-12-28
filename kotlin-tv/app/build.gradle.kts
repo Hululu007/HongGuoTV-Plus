@@ -74,9 +74,35 @@ android {
     // 版本名、版本码由 APK 内部 BuildConfig 和发布清单记录，不依赖文件名。
 }
 
-// debug 构建产物带构建时间戳，便于真机反复安装/回看时区分版本；release 产物名保持不变。
-val debugApkTimestamp: String = LocalDateTime.now()
-    .format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+// 本地 debug 构建：产物名、版本名都带构建时间；versionCode 每次构建自动 +1（当天首次构建
+// 从「日期×100+1」起算，沿用正式版 YYYYMMDDXX 口径），计数写在项目根目录不入库的
+// local-debug-version.properties 里。CI 显式传入 HONGGUOTV_VERSION_NAME/CODE 时仍以 CI 为准。
+// release 产物名保持不变。
+val debugBuildTime: LocalDateTime = LocalDateTime.now()
+val debugApkTimestamp: String = debugBuildTime.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+val envVersionCode: String? = System.getenv("HONGGUOTV_VERSION_CODE")?.trim()?.takeIf { it.isNotEmpty() }
+val envVersionName: String? = System.getenv("HONGGUOTV_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+val debugLocalVersionFile = rootProject.file("local-debug-version.properties")
+fun localDebugVersionCode(now: LocalDateTime, advance: Boolean): Int {
+    val props = Properties()
+    if (debugLocalVersionFile.exists()) debugLocalVersionFile.inputStream().use { props.load(it) }
+    val previous = props.getProperty("DEBUG_VERSION_CODE")?.toIntOrNull() ?: 0
+    val todayBase = now.format(DateTimeFormatter.ofPattern("yyyyMMdd")).toInt() * 100 + 1
+    val next = maxOf(previous + 1, todayBase)
+    if (advance) {
+        props.setProperty("DEBUG_VERSION_CODE", next.toString())
+        debugLocalVersionFile.outputStream().use { props.store(it, "local debug build version counter (gitignored)") }
+    }
+    return if (advance) next else maxOf(previous, todayBase)
+}
+val buildingDebugApk: Boolean = gradle.startParameter.taskNames.any { task ->
+    val name = task.substringAfterLast(':').lowercase()
+    name.startsWith("assemble") && name.endsWith("debug") || name == "installdebug"
+}
+val debugVersionCode: Int =
+    if (envVersionCode == null) localDebugVersionCode(debugBuildTime, buildingDebugApk) else 41
+val debugVersionName: String =
+    "${appVersionProperties.getProperty("APP_VERSION", "1.1.8")}-debug.$debugApkTimestamp"
 androidComponents {
     onVariants { variant ->
         if (variant.buildType == "debug") {
@@ -84,6 +110,8 @@ androidComponents {
                 (output as? com.android.build.api.variant.impl.VariantOutputImpl)
                     ?.outputFileName
                     ?.set("HongGuoTV-debug-$debugApkTimestamp.apk")
+                if (envVersionCode == null) output.versionCode.set(debugVersionCode)
+                if (envVersionName == null) output.versionName.set(debugVersionName)
             }
         }
     }

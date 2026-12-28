@@ -661,6 +661,9 @@ class Library(context: Context) {
     // 详情页打开时无需等 library.loadAsync 即可拿到进度。
     private val episodeProgressMap = java.util.concurrent.ConcurrentHashMap<String, MutableMap<Int, Float>>()
     private val episodeProgressLoaded = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val _episodeProgressRevision = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    /** 每集进度被跨端同步合并/清空时自增，供已打开的选集面板刷新进度环。 */
+    val episodeProgressRevision: kotlinx.coroutines.flow.StateFlow<Long> = _episodeProgressRevision
 
     private fun loadEpisodeProgress() {
         if (episodeProgressLoaded.compareAndSet(false, true)) {
@@ -703,10 +706,49 @@ class Library(context: Context) {
         persistEpisodeProgress()
     }
 
+    /** 全部剧集的每集进度快照（seriesId -> 集号 -> 0..1），供局域网「数据同步」打包。 */
+    fun allEpisodeProgress(): Map<String, Map<Int, Float>> {
+        loadEpisodeProgress()
+        return episodeProgressMap.mapValues { (_, perSeries) -> perSeries.toMap() }
+    }
+
+    /**
+     * 合并对端同步来的每集进度（同一剧同一集取较大值，进度环只前进不倒退），
+     * 返回发生变化的剧 id 集合。写入后落盘并推进 [episodeProgressRevision]。
+     */
+    fun mergeEpisodeProgressMerged(remote: Map<String, Map<Int, Float>>): Set<String> {
+        if (remote.isEmpty()) return emptySet()
+        loadEpisodeProgress()
+        val changed = HashSet<String>()
+        remote.forEach { (sid, incoming) ->
+            if (sid.isBlank() || incoming.isEmpty()) return@forEach
+            val perSeries = episodeProgressMap.getOrPut(sid) { HashMap() }
+            var seriesChanged = false
+            incoming.forEach { (idx, ratio) ->
+                val v = ratio.coerceIn(0f, 1f)
+                if (v <= 0f) return@forEach
+                val cur = perSeries[idx] ?: 0f
+                if (v > cur + 0.0001f) {
+                    perSeries[idx] = v
+                    seriesChanged = true
+                }
+            }
+            if (seriesChanged) changed += sid
+        }
+        if (changed.isNotEmpty()) {
+            persistEpisodeProgress()
+            _episodeProgressRevision.value = _episodeProgressRevision.value + 1
+        }
+        return changed
+    }
+
     /** 删除某剧的全部每集进度（清除观看记录时调用）。 */
     fun removeEpisodeProgress(seriesId: String) {
         loadEpisodeProgress()
-        if (episodeProgressMap.remove(seriesId) != null) persistEpisodeProgress()
+        if (episodeProgressMap.remove(seriesId) != null) {
+            persistEpisodeProgress()
+            _episodeProgressRevision.value = _episodeProgressRevision.value + 1
+        }
     }
 
     /** 清空全部每集进度（清空观看历史时调用）。 */
@@ -715,6 +757,7 @@ class Library(context: Context) {
         if (episodeProgressMap.isNotEmpty()) {
             episodeProgressMap.clear()
             persistEpisodeProgress()
+            _episodeProgressRevision.value = _episodeProgressRevision.value + 1
         }
     }
     /**

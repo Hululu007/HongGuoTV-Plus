@@ -1222,6 +1222,14 @@ class PlayerSession(
                 Player.STATE_READY -> {
                     buffering = false
                     ready = true
+                    // 兜底校准：若播放器实际倍速与会话倍速不一致（例如慢放 <1 时被重建/切换路径漏设），
+                    // 每次进入可播态都补一次，保证 UI 显示的倍速就是真正生效的倍速。
+                    if (owner.playbackParameters.speed != speed) {
+                        runCatching { owner.setPlaybackSpeed(speed) }
+                        PlaybackDiagnostics.event("SPEED_RESYNC", "resync playback speed on READY", mapOf(
+                            "expected" to speed, "actual" to owner.playbackParameters.speed,
+                        ))
+                    }
                     recordWeakNetworkBufferResume()
                     clearSwitchLoadingLabel()
                     // 首帧回调丢失兜底：READY 且视频轨已就绪、feed 画面层已绑定时撤掉封面。
@@ -1726,6 +1734,8 @@ class PlayerSession(
             // 主实例此前没设这个，默认也是 USAGE_MEDIA 但 contentType=UNKNOWN。
             exo.setAudioAttributes(mediaAudioAttributes(), false)
             exo.setHandleAudioBecomingNoisy(true)
+            // 新建实例默认 1×，先按会话当前倍速带上，避免后续任何路径漏掉 setPlaybackSpeed 时慢放失效。
+            runCatching { exo.setPlaybackSpeed(speed) }
             runCatching {
                 exo.setWakeMode(if (keepAliveInBackground) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
             }
@@ -2023,9 +2033,8 @@ class PlayerSession(
         PlaybackDiagnostics.event("SURFACE_ATTACH", "view=${view.javaClass.simpleName}", mapOf("episodeIndex" to index))
         playerView = view
         if (pendingRotationRebuild != null && player == null) {
-            val pending = pendingRotationRebuild!!
+            val (target, resumeAt, wasPlaying) = pendingRotationRebuild!!
             pendingRotationRebuild = null
-            val (target, resumeAt, wasPlaying) = pending
             rotationPauseAfterReady = !wasPlaying
             if (!released && buildPlayer()) {
                 view.player = player
@@ -3162,6 +3171,8 @@ class PlayerSession(
 
     /** 消费主路 RemoteVideo 的最新实测下载样本，按样本大小加权平滑带宽。 */
     private fun sampleWeakNetwork() {
+        // 弱网自动换挡只面向手机端：电视端保持原播放策略，不参与带宽采样与档位切换。
+        if (isTvDevice()) return
         val video = remote ?: return
         val at = video.lastDownloadAtMs
         if (at <= weakNetConsumedSampleAtMs) return
@@ -3188,6 +3199,13 @@ class PlayerSession(
      * - 暂停时冻结计时（不清零也不推进）；已降档且无自然下载样本时主动测速抢证据。
      */
     private fun maybeAutoAdjustQualityForWeakNetwork() {
+        // 弱网自动换挡仅手机端启用；电视端绝不自动降档/重建，避免电视端画面被降档打断卡顿。
+        if (isTvDevice()) {
+            if (weakNetQualityCap != WeakNetworkPolicy.CAP_NONE) {
+                weakNetQualityCap = WeakNetworkPolicy.CAP_NONE
+            }
+            return
+        }
         if (released || !error.isNullOrEmpty()) return
         val exo = player ?: return
         if (loadJob?.isActive == true || switchingTo >= 0) return
@@ -3283,6 +3301,11 @@ class PlayerSession(
     /** 应用弱网档位上限：记录诊断、在档位变化时按原进度重建当前集。 */
     private fun applyWeakNetCap(cap: Int, bps: Long) {
         if (released) return
+        // 双保险：电视端永不应用弱网档位上限。
+        if (isTvDevice()) {
+            weakNetQualityCap = WeakNetworkPolicy.CAP_NONE
+            return
+        }
         val before = effectiveQuality
         val prevCap = weakNetQualityCap
         weakNetQualityCap = cap
@@ -4612,6 +4635,10 @@ class PlayerSession(
 
     // ---------------------------------------------------------------- 弹幕
 
+    /** 近期因轨道排不下被丢弃的官方弹幕，随播放态心跳上报给手机端「一键生成」。 */
+    fun recentDroppedDanmaku(): List<com.hongguotv.core.LanModels.DroppedDanmaku> =
+        danmakuView?.recentDroppedDanmaku().orEmpty()
+
     fun attachDanmaku(view: DanmakuRenderer) {
         // 旋转 key 重建会产生全新的 DanmakuView 实例。旧 loader 曾 bind 在已销毁的旧 view 上，
         // 而 startDanmaku 有同集去重（loader!=null && key 相同 → return）：若不处理，新 view
@@ -5132,7 +5159,13 @@ class PlayerSession(
             DebugRow("丢帧", if (dropped >= 0) "$dropped" else "—",
                 if (dropped > 30) 2 else if (dropped >= 0) 1 else 0),
             DebugRow("加密样本", if (sampleCount >= 0) "$sampleCount" else "—"),
-            DebugRow("倍速", "%.2f×".format(speed)),
+            DebugRow(
+                "倍速",
+                player?.playbackParameters?.speed?.let { actual ->
+                    if (kotlin.math.abs(actual - speed) > 0.001f) "%.2f× (实际 %.2f×)".format(speed, actual)
+                    else "%.2f×".format(speed)
+                } ?: "%.2f×".format(speed),
+            ),
             DebugRow("兼容模式", yes(autoDowngraded || qualityOverride != null),
                 if (autoDowngraded || qualityOverride != null) 2 else 1),
             // danmakuLoaded 只被清零、从没赋过实际值，恒显示 0；改用 Loader 现成的 buffered 计数。
@@ -5613,7 +5646,25 @@ class PlayerSession(
     fun changeSpeed(value: Float) {
         if (released) return
         speed = value
-        player?.setPlaybackSpeed(value)
+        // 显式构造 PlaybackParameters 下发：即使显示值没变也强制重发一次，
+        // 避免「会话已是 0.75、播放器却停在 1×」时再次点 0.75 被去重吃掉。
+        val exo = player
+        if (exo != null) {
+            runCatching { exo.setPlaybackParameters(androidx.media3.common.PlaybackParameters(value, 1f)) }
+            PlaybackDiagnostics.event("SPEED_CHANGE", "change playback speed", mapOf(
+                "speed" to value, "applied" to exo.playbackParameters.speed,
+            ))
+        }
+    }
+
+    /** 打开倍速面板时强制再下发一次当前倍速，自愈「界面显示 0.75 但实际还是 1×」的残留状态。 */
+    fun reapplySpeed() {
+        if (released) return
+        val exo = player ?: return
+        runCatching { exo.setPlaybackParameters(androidx.media3.common.PlaybackParameters(speed, 1f)) }
+        PlaybackDiagnostics.event("SPEED_REAPPLY", "reapply playback speed", mapOf(
+            "speed" to speed, "applied" to exo.playbackParameters.speed,
+        ))
     }
 
     /** 用户点「兼容模式重试」：清空队列并按当前进度原地重开同一条流。 */
@@ -5846,6 +5897,12 @@ class PlayerSession(
         // 压制在途异步起播：切剧/取流完成后也不得再自动出声。
         pauseAfterAsyncReady = true
         runCatching { player?.pause() }
+    }
+
+    /** 局域网「数据同步」合并了每集进度：从本地库重读，立即刷新当前剧选集面板的进度环。 */
+    override fun onEpisodeProgressMerged() {
+        if (released || series.id.isBlank()) return
+        runCatching { reloadEpisodeProgress() }
     }
 
     fun release() {

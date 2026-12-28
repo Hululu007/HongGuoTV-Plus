@@ -155,6 +155,31 @@ class DanmakuView(
     }
 
     private var scheduled: List<Scheduled> = emptyList()
+    // 近期排轨失败被丢弃的官方弹幕：按文本去重保留最新一条、按数量封顶。
+    // 这是给手机端「互动弹幕一键生成」挑真实弹幕用的，读写分处播放线程/心跳线程，需加锁。
+    private val droppedDanmakuLock = Any()
+    private val droppedDanmaku = ArrayList<LanModels.DroppedDanmaku>(DROPPED_DANMAKU_KEEP)
+
+    /** 记录一条因轨道拥挤排不下被丢弃的官方弹幕（文本、原始时间点、合并热度）。 */
+    private fun recordDroppedDanmaku(text: String, at: Long, repeat: Int) {
+        val cleaned = text.trim()
+        // 只保留手机上可读、可直接当互动弹幕发的有意义文本，过滤纯符号/过长/单字噪声。
+        if (cleaned.length !in 2..40) return
+        if (cleaned.none { it.isLetterOrDigit() || it.code >= 0x2E80 }) return
+        val item = LanModels.DroppedDanmaku(
+            text = cleaned,
+            offsetMs = at.coerceAtLeast(0L),
+            repeat = (repeat + 4).coerceIn(3, 40),
+        )
+        synchronized(droppedDanmakuLock) {
+            droppedDanmaku.removeAll { it.text == item.text }
+            droppedDanmaku.add(item)
+            while (droppedDanmaku.size > DROPPED_DANMAKU_KEEP) droppedDanmaku.removeAt(0)
+        }
+    }
+
+    override fun recentDroppedDanmaku(): List<LanModels.DroppedDanmaku> =
+        synchronized(droppedDanmakuLock) { droppedDanmaku.toList() }
     private var loader: DanmakuLoader? = null
     private var positionProvider: () -> Long = { 0L }
     // 每帧实时读播放器播放态，不缓存快照、不依赖外部事件同步。
@@ -586,7 +611,11 @@ class DanmakuView(
                     bestLane = lane
                 }
             }
-            if (bestStart > at + MAX_DELAY_MS) continue
+            if (bestStart > at + MAX_DELAY_MS) {
+                // 排了但所有轨道都排不下被丢弃：记下来供手机端一键发送优先选用这条真实弹幕。
+                recordDroppedDanmaku(text, at, repeat)
+                continue
+            }
             val item = Scheduled(
                 text, color, at, bestStart, bestStart + travelMs, bestLane,
                 widthPx, bodyWidthPx, repeat, TextKey(text, color),
@@ -1451,6 +1480,7 @@ class DanmakuView(
         contentRows = 0
         // 切集/重绑时清掉上一集的排程，避免锁屏逻辑把旧集在屏弹幕带进新集凭空显示。
         scheduled = emptyList()
+        synchronized(droppedDanmakuLock) { droppedDanmaku.clear() }
         resetHot()
         clearCommentFocusPool() // 切集/重绑：清掉上一集评论，等待 session 注入本集
         updateMetrics()
@@ -1474,6 +1504,7 @@ class DanmakuView(
         hotPlayedThroughMs = positionMs
         hotSlots.clear()
         scheduled = emptyList()
+        synchronized(droppedDanmakuLock) { droppedDanmaku.clear() }
         scheduleAnchorMs = positionMs
         reschedule(allowPastStart = true)
         invalidate()
@@ -1488,6 +1519,7 @@ class DanmakuView(
         loader = null
         needMore = {}
         scheduled = emptyList()
+        synchronized(droppedDanmakuLock) { droppedDanmaku.clear() }
         lastGeneration = -1L
         scheduleAnchorMs = 0L
         positionProvider = { 0L }
@@ -1657,6 +1689,8 @@ class DanmakuView(
         private const val MIN_GAP_MS = 400L
         /** 轨道挤满时最多顺延多久，太久就丢弃，避免弹幕远离剧情。 */
         private const val MAX_DELAY_MS = 3_000L
+        /** 近期被丢弃官方弹幕的保留条数（同步给手机端一键发送的候选上限）。 */
+        private const val DROPPED_DANMAKU_KEEP = 24
         /** 播放中迟到超过此值的分批弹幕/焦点不再补播，避免从屏幕中途「凭空出现」。 */
         private const val LATE_DANMAKU_MS = 800L
         private const val LATE_HOT_MS = 800L

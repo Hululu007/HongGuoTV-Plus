@@ -154,7 +154,7 @@ class LanKeepAliveService : Service() {
             if (need && System.currentTimeMillis() - lastStopAt < 1_000L) return
             val app = context.applicationContext
             // 拉起前复核活跃链路，避免「刚决定启动、业务已断开」的无谓拉起。
-            if (need && !runCatching { LanHub.get(app).hasActiveLanLink() }.getOrDefault(false)) return
+            if (need && !runCatching { LanHub.get(app).hasKeepAliveWork() }.getOrDefault(false)) return
             active = need
             // 提前创建通知渠道，缩短 onStartCommand 在主线程上到 startForeground 的关键路径。
             runCatching { ensureChannel(app) }

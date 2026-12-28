@@ -25,6 +25,27 @@ object LanModels {
     fun volumeLevel(percent: Int, max: Int): Int =
         if (max > 0 && percent in 0..100) (percent * max / 100f).roundToInt().coerceIn(0, max) else -1
 
+    /** 睡眠定时在协议里的编码：模式 0 关闭 / 1 按分钟 / 2 按集数；到点动作 0 暂停 / 1 退出。 */
+    object Sleep {
+        const val OFF = 0
+        const val MINUTES = 1
+        const val EPISODES = 2
+        const val ACTION_PAUSE = 0
+        const val ACTION_EXIT = 1
+
+        fun mode(value: Int) = value.coerceIn(OFF, EPISODES)
+        fun action(value: Int) = if (value == ACTION_EXIT) ACTION_EXIT else ACTION_PAUSE
+    }
+
+    /** 电视端官方弹幕排轨失败被丢弃的一条：供手机端「一键生成」优先选用。 */
+    data class DroppedDanmaku(
+        val text: String,
+        /** 该条弹幕在片中的原始时间点（毫秒）。 */
+        val offsetMs: Long,
+        /** 建议的热度倍数（1..999）。 */
+        val repeat: Int = 1,
+    )
+
     /** 一端当前播放状态；供手机副屏与回家续播使用。 */
     data class Playback(
         val seriesId: String = "",
@@ -45,6 +66,20 @@ object LanModels {
         val volumeLevel: Int = -1,
         /** 对端媒体音量最大档位，0 表示未上报。 */
         val volumeMax: Int = 0,
+        /** 对端当前播放倍速；旧版未上报时按 1× 处理。 */
+        val speed: Float = 1f,
+        /** 睡眠定时模式：0 关闭、1 按分钟、2 按集数。 */
+        val sleepMode: Int = Sleep.OFF,
+        /** 已设置的分钟数或集数；未开启时为 0。 */
+        val sleepValue: Int = 0,
+        /** 按分钟定时剩余毫秒；按集数或未开启时为 0。 */
+        val sleepRemainingMs: Long = 0L,
+        /** 按集数定时剩余集数；按分钟或未开启时为 0。 */
+        val sleepEpisodesLeft: Int = 0,
+        /** 到点动作：0 暂停播放、1 退出应用（息屏待机）。 */
+        val sleepAction: Int = Sleep.ACTION_PAUSE,
+        /** 电视端近期因轨道排不下被丢弃的官方弹幕；手机端「一键生成」优先从这里选取。 */
+        val droppedDanmaku: List<DroppedDanmaku> = emptyList(),
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("seriesId", seriesId).put("title", title).put("cover", cover)
@@ -57,6 +92,20 @@ object LanModels {
             .put("volume", volume)
             .put("volumeLevel", volumeLevel)
             .put("volumeMax", volumeMax)
+            .put("speed", speed.toDouble())
+            .put("sleepMode", sleepMode)
+            .put("sleepValue", sleepValue)
+            .put("sleepRemainingMs", sleepRemainingMs)
+            .put("sleepEpisodesLeft", sleepEpisodesLeft)
+            .put("sleepAction", sleepAction)
+            .put("droppedDanmaku", JSONArray().also { arr ->
+                droppedDanmaku.take(LanModels.DROPPED_DANMAKU_MAX).forEach { d ->
+                    arr.put(JSONObject()
+                        .put("text", LanProtocol.safeText(d.text, 80))
+                        .put("offsetMs", d.offsetMs.coerceAtLeast(0L))
+                        .put("repeat", LanModels.danmakuRepeat(d.repeat)))
+                }
+            })
 
         companion object {
             fun fromJson(json: JSONObject): Playback = Playback(
@@ -78,9 +127,31 @@ object LanModels {
                 volume = json.optInt("volume", -1).takeIf { it in 0..100 } ?: -1,
                 volumeLevel = json.optInt("volumeLevel", -1).takeIf { it in 0..1000 } ?: -1,
                 volumeMax = json.optInt("volumeMax", 0).takeIf { it in 1..1000 } ?: 0,
+                // 倍速只接受有效档位，异常值回退 1×，避免遥控端显示不存在的倍率。
+                speed = PlaybackSpeed.normalize(json.optDouble("speed", 1.0).toFloat()),
+                sleepMode = Sleep.mode(json.optInt("sleepMode", Sleep.OFF)),
+                sleepValue = json.optInt("sleepValue", 0).takeIf { it in 1..999 } ?: 0,
+                sleepRemainingMs = json.optLong("sleepRemainingMs", 0L).coerceAtLeast(0L),
+                sleepEpisodesLeft = json.optInt("sleepEpisodesLeft", 0).coerceIn(0, 999),
+                sleepAction = Sleep.action(json.optInt("sleepAction", Sleep.ACTION_PAUSE)),
+                droppedDanmaku = json.optJSONArray("droppedDanmaku")?.let { arr ->
+                    (0 until minOf(arr.length(), LanModels.DROPPED_DANMAKU_MAX * 2)).mapNotNull { i ->
+                        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                        val text = LanProtocol.safeText(o.optString("text"), 80).trim()
+                        if (text.isEmpty()) return@mapNotNull null
+                        LanModels.DroppedDanmaku(
+                            text = text,
+                            offsetMs = o.optLong("offsetMs").coerceAtLeast(0L),
+                            repeat = LanModels.danmakuRepeat(o.optInt("repeat", 1)),
+                        )
+                    }.take(LanModels.DROPPED_DANMAKU_MAX)
+                }.orEmpty(),
             )
         }
     }
+
+    /** 单条 PLAY_STATE 报文最多携带的丢弃弹幕条数，避免老电视心跳包过大。 */
+    const val DROPPED_DANMAKU_MAX = 24
 
     /**
      * 远端播放态心跳看门狗（纯逻辑，供手机端周期 tick 使用）。
@@ -160,12 +231,24 @@ object LanModels {
         val seriesId: String = "",
         /** Android KeyEvent.KEYCODE_*；仅 [LanProtocol.Action.KEY] 使用。 */
         val keyCode: Int = 0,
+        /** 目标倍速；仅 [LanProtocol.Action.SPEED] 使用。 */
+        val speed: Float = 0f,
+        /** 睡眠定时模式 0 关闭 / 1 按分钟 / 2 按集数；仅 [LanProtocol.Action.SLEEP] 使用。 */
+        val sleepMode: Int = Sleep.OFF,
+        /** 分钟数或集数；仅 [LanProtocol.Action.SLEEP] 使用。 */
+        val sleepValue: Int = 0,
+        /** 到点动作 0 暂停 / 1 退出；仅 [LanProtocol.Action.SLEEP] 使用。 */
+        val sleepAction: Int = Sleep.ACTION_PAUSE,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("action", action.wire).put("positionMs", positionMs)
             .put("deltaMs", deltaMs).put("episodeIndex", episodeIndex)
             .put("volume", volume).put("seriesId", seriesId)
             .put("keyCode", keyCode)
+            .put("speed", speed.toDouble())
+            .put("sleepMode", sleepMode)
+            .put("sleepValue", sleepValue)
+            .put("sleepAction", sleepAction)
 
         companion object {
             fun fromJson(json: JSONObject): Command? {
@@ -178,6 +261,10 @@ object LanModels {
                     volume = json.optInt("volume", -1),
                     seriesId = LanProtocol.safeText(json.optString("seriesId"), 120),
                     keyCode = json.optInt("keyCode", 0),
+                    speed = json.optDouble("speed", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f,
+                    sleepMode = Sleep.mode(json.optInt("sleepMode", Sleep.OFF)),
+                    sleepValue = json.optInt("sleepValue", 0).coerceIn(0, 999),
+                    sleepAction = Sleep.action(json.optInt("sleepAction", Sleep.ACTION_PAUSE)),
                 )
             }
         }

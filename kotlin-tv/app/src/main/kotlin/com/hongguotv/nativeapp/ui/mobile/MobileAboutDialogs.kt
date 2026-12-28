@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +42,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.hongguotv.nativeapp.ui.components.ALL_COMPONENTS
+import com.hongguotv.nativeapp.ui.components.CORE_COMPONENTS
+import com.hongguotv.nativeapp.ui.components.CoreComponent
+import com.hongguotv.nativeapp.ui.components.Dependency
 
 /**
  * 软件说明弹窗：免责声明与使用须知。内容与 TV 端 SoftwareInfoDialog 保持一致，
@@ -209,9 +215,12 @@ internal fun MobileComponentsDialog(onDismiss: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     CORE_COMPONENTS.forEach { component ->
-                        CoreComponentCard(component, Modifier.weight(1f))
+                        CoreComponentCard(component, Modifier.weight(1f).fillMaxHeight())
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -258,38 +267,6 @@ internal fun MobileComponentsDialog(onDismiss: () -> Unit) {
     }
 }
 
-private data class CoreComponent(
-    val name: String,
-    val role: String,
-    val icon: ImageVector,
-    val tint: Color,
-)
-
-private data class Dependency(
-    val name: String,
-    val version: String,
-    val license: String,
-)
-
-private val CORE_COMPONENTS = listOf(
-    CoreComponent("Jetpack Compose", "界面", Icons.Rounded.AutoAwesome, Color(0xFFE0912F)),
-    CoreComponent("Media3 ExoPlayer", "播放", Icons.Rounded.PlayCircle, Color(0xFFE2533C)),
-    CoreComponent("QuickJS", "脚本引擎", Icons.Rounded.Code, Color(0xFF3F7BE0)),
-)
-
-private val ALL_COMPONENTS = listOf(
-    Dependency("Jetpack Compose", "BOM 2025.06.01", "Apache-2.0"),
-    Dependency("Media3 ExoPlayer (+HLS)", "1.11.1", "Apache-2.0"),
-    Dependency("QuickJS (quickjs-kt)", "1.0.18", "MIT"),
-    Dependency("OkHttp", "4.12.0", "Apache-2.0"),
-    Dependency("Coil", "2.7.0", "Apache-2.0"),
-    Dependency("ZXing", "3.5.3", "Apache-2.0"),
-    Dependency("Kotlin / Coroutines", "2.4.21 / 1.11.0", "Apache-2.0"),
-    Dependency("Bouncy Castle", "1.79", "Bouncy Castle License"),
-    Dependency("jsoup", "1.23.2", "MIT"),
-    Dependency("AndroidX Core / RecyclerView", "1.16.0 / 1.3.2", "Apache-2.0"),
-)
-
 @Composable
 private fun CoreComponentCard(component: CoreComponent, modifier: Modifier = Modifier) {
     Column(
@@ -317,6 +294,9 @@ private fun CoreComponentCard(component: CoreComponent, modifier: Modifier = Mod
             color = MobileColors.Ink,
             textAlign = TextAlign.Center,
             maxLines = 2,
+            // 预留两行高度：Media3 ExoPlayer 会折两行而 QuickJS 只有一行，
+            // 不固定行数会导致下方「脚本引擎」等角色文案与相邻卡片垂直不齐。
+            minLines = 2,
             overflow = TextOverflow.Ellipsis,
             lineHeight = 14.sp,
         )

@@ -86,3 +86,6 @@ keystore.properties
 decrypted-script/*.js
 # 任何 JS 脚本明文一律不入库（解析/补丁脚本仅本地留存，避免误推送到远端）
 *.js
+
+# 本地 debug 构建自动递增版本号记录
+local-debug-version.properties

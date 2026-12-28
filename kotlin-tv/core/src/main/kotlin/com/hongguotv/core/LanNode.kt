@@ -53,6 +53,8 @@ class LanNode(
     private val trustedTokens: Map<String, String> = emptyMap(),
     /** 电视端首次配对成功时回调（deviceId → secret），由上层持久化。 */
     private val onPairBound: (String, String) -> Unit = { _, _ -> },
+    /** 手机端免密重连被电视拒绝（电视已移除信任/凭证失效）时回调，用于清掉本地过期的「已信任」记录。 */
+    private val onTrustRevoked: (LanProtocol.Device) -> Unit = {},
     /** 手机主动连电视前把 TCP socket 绑定到物理 Wi-Fi 网络（绕开 VPN TUN）；抛异常则放弃本次连接。 */
     private val connectSocketBinder: ((Socket, Inet4Address) -> Unit)? = null,
 ) : Closeable {
@@ -60,6 +62,8 @@ class LanNode(
     private val peers = ConcurrentHashMap<String, Session>()
     /** 运行时首次配对绑定/更新的共享密钥（deviceId → secret），无需重启即可免码重连。 */
     private val runtimeTrustedTokens = ConcurrentHashMap<String, String>()
+    /** 已由用户移除信任的设备 id：即使初始 trustedTokens 快照里仍有，也必须拒绝免码重连。 */
+    private val revokedTrustedIds = ConcurrentHashMap.newKeySet<String>()
     private val listener: ServerSocket
     /** 当前有效的 6 位配对码（电视端生成并在界面展示；手机端为空）。 */
     @Volatile private var currentPin: String? = null
@@ -134,7 +138,16 @@ class LanNode(
 
     /** 配对成功后登记设备与共享密钥，使本次会话内掉线重连免码；无密钥不登记。 */
     fun trustDevice(id: String, secret: String = "") {
-        if (id.isNotBlank() && secret.isNotBlank()) runtimeTrustedTokens[id] = secret
+        if (id.isBlank() || secret.isBlank()) return
+        revokedTrustedIds.remove(id)
+        runtimeTrustedTokens[id] = secret
+    }
+
+    /** 移除某台设备的信任：运行时密钥与初始快照一并失效，下次连接必须重新配对。 */
+    fun untrustDevice(id: String) {
+        if (id.isBlank()) return
+        revokedTrustedIds.add(id)
+        runtimeTrustedTokens.remove(id)
     }
 
     /** 电视端生成并显示 6 位配对码；有效期内手机可用它完成首次配对。 */
@@ -169,6 +182,7 @@ class LanNode(
             val socket = Socket()
             try {
                 socket.tcpNoDelay = true
+                tuneSocketBuffers(socket)
                 socket.soTimeout = LanProtocol.CONNECT_TIMEOUT_MS.toInt()
                 connectSocketBinder?.invoke(socket, target)
                 socket.connect(InetSocketAddress(target, device.tcpPort), LanProtocol.CONNECT_TIMEOUT_MS.toInt())
@@ -194,6 +208,7 @@ class LanNode(
                 .put("port", tcpPort).put("addr", address.hostAddress)
                 .put("vcode", self.appVersionCode).put("ver", self.appVersionName)
                 .put("nc", nonceC)
+                .put("chunk", LanProtocol.MAX_CHUNK_DATA)
             if (freshPair) {
                 // 首次配对仅交换 SPAKE2 掩盖公钥，绝不把配对码放进任何明文包。
                 hello.put("pair", 1).put("xa", spake!!.publicHex)
@@ -208,13 +223,24 @@ class LanNode(
             var ackKey: ByteArray? = null
             var ackAad = LanCrypto.ackAad(nonceC)
             var challengeNonceS = ""
+            var peerChunkData = 0
             // 拒绝与 SPAKE2 挑战均为明文帧；只有 HELLO_ACK 为加密帧。
             while (baseFlags == LanProtocol.FLAG_JSON && !encryptedAck) {
                 val (type, data) = LanProtocol.decodeEnvelope(payload) ?: run { socket.close(); return false }
                 if (type == LanProtocol.Type.HELLO_REJECT) {
                     val reason = data.optString("reason").ifBlank { "电视拒绝了配对" }
+                    val staleTrust = !freshPair
                     socket.close()
-                    onPairResult(false, device, reason)
+                    if (staleTrust) {
+                        // 这次是拿旧凭证免密重连被拒：电视已不再信任本机（移除信任/重装），
+                        // 通知上层清掉本地过期的「已信任」记录，下次直接走配对码。
+                        runCatching { onTrustRevoked(device) }
+                    }
+                    onPairResult(
+                        false,
+                        device,
+                        if (staleTrust) "电视已移除本机信任，请在电视上重新获取配对码" else reason,
+                    )
                     return false
                 }
                 if (type != LanProtocol.Type.HELLO_CHALLENGE || spake == null) {
@@ -222,6 +248,7 @@ class LanNode(
                     onPairResult(false, device, "电视身份校验失败：未返回加密握手回执")
                     return false
                 }
+                peerChunkData = data.optInt("chunk", peerChunkData)
                 val nonceS = data.optString("ns")
                 val tvId = data.optString("id").ifBlank { device.id }
                 val sk = runCatching {
@@ -286,6 +313,7 @@ class LanNode(
             )
             val (c2s, s2c) = LanCrypto.deriveSessionKeys(agreedSecret, nonceC, nonceS)
             val session = Session(socket, peer)
+            session.peerMaxChunkData = normalizePeerChunk(data.optInt("chunk", peerChunkData))
             session.cipher = LanFrameCipher(
                 sendKey = c2s, recvKey = s2c,
                 sendPrefix = LanCrypto.unhex(nonceC)!!.copyOf(4),
@@ -319,6 +347,20 @@ class LanNode(
     fun sendChunk(peerId: String, chunk: LanProtocol.FileChunk): Boolean =
         peers[peerId]?.sendChunk(chunk) ?: false
 
+    /** 对端握手声明可接收的单块数据上限（未声明时按旧版 64KB 兼容）。 */
+    fun maxChunkData(peerId: String): Int =
+        peers[peerId]?.peerMaxChunkData ?: LanProtocol.LEGACY_CHUNK_DATA
+
+    private fun normalizePeerChunk(value: Int): Int =
+        if (value <= 0) LanProtocol.LEGACY_CHUNK_DATA
+        else value.coerceIn(LanProtocol.LEGACY_CHUNK_DATA, LanProtocol.MAX_CHUNK_DATA)
+
+    /** 尽量放大 TCP 收发缓冲，减少大文件传输时 socket 缓冲反复阻塞写线程。 */
+    private fun tuneSocketBuffers(socket: Socket) {
+        runCatching { socket.sendBufferSize = maxOf(socket.sendBufferSize, 256 * 1024) }
+        runCatching { socket.receiveBufferSize = maxOf(socket.receiveBufferSize, 256 * 1024) }
+    }
+
     fun disconnect(peerId: String) {
         peers.remove(peerId)?.close()
         onPeersChanged(connectedPeers)
@@ -350,6 +392,7 @@ class LanNode(
                     continue
                 }
                 socket.tcpNoDelay = true
+                tuneSocketBuffers(socket)
                 socket.soTimeout = effectiveReadTimeoutMs()
                 val session = Session(socket, null)
                 // 握手在独立读线程里完成，避免卡住 accept。
@@ -369,11 +412,16 @@ class LanNode(
         }
     }
 
-    private fun rejectHandshake(session: Session, peer: LanProtocol.Device, reason: String) {
+    private fun rejectHandshake(
+        session: Session,
+        peer: LanProtocol.Device,
+        reason: String,
+        untrusted: Boolean = false,
+    ) {
         runCatching {
-            LanProtocol.sendPlainJson(
-                session.output, LanProtocol.Type.HELLO_REJECT, JSONObject().put("reason", reason),
-            )
+            val payload = JSONObject().put("reason", reason)
+            if (untrusted) payload.put("untrusted", true)
+            LanProtocol.sendPlainJson(session.output, LanProtocol.Type.HELLO_REJECT, payload)
         }
         onPairResult(false, peer, reason)
     }
@@ -406,9 +454,11 @@ class LanNode(
                 appVersionName = LanProtocol.safeText(data.optString("ver"), 32),
             )
             val freshPair = data.optInt("pair") == 1
+            session.peerMaxChunkData = normalizePeerChunk(data.optInt("chunk", 0))
             // 免密重连：手机必须证明持有该 id 绑定的长期共享密钥（HMAC 挑战应答），
             // 仅凭可伪造的 deviceId 或明文 token 一律拒绝。
-            val boundSecret = runtimeTrustedTokens[id] ?: trustedTokens[id]
+            val boundSecret = if (id in revokedTrustedIds) null else
+                (runtimeTrustedTokens[id] ?: trustedTokens[id])
             val expectedAuthC = boundSecret?.takeIf { it.isNotBlank() }
                 ?.let { LanCrypto.hmacHex(it, "hello-c|$nonceC|$id") }
             val tokenOk = !freshPair && expectedAuthC != null &&
@@ -438,6 +488,7 @@ class LanNode(
                         .put("id", self.id).put("name", self.name).put("role", self.role.wire)
                         .put("port", tcpPort).put("addr", address.hostAddress)
                         .put("vcode", self.appVersionCode).put("ver", self.appVersionName)
+                        .put("chunk", LanProtocol.MAX_CHUNK_DATA)
                         .put("ns", nonceS).put("yb", yb)
                         .put("proofS", LanCrypto.hmacHex(sk, "spake2-s-challenge|$nonceC|$nonceS")),
                 )
@@ -461,9 +512,10 @@ class LanNode(
                 ackKey = LanCrypto.unhex(secret) ?: return false
                 ackAad = LanCrypto.ackAad(nonceC)
             } else {
-                val reason = if (boundSecret.isNullOrBlank()) "配对码不正确或已过期，请在电视上重新获取"
+                // 免密重连被拒：电视这边已没有本机有效凭证（被移除信任/重装/换凭证）。
+                val reason = if (boundSecret.isNullOrBlank()) "电视已移除本机信任，请重新输入电视上的配对码"
                 else "设备身份校验失败，请在电视上重新获取配对码"
-                rejectHandshake(session, peer, reason)
+                rejectHandshake(session, peer, reason, untrusted = true)
                 return false
             }
             session.peer = peer
@@ -471,8 +523,16 @@ class LanNode(
                 .put("id", self.id).put("name", self.name).put("role", self.role.wire)
                 .put("port", tcpPort).put("addr", address.hostAddress)
                 .put("vcode", self.appVersionCode).put("ver", self.appVersionName)
+                .put("chunk", LanProtocol.MAX_CHUNK_DATA)
                 .put("ns", nonceS)
                 .put("authS", LanCrypto.hmacHex(secret, "hello-s|$nonceC|$nonceS"))
+            // 首次配对先登记新密钥并通知上层持久化，再写回执：
+            // 保证手机侧 connectTo 返回成功时电视端绑定已经就绪，避免并发读到旧的 boundSecret。
+            if (freshPair) {
+                runtimeTrustedTokens[id] = secret
+                onPairBound(id, secret)
+                clearPin()
+            }
             // 首次配对用 SPAKE2 派生密钥加密下发长期共享密钥；免密重连用该 secret 加密回执。
             if (freshPair) ack.put("secret", secret)
             val sealed = LanCrypto.seal(
@@ -487,13 +547,7 @@ class LanNode(
                 sendPrefix = LanCrypto.unhex(nonceS)!!.copyOf(4),
                 recvPrefix = LanCrypto.unhex(nonceC)!!.copyOf(4),
             )
-            if (freshPair) {
-                // 首次配对：把新生成的共享密钥绑定到该 id 并通知上层持久化。
-                runtimeTrustedTokens[id] = secret
-                onPairBound(id, secret)
-                clearPin()
-                onPairResult(true, peer, secret)
-            }
+            if (freshPair) onPairResult(true, peer, secret)
             true
         } catch (_: Exception) {
             false
@@ -537,6 +591,8 @@ class LanNode(
         val input = socket.getInputStream()
         val output = socket.getOutputStream()
         @Volatile var lastPongAt = System.currentTimeMillis()
+        /** 对端握手声明可接收的单块上限；发送时按此切块，兼容旧版固定 64KB。 */
+        @Volatile var peerMaxChunkData: Int = LanProtocol.LEGACY_CHUNK_DATA
         /** 握手完成后建立，负责本会话全部业务帧的 AES-256-GCM 加解密。 */
         @Volatile var cipher: LanFrameCipher? = null
         private val closed = AtomicBoolean(false)
@@ -555,6 +611,7 @@ class LanNode(
 
         fun sendChunk(chunk: LanProtocol.FileChunk): Boolean {
             if (closed.get() || cipher == null) return false
+            if (chunk.data.size > peerMaxChunkData) return false
             val payload = runCatching {
                 LanProtocol.chunkPayload(chunk.transferId, chunk.seq, chunk.data)
             }.getOrNull() ?: return false

@@ -17,6 +17,31 @@ class LanModelsTest {
         assertEquals(pb, parsed)
     }
 
+    @Test fun droppedDanmakuRoundTrip() {
+        val pb = LanModels.Playback(
+            seriesId = "s1", episodeId = "e1", positionMs = 30_000L,
+            droppedDanmaku = listOf(
+                LanModels.DroppedDanmaku("前方高能预警", 29_600L, 12),
+                LanModels.DroppedDanmaku("这波反转太顶了", 31_200L, 3),
+            ),
+        )
+        assertEquals(pb, LanModels.Playback.fromJson(JSONObject(pb.toJson().toString())))
+        // 旧版报文没有该字段：按空列表处理，不影响其它字段。
+        val legacy = LanModels.Playback.fromJson(JSONObject().put("seriesId", "s1"))
+        assertTrue(legacy.droppedDanmaku.isEmpty())
+        // 空文本与超量条目被清洗/截断，避免恶意或异常报文撑大状态。
+        val raw = JSONObject().put("droppedDanmaku", org.json.JSONArray().apply {
+            put(JSONObject().put("text", "   ").put("offsetMs", 1L))
+            put(JSONObject().put("text", "正常弹幕").put("offsetMs", -5L).put("repeat", 9999))
+            for (i in 0 until 40) put(JSONObject().put("text", "弹幕$i").put("offsetMs", i.toLong()))
+        })
+        val parsed = LanModels.Playback.fromJson(raw)
+        assertEquals(LanModels.DROPPED_DANMAKU_MAX, parsed.droppedDanmaku.size)
+        assertEquals("正常弹幕", parsed.droppedDanmaku.first().text)
+        assertEquals(0L, parsed.droppedDanmaku.first().offsetMs)
+        assertEquals(999, parsed.droppedDanmaku.first().repeat)
+    }
+
     @Test fun idlePlaybackAndWatchdog() {
         assertEquals(LanProtocol.Type.PLAY_IDLE, LanProtocol.Type.from("play_idle"))
         val envelope = LanProtocol.envelope(LanProtocol.Type.PLAY_IDLE, JSONObject().put("senderName", "客厅电视"))
@@ -127,6 +152,80 @@ class LanModelsTest {
         // 旧端报文缺 keyCode 时回退到 0
         val legacy = LanModels.Command.fromJson(JSONObject().put("action", "key"))
         assertEquals(0, legacy?.keyCode)
+    }
+
+    @Test fun speedAndSleepPlaybackRoundTrip() {
+        val pb = LanModels.Playback(
+            title = "悲仙路", speed = 1.5f,
+            sleepMode = LanModels.Sleep.MINUTES, sleepValue = 30,
+            sleepRemainingMs = 90_000L, sleepEpisodesLeft = 0,
+            sleepAction = LanModels.Sleep.ACTION_PAUSE,
+        )
+        assertEquals(pb, LanModels.Playback.fromJson(JSONObject(pb.toJson().toString())))
+
+        val byEpisodes = LanModels.Playback(
+            title = "悲仙路", speed = 3f,
+            sleepMode = LanModels.Sleep.EPISODES, sleepValue = 2,
+            sleepRemainingMs = 0L, sleepEpisodesLeft = 2,
+            sleepAction = LanModels.Sleep.ACTION_EXIT,
+        )
+        assertEquals(byEpisodes, LanModels.Playback.fromJson(JSONObject(byEpisodes.toJson().toString())))
+
+        // 旧版电视不报倍速/睡眠字段：默认 1×、关闭、动作暂停，不影响原有播控显示。
+        val legacy = LanModels.Playback.fromJson(JSONObject().put("title", "旧电视"))
+        assertEquals(1f, legacy.speed)
+        assertEquals(LanModels.Sleep.OFF, legacy.sleepMode)
+        assertEquals(0, legacy.sleepValue)
+        assertEquals(0L, legacy.sleepRemainingMs)
+        assertEquals(0, legacy.sleepEpisodesLeft)
+        assertEquals(LanModels.Sleep.ACTION_PAUSE, legacy.sleepAction)
+
+        // 异常报文：非档位倍速回退 1×，模式/动作越界归一，非法数值清零。
+        val bogus = LanModels.Playback.fromJson(JSONObject()
+            .put("speed", 9.5).put("sleepMode", 9).put("sleepValue", -4)
+            .put("sleepRemainingMs", -100L).put("sleepEpisodesLeft", 5000).put("sleepAction", 7))
+        assertEquals(1f, bogus.speed)
+        assertEquals(LanModels.Sleep.EPISODES, bogus.sleepMode)
+        assertEquals(0, bogus.sleepValue)
+        assertEquals(0L, bogus.sleepRemainingMs)
+        assertEquals(999, bogus.sleepEpisodesLeft)
+        assertEquals(LanModels.Sleep.ACTION_PAUSE, bogus.sleepAction)
+    }
+
+    @Test fun speedAndSleepCommandRoundTrip() {
+        assertEquals(LanProtocol.Action.SPEED, LanProtocol.Action.from("speed"))
+        assertEquals(LanProtocol.Action.SLEEP, LanProtocol.Action.from("sleep"))
+
+        val speed = LanModels.Command(LanProtocol.Action.SPEED, speed = 2.25f)
+        assertEquals(speed, LanModels.Command.fromJson(JSONObject(speed.toJson().toString())))
+
+        // 0.75× 慢放档：归一与跨端 JSON 往返都不能被当成非法值回退到 1×。
+        val slow = LanModels.Command(LanProtocol.Action.SPEED, speed = 0.75f)
+        assertEquals(slow, LanModels.Command.fromJson(JSONObject(slow.toJson().toString())))
+        assertEquals(0.75f, PlaybackSpeed.normalize(0.75f))
+        assertEquals(0.75f, PlaybackSpeed.options.first())
+        assertEquals(0, PlaybackSpeed.indexOf(0.75f))
+
+        val sleep = LanModels.Command(
+            LanProtocol.Action.SLEEP, sleepMode = LanModels.Sleep.EPISODES,
+            sleepValue = 3, sleepAction = LanModels.Sleep.ACTION_EXIT,
+        )
+        assertEquals(sleep, LanModels.Command.fromJson(JSONObject(sleep.toJson().toString())))
+
+        val cancel = LanModels.Command(LanProtocol.Action.SLEEP, sleepMode = LanModels.Sleep.OFF)
+        assertEquals(cancel, LanModels.Command.fromJson(JSONObject(cancel.toJson().toString())))
+
+        // 旧端报文缺字段：倍速 0 表示未携带，睡眠模式关闭、动作暂停、数值不越界。
+        val legacy = LanModels.Command.fromJson(JSONObject().put("action", "sleep"))
+        assertEquals(0f, legacy?.speed)
+        assertEquals(LanModels.Sleep.OFF, legacy?.sleepMode)
+        assertEquals(0, legacy?.sleepValue)
+        assertEquals(LanModels.Sleep.ACTION_PAUSE, legacy?.sleepAction)
+        val clamped = LanModels.Command.fromJson(JSONObject()
+            .put("action", "sleep").put("sleepMode", -2).put("sleepValue", 99999).put("sleepAction", 5))
+        assertEquals(LanModels.Sleep.OFF, clamped?.sleepMode)
+        assertEquals(999, clamped?.sleepValue)
+        assertEquals(LanModels.Sleep.ACTION_PAUSE, clamped?.sleepAction)
     }
 
     @Test fun handoffAckAndFallbackPacket() {
