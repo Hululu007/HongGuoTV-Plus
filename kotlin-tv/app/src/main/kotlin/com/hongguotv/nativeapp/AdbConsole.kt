@@ -29,6 +29,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * ADB 调试台业务能力：健康采样、设备信息、终端命令、截屏/录屏归档、应用与文件管理。
@@ -401,6 +402,7 @@ object AdbConsole {
             val tmp = File(app.cacheDir, "adb-archive/$name").also { it.parentFile?.mkdirs() }
             try {
                 tmp.delete()
+                if (app.cacheDir.usableSpace < 4L * 1024 * 1024) error("手机存储空间不足，无法保存截屏")
                 session.pull(tmp, remote)
                 if (!tmp.isFile || tmp.length() <= 0L) error("截屏文件为空，请确认电视允许截屏")
                 val size = tmp.length()
@@ -408,11 +410,13 @@ object AdbConsole {
                 // 之前先 publish 再复制导致预览副本永远取不到，页面内不显示预览。
                 val preview = retainPreview(app, tmp, name)
                 val published = LanIncomingFiles.publish(app, name, tmp, LanIncomingFiles.SHOT_SUBDIR)
-                    ?: error("无法保存到手机 Download/红果TV/截屏")
+                    ?: error("无法保存到手机 Download/红果TV/截屏（可能空间不足）")
                 SavedFile(name, published, size, preview)
             } finally {
                 runCatching { tmp.delete() }
-                runCatching { session.shell("rm -f ${AdbLink.shellQuote(remote)}") }
+                if (runCatching { session.shell("rm -f ${AdbLink.shellQuote(remote)}") }.isFailure) {
+                    pendingRemoteCaptures += remote
+                }
             }
         }
     }
@@ -421,6 +425,55 @@ object AdbConsole {
     private val _recording = MutableStateFlow(RecordingState())
     val recording: StateFlow<RecordingState> = _recording.asStateFlow()
     private var recJob: Job? = null
+    /** 删除失败的远程临时文件：手机进程被杀、电视重启或拉取中断后，待下次 ADB 连接成功时补清。 */
+    private val pendingRemoteCaptures = ConcurrentLinkedQueue<String>()
+
+    init {
+        // 连接建立瞬间清理上一轮残留的截屏/录屏临时文件，避免低内存电视 /data/local/tmp 被占满。
+        scope.launch {
+            var wasConnected = false
+            AdbLink.status.collect { st ->
+                val connected = st.connected
+                if (connected && !wasConnected) scope.launch { recoverRemoteCaptures() }
+                wasConnected = connected
+            }
+        }
+    }
+
+    private suspend fun recoverRemoteCaptures() {
+        if (_recording.value.active || _recording.value.saving) return
+        val leftovers = ArrayList(pendingRemoteCaptures)
+        pendingRemoteCaptures.clear()
+        val cmd = buildString {
+            append("rm -f /data/local/tmp/hongguo_shot_*.png /data/local/tmp/hongguo_rec_*.mp4")
+            leftovers.forEach { append(" ${AdbLink.shellQuote(it)}") }
+        }
+        runCatching { AdbLink.shellLong(cmd) }
+    }
+
+    /** 录屏结束后等 screenrecord 进程退出并确认远端文件大小稳定，避免拉到尚未写完的半截 mp4。 */
+    private suspend fun waitForRemoteFileSettled(remote: String): Boolean =
+        AdbLink.bridge("等待录屏写入完成", silent = true) { session ->
+            repeat(12) {
+                val busy = runCatching {
+                    session.shell("pgrep -x screenrecord >/dev/null 2>&1 && echo BUSY || echo IDLE")
+                        .output.orEmpty().trim() == "BUSY"
+                }.getOrDefault(false)
+                if (!busy) return@repeat
+                Thread.sleep(250)
+            }
+            val sizeCmd = "stat -c %s ${AdbLink.shellQuote(remote)} 2>/dev/null || wc -c < ${AdbLink.shellQuote(remote)} 2>/dev/null"
+            var prev = -1L
+            repeat(4) {
+                val size = runCatching {
+                    session.shell(sizeCmd).output.orEmpty().trim().toLongOrNull()
+                }.getOrDefault(null) ?: 0L
+                if (size > 0L && size == prev) return@bridge true
+                prev = size
+                Thread.sleep(300)
+            }
+            prev > 0L
+        }.getOrDefault(false)
 
     /**
      * 开始录屏。系统 screenrecord 最长 3 分钟，超过按 180s 截断；
@@ -471,7 +524,7 @@ object AdbConsole {
         if (_recording.value.active) sendStopSignal()
         if (job != null && withTimeoutOrNull(timeoutMs) { job.join() } == null) {
             job.cancel()
-            // 给 finally 里的「关闭电视端采集兼容广播」一点收尾时间，再继续断开。
+            // 给 finally 里的锁释放与本地临时文件清理一点收尾时间，再继续断开。
             withTimeoutOrNull(800L) { job.join() }
             recJob = null
             _recording.update { it.copy(active = false, saving = false, error = "已断开 ADB，录屏未保存") }
@@ -508,12 +561,17 @@ object AdbConsole {
             ) {
                 error("录屏失败：${failText.take(80)}")
             }
+            // 录屏结束（尤其 SIGINT 手动停止或 180s 截断）后 mp4 可能仍在刷盘，先等写完再拉。
+            if (!waitForRemoteFileSettled(remote)) error("录屏文件尚未写完或电视已重启，本次未保存")
             val pulled = AdbLink.bridge("拉取录屏失败") { session ->
                 try {
                     tmp.delete()
+                    if (app.cacheDir.usableSpace < 4L * 1024 * 1024) error("手机存储空间不足，无法保存录屏")
                     session.pull(tmp, remote)
                 } finally {
-                    runCatching { session.shell("rm -f ${AdbLink.shellQuote(remote)}") }
+                    if (runCatching { session.shell("rm -f ${AdbLink.shellQuote(remote)}") }.isFailure) {
+                        pendingRemoteCaptures += remote
+                    }
                 }
             }
             pulled.getOrThrow()
@@ -531,6 +589,8 @@ object AdbConsole {
             }
         }.onFailure { e ->
             runCatching { tmp.delete() }
+            // 拉取中断或电视重启时远端文件可能还在，登记待下次连接成功时补清。
+            pendingRemoteCaptures += remote
             val message = e.message?.takeIf { it.isNotBlank() }?.let { raw ->
                 if (raw.any { ch -> ch.code > 127 }) raw else AdbLink.friendlyAdbError(e, "录屏未保存，请检查 ADB 连接")
             } ?: "录屏未保存，请检查 ADB 连接"

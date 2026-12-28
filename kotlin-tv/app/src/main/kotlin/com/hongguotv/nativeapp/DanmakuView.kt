@@ -18,6 +18,7 @@ import android.util.TypedValue
 import android.view.View
 import com.hongguotv.core.CommentFocusItem
 import com.hongguotv.core.Danmaku
+import com.hongguotv.core.DanmakuCandidatePolicy
 import com.hongguotv.core.DanmakuEmoji
 import com.hongguotv.core.DanmakuLoader
 import com.hongguotv.core.DanmakuPrefs
@@ -159,9 +160,24 @@ class DanmakuView(
     // 这是给手机端「互动弹幕一键生成」挑真实弹幕用的，读写分处播放线程/心跳线程，需加锁。
     private val droppedDanmakuLock = Any()
     private val droppedDanmaku = ArrayList<LanModels.DroppedDanmaku>(DROPPED_DANMAKU_KEEP)
+    /** 此刻正常显示的真实官方弹幕只读快照（由 drawFrame 低频刷新，心跳线程读，绝不改排程）。 */
+    @Volatile private var visibleSnapshot: List<LanModels.DroppedDanmaku> = emptyList()
+    private var lastVisibleSnapshotAt = 0L
+    private var lastHotDropSweepAt = 0L
 
-    /** 记录一条因轨道拥挤排不下被丢弃的官方弹幕（文本、原始时间点、合并热度）。 */
-    private fun recordDroppedDanmaku(text: String, at: Long, repeat: Int) {
+    /**
+     * 记录一条「此刻」没排进显示的官方弹幕（文本、原始时间点、热度、是否焦点）。
+     * [anchor] 为当前播放位置：只收 [-10s, +5s] 内的条目，避免未来 30~120s 预排的弹幕
+     * 被当成丢弃后被手机端提前发出来；焦点弹幕保留其原始 ×N，供手机端联动下方热度。
+     */
+    private fun recordDroppedDanmaku(
+        text: String,
+        at: Long,
+        repeat: Int,
+        anchor: Long,
+        fromFocus: Boolean = false,
+    ) {
+        if (!DanmakuCandidatePolicy.inWindow(at, anchor)) return
         val cleaned = text.trim()
         // 只保留手机上可读、可直接当互动弹幕发的有意义文本，过滤纯符号/过长/单字噪声。
         if (cleaned.length !in 2..40) return
@@ -169,7 +185,9 @@ class DanmakuView(
         val item = LanModels.DroppedDanmaku(
             text = cleaned,
             offsetMs = at.coerceAtLeast(0L),
-            repeat = (repeat + 4).coerceIn(3, 40),
+            // 焦点弹幕沿用其原始 ×N；滚动弹幕沿用保证可读的最小热度。
+            repeat = if (fromFocus) repeat.coerceIn(1, 999) else (repeat + 4).coerceIn(3, 40),
+            fromFocus = fromFocus,
         )
         synchronized(droppedDanmakuLock) {
             droppedDanmaku.removeAll { it.text == item.text }
@@ -180,6 +198,31 @@ class DanmakuView(
 
     override fun recentDroppedDanmaku(): List<LanModels.DroppedDanmaku> =
         synchronized(droppedDanmakuLock) { droppedDanmaku.toList() }
+
+    /** 此刻在屏的滚动 + 定格焦点官方弹幕（只读快照，供手机端「本集真实候选」使用）。 */
+    override fun recentVisibleDanmaku(): List<LanModels.DroppedDanmaku> = visibleSnapshot
+
+    /** 在绘制帧内低频采样当前在屏弹幕；只读 scheduled/hotSlots，不影响任何排轨与显示。 */
+    private fun refreshVisibleSnapshot(now: Long) {
+        if (now - lastVisibleSnapshotAt < 500L && lastVisibleSnapshotAt > 0L) return
+        lastVisibleSnapshotAt = now
+        val out = LinkedHashMap<String, LanModels.DroppedDanmaku>()
+        for (s in scheduled) {
+            if (s.startMs <= now && now < s.endMs) {
+                val text = s.text.trim()
+                if (text.length in 2..40) {
+                    out.putIfAbsent(text, LanModels.DroppedDanmaku(text, s.at, s.repeat, false))
+                }
+            }
+        }
+        for (slot in hotSlots) {
+            val text = slot.hot.text.trim()
+            if (text.length in 2..40 && now >= slot.startMs && now < slot.startMs + slot.hot.holdMs) {
+                out[text] = LanModels.DroppedDanmaku(text, slot.hot.at, slot.hot.repeat, true)
+            }
+        }
+        visibleSnapshot = out.values.take(LanModels.VISIBLE_DANMAKU_MAX)
+    }
     private var loader: DanmakuLoader? = null
     private var positionProvider: () -> Long = { 0L }
     // 每帧实时读播放器播放态，不缓存快照、不依赖外部事件同步。
@@ -612,8 +655,8 @@ class DanmakuView(
                 }
             }
             if (bestStart > at + MAX_DELAY_MS) {
-                // 排了但所有轨道都排不下被丢弃：记下来供手机端一键发送优先选用这条真实弹幕。
-                recordDroppedDanmaku(text, at, repeat)
+                // 此刻所有轨道都排不下：只记播放点附近的条目，避免把未来预排的弹幕提前发出来。
+                recordDroppedDanmaku(text, at, repeat, anchor)
                 continue
             }
             val item = Scheduled(
@@ -657,6 +700,22 @@ class DanmakuView(
         if (hotQueue.isEmpty()) return
 
         val egg = focusThreshold == DanmakuPrefs.FOCUS_THRESHOLD_EGG
+        // 焦点没进槽位的原因只有两种：槽位已满、迟到不补播。两种都记入「此刻丢弃」候选，
+        // 并保留其原始 ×N（手机端只联动下方热度值，不单独展示独立热度）。
+        fun noteDroppedFocus(h: Hot) {
+            recordDroppedDanmaku(h.text, h.at, h.repeat, now, fromFocus = true)
+        }
+        fun sweepUnshownFocus(onScreenAt: Set<Long>, skipThrough: Boolean) {
+            if (now - lastHotDropSweepAt < 500L && lastHotDropSweepAt > 0L) return
+            lastHotDropSweepAt = now
+            for (h in hotQueue) {
+                if (h.at > now) break
+                if (skipThrough && h.at <= hotPlayedThroughMs) continue
+                if (h.at in onScreenAt) continue
+                noteDroppedFocus(h)
+            }
+        }
+
         // 彩蛋档：候选很多且条条升格，按游标循环取，不受"一次性水位线"限制，
         // 槽位一空就补，直到铺满 maxSlots，实现真正的满屏炸场。评论档永不参与。
         if (egg) {
@@ -669,19 +728,28 @@ class DanmakuView(
                 hotCursor++
                 guard++
                 if (next.at > now) continue          // 还没到点，跳过
-                if (next.at < now - LATE_HOT_MS) continue // 迟到分批不补播，避免凭空炸出
+                if (next.at < now - LATE_HOT_MS) {
+                    noteDroppedFocus(next)           // 迟到分批不补播，但确实是没显示的真实焦点
+                    continue
+                }
                 if (next.at in onScreenAt) continue   // 已在屏，不重复占位
-                onScreenAt.add(next.at)
                 val free = firstFreeSlot(maxSlots)
-                if (free < 0) break
+                if (free < 0) {
+                    noteDroppedFocus(next)
+                    break
+                }
+                onScreenAt.add(next.at)
                 val anchor = anchorForSlot(free, hotSlots)
                 val palette = paletteForSlot(free, next.text)
                 hotSlots.add(HotSlot(next, now + free * HOT_STAGGER_MS, free, anchor.first, anchor.second, palette))
             }
+            sweepUnshownFocus(onScreenAt, skipThrough = false)
             return
         }
 
         // 普通档：按 at 水位线一次性消费，重排/分批加载不重播。
+        val onScreenAt = HashSet<Long>(hotSlots.size)
+        for (s in hotSlots) onScreenAt.add(s.hot.at)
         while (hotSlots.size < maxSlots) {
             var next: Hot? = null
             for (h in hotQueue) {
@@ -689,6 +757,7 @@ class DanmakuView(
                 if (h.at > now) break
                 if (h.at < now - LATE_HOT_MS) {
                     // 分批加载迟到超过 800ms 的焦点不再补播；同时推进水位线，免得每帧重扫。
+                    noteDroppedFocus(h)
                     hotPlayedThroughMs = h.at
                     continue
                 }
@@ -698,13 +767,18 @@ class DanmakuView(
             if (next == null) break
             hotPlayedThroughMs = next.at
             val free = firstFreeSlot(maxSlots)
-            if (free < 0) break
+            if (free < 0) {
+                noteDroppedFocus(next)
+                break
+            }
+            onScreenAt.add(next.at)
             // 锚点：前 4 条固定四面环绕；第 5 条起随机取点（避开已占用锚点）
             val anchor = anchorForSlot(free, hotSlots)
             val palette = paletteForSlot(free, next.text)
             // 轻微错峰：同一批激活时按槽位号延迟一点点，避免多条完全同步弹出显得呆板
             hotSlots.add(HotSlot(next, now + free * HOT_STAGGER_MS, free, anchor.first, anchor.second, palette))
         }
+        sweepUnshownFocus(onScreenAt, skipThrough = true)
         // 评论跟随刷屏：本轮新激活几条刷屏，就补几条评论；与刷屏共用槽位、焦点优先。
         fillCommentFocus(maxSlots, hotSlots.size - slotsBefore, now)
     }
@@ -874,6 +948,7 @@ class DanmakuView(
     private fun drawFrame(canvas: Canvas, now: Long) {
         if (width <= 0 || height <= 0) return
         advanceHot(now)
+        refreshVisibleSnapshot(now)
 
         val from = now - travelMs
         val first = firstStartingAfter(from)
@@ -1481,6 +1556,9 @@ class DanmakuView(
         // 切集/重绑时清掉上一集的排程，避免锁屏逻辑把旧集在屏弹幕带进新集凭空显示。
         scheduled = emptyList()
         synchronized(droppedDanmakuLock) { droppedDanmaku.clear() }
+        visibleSnapshot = emptyList()
+        lastVisibleSnapshotAt = 0L
+        lastHotDropSweepAt = 0L
         resetHot()
         clearCommentFocusPool() // 切集/重绑：清掉上一集评论，等待 session 注入本集
         updateMetrics()
@@ -1505,6 +1583,9 @@ class DanmakuView(
         hotSlots.clear()
         scheduled = emptyList()
         synchronized(droppedDanmakuLock) { droppedDanmaku.clear() }
+        visibleSnapshot = emptyList()
+        lastVisibleSnapshotAt = 0L
+        lastHotDropSweepAt = 0L
         scheduleAnchorMs = positionMs
         reschedule(allowPastStart = true)
         invalidate()
@@ -1520,6 +1601,9 @@ class DanmakuView(
         needMore = {}
         scheduled = emptyList()
         synchronized(droppedDanmakuLock) { droppedDanmaku.clear() }
+        visibleSnapshot = emptyList()
+        lastVisibleSnapshotAt = 0L
+        lastHotDropSweepAt = 0L
         lastGeneration = -1L
         scheduleAnchorMs = 0L
         positionProvider = { 0L }

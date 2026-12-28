@@ -4635,9 +4635,13 @@ class PlayerSession(
 
     // ---------------------------------------------------------------- 弹幕
 
-    /** 近期因轨道排不下被丢弃的官方弹幕，随播放态心跳上报给手机端「一键生成」。 */
+    /** 此刻因轨道/焦点槽位排不下被丢弃的官方弹幕，随播放态心跳上报给手机端「一键生成」。 */
     fun recentDroppedDanmaku(): List<com.hongguotv.core.LanModels.DroppedDanmaku> =
         danmakuView?.recentDroppedDanmaku().orEmpty()
+
+    /** 此刻正常显示的真实官方弹幕只读快照，供手机端作为本集真实候选。 */
+    fun recentVisibleDanmaku(): List<com.hongguotv.core.LanModels.DroppedDanmaku> =
+        danmakuView?.recentVisibleDanmaku().orEmpty()
 
     fun attachDanmaku(view: DanmakuRenderer) {
         // 旋转 key 重建会产生全新的 DanmakuView 实例。旧 loader 曾 bind 在已销毁的旧 view 上，

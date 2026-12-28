@@ -73,6 +73,9 @@ class LanDiscovery(
     }
 
     companion object {
+        /** close() 等待发现线程退出的上限，避免异常阻塞调用线程。 */
+        const val CLOSE_JOIN_TIMEOUT_MS = 1_000L
+
         /** 纯函数：由物理局域网 IPv4 列表计算子网广播 + 255.255.255.255，供单测直接验证边界。 */
         internal fun computeBroadcastTargets(
             lanAddrs: List<Inet4Address>,
@@ -95,6 +98,11 @@ class LanDiscovery(
     override fun close() {
         stopped.set(true)
         runCatching { socket.close() }
+        // 有限等待服务线程退出，避免快速反复启停时新旧广播线程并存、重复绑定端口。
+        // 若从发现线程自身回调链进入 close，则跳过等待以防自死锁。
+        if (Thread.currentThread() != thread) {
+            runCatching { thread.join(CLOSE_JOIN_TIMEOUT_MS) }
+        }
     }
 
     private fun serve() {

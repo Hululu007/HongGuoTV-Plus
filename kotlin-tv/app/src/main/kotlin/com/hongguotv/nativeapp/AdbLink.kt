@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -19,6 +20,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -41,6 +44,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 正式 ADB 直连通道：面向「任意已开启无线调试/ADB 的 Android TV」。
@@ -84,6 +88,8 @@ object AdbLink {
 
     private const val PHASE_TRANSFER = "transfer"
     private const val PHASE_INSTALL = "install"
+    /** 扫描总超时：低性能电视、手机热点、大网段或 VPN 下保证扫描任务必定退出。 */
+    private const val SCAN_TOTAL_TIMEOUT_MS = 12_000L
     /** `am start` 输出中代表真正拉起失败的关键字；命中则换下一种 URI 写法重试。 */
     private val INSTALLER_START_ERRORS = listOf(
         "Error:", "Exception", "Permission Denial", "SecurityException",
@@ -436,67 +442,92 @@ object AdbLink {
             return@withContext emptyList()
         }
 
-        // 阶段 A：短超时纯 TCP 筛选，不等待对端回包；连通的 socket 直接复用给阶段 B。
-        val gateA = Semaphore(96)
-        val alive = coroutineScope {
-            targets.map { target ->
-                async {
-                    gateA.withPermit {
-                        runCatching {
-                            val socket = Socket()
-                            try {
-                                target.bind?.network?.bindSocket(socket)
-                                socket.connect(InetSocketAddress(target.ip, 5555), 350)
-                                socket.soTimeout = 900
-                                target.ip to socket
-                            } catch (e: Exception) {
-                                runCatching { socket.close() }
-                                throw e
+        // 低内存 / 低核数电视或手机热点下自动降低并发，避免 socket 与线程瞬时堆积；
+        // 所有 socket 纳入 openSockets，取消或总超时时在 finally 统一关闭，让阻塞读/连立即退出。
+        val lowRam = runCatching {
+            (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+        }.getOrDefault(false)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+        val gateALimit = if (lowRam || cores <= 4) 32 else if (targets.size <= 64) 48 else 96
+        val gateBLimit = if (lowRam || cores <= 4) 8 else 24
+        val openSockets = ConcurrentHashMap.newKeySet<Socket>()
+        try {
+            val result = withTimeoutOrNull(SCAN_TOTAL_TIMEOUT_MS) {
+                // 阶段 A：短超时纯 TCP 筛选，不等待对端回包；连通的 socket 直接复用给阶段 B。
+                val gateA = Semaphore(gateALimit)
+                val alive = coroutineScope {
+                    targets.map { target ->
+                        async {
+                            if (!isActive) return@async null
+                            gateA.withPermit {
+                                if (!isActive) return@withPermit null
+                                val socket = Socket()
+                                openSockets += socket
+                                try {
+                                    target.bind?.network?.bindSocket(socket)
+                                    socket.connect(InetSocketAddress(target.ip, 5555), 350)
+                                    socket.soTimeout = 900
+                                    target.ip to socket
+                                } catch (e: Exception) {
+                                    runCatching { socket.close() }
+                                    openSockets -= socket
+                                    null
+                                }
                             }
-                        }.getOrNull()
-                    }
-                }
-            }.awaitAll().filterNotNull()
-        }
-
-        // 阶段 B：仅对连通地址做 CNXN 握手，复用同一 socket，避免电视 adbd 二次断连漏扫。
-        val gateB = Semaphore(24)
-        val replies = try {
-            coroutineScope {
-                alive.map { (ip, socket) ->
-                    async {
-                        gateB.withPermit {
-                            val reply = try {
-                                looksLikeAdb(socket)
-                            } catch (_: java.net.SocketTimeoutException) {
-                                AdbProbe.Reply.NO_REPLY
-                            } catch (_: Exception) {
-                                AdbProbe.Reply.NOT_ADB
-                            }
-                            ip to reply
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll().filterNotNull()
+                }
+
+                // 阶段 B：仅对连通地址做 CNXN 握手，复用同一 socket，避免电视 adbd 二次断连漏扫。
+                val gateB = Semaphore(gateBLimit)
+                val replies = coroutineScope {
+                    alive.map { (ip, socket) ->
+                        async {
+                            gateB.withPermit {
+                                if (!isActive) return@withPermit ip to AdbProbe.Reply.NOT_ADB
+                                val reply = try {
+                                    looksLikeAdb(socket)
+                                } catch (_: java.net.SocketTimeoutException) {
+                                    AdbProbe.Reply.NO_REPLY
+                                } catch (_: Exception) {
+                                    AdbProbe.Reply.NOT_ADB
+                                }
+                                ip to reply
+                            }
+                        }
+                    }.awaitAll()
+                }
+                alive.forEach { (_, socket) ->
+                    runCatching { socket.close() }
+                    openSockets -= socket
+                }
+                val confirmed = replies.filter { it.second == AdbProbe.Reply.CONFIRMED }.map { it.first }
+                val uncertain = replies.filter { it.second == AdbProbe.Reply.NO_REPLY }.map { it.first }
+                val sorted = (confirmed + uncertain).sortedWith(
+                    compareBy<String> { if (it in preferred) 0 else 1 }
+                        .thenBy { it.substringAfterLast('.').toIntOrNull() ?: 0 },
+                )
+                val cost = (System.currentTimeMillis() - startedAt) / 1000.0
+                val subnetTotal = locals.sumOf { LanSubnet.hostCount(it) }
+                val scopeNote = if (subnetTotal > targets.size + localSet.size + preferred.size.coerceAtMost(2) &&
+                    subnetTotal > LanSubnet.MAX_SCAN_TARGETS
+                ) {
+                    "（子网约 $subnetTotal 个地址，优先扫描邻近 ${targets.size} 个）"
+                } else ""
+                lastScanSummary = "已扫描 ${targets.size} 个地址$scopeNote，${alive.size} 个开放 5555，" +
+                    "${confirmed.size} 个确认 ADB，${uncertain.size} 个待授权，耗时 ${"%.1f".format(Locale.US, cost)}s" +
+                    if (gateALimit < 96) "（已按设备性能限流）" else ""
+                sorted
             }
+            if (result == null) {
+                lastScanSummary = "扫描超时（超过 ${SCAN_TOTAL_TIMEOUT_MS / 1000}s），请检查网络后重试"
+                emptyList()
+            } else result
         } finally {
-            alive.forEach { (_, socket) -> runCatching { socket.close() } }
+            openSockets.forEach { runCatching { it.close() } }
+            openSockets.clear()
+            if (!isActive) lastScanSummary = "扫描已取消"
         }
-        val confirmed = replies.filter { it.second == AdbProbe.Reply.CONFIRMED }.map { it.first }
-        val uncertain = replies.filter { it.second == AdbProbe.Reply.NO_REPLY }.map { it.first }
-        val result = (confirmed + uncertain).sortedWith(
-            compareBy<String> { if (it in preferred) 0 else 1 }
-                .thenBy { it.substringAfterLast('.').toIntOrNull() ?: 0 },
-        )
-        val cost = (System.currentTimeMillis() - startedAt) / 1000.0
-        val subnetTotal = locals.sumOf { LanSubnet.hostCount(it) }
-        val scopeNote = if (subnetTotal > targets.size + localSet.size + preferred.size.coerceAtMost(2) &&
-            subnetTotal > LanSubnet.MAX_SCAN_TARGETS
-        ) {
-            "（子网约 $subnetTotal 个地址，优先扫描邻近 ${targets.size} 个）"
-        } else ""
-        lastScanSummary = "已扫描 ${targets.size} 个地址$scopeNote，${alive.size} 个开放 5555，" +
-            "${confirmed.size} 个确认 ADB，${uncertain.size} 个待授权，耗时 ${"%.1f".format(Locale.US, cost)}s"
-        result
     }
 
     /** 一个物理局域网网络及本机在其中的地址（用于将扫描 socket 绑回物理 Wi-Fi / 有线）。 */

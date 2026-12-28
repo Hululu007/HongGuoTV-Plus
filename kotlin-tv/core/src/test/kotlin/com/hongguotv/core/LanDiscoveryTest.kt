@@ -49,4 +49,25 @@ class LanDiscoveryTest {
             discovery.close()
         }
     }
+
+    /** close() 应有限等待发现线程退出，避免快速反复启停时新旧广播线程并存。 */
+    @Test fun closeWaitsForServeThreadExit() {
+        val self = LanProtocol.Device("self", "本机", LanProtocol.Role.PHONE, 9899, "127.0.0.1")
+        val discovery = LanDiscovery(
+            address = loopback,
+            self = self,
+            onDevicesChanged = {},
+            allowLoopback = true,
+            beaconIntervalMs = 60_000L,
+        )
+        val field = LanDiscovery::class.java.getDeclaredField("thread").apply { isAccessible = true }
+        val worker = field.get(discovery) as Thread
+        assertTrue(worker.isAlive)
+        val started = System.currentTimeMillis()
+        discovery.close()
+        val elapsed = System.currentTimeMillis() - started
+        assertFalse("close 返回时服务线程应已退出", worker.isAlive)
+        assertTrue("应在有限时间内退出", elapsed < LanDiscovery.CLOSE_JOIN_TIMEOUT_MS + 500L)
+        discovery.close() // 重复关闭幂等
+    }
 }

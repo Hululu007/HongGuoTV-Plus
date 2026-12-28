@@ -24,6 +24,8 @@ import com.hongguotv.core.LanDiscovery
 import com.hongguotv.core.LanModels
 import com.hongguotv.core.LanNode
 import com.hongguotv.core.LanProtocol
+import com.hongguotv.core.LanSyncAssembler
+import com.hongguotv.core.LanSyncSender
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.nativeapp.ui.data.LanState
 import com.hongguotv.nativeapp.ui.data.TrustedPhone
@@ -105,6 +107,9 @@ class LanHub private constructor(private val app: Context) {
     private var node: LanNode? = null
     /** 当前 node / discovery 实际绑定的本机 IPv4；用于发现网络切换后旧地址失效。 */
     @Volatile private var boundAddress: String = ""
+    /** 统一的物理网络绑定快照（Network + IPv4 + 前缀长度同源），全程不再各自重新选第一张网卡。 */
+    @Volatile private var lanBinding: LanBinding? = null
+    private data class LanBinding(val network: Network, val address: Inet4Address, val prefixLength: Int)
     /** 监听系统网络变化，Wi-Fi 切换 / 续租 / 断开时及时刷新本机 IP 或停掉局域网通道。 */
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val networkRefreshTask = Runnable { refreshLanAddress() }
@@ -161,14 +166,10 @@ class LanHub private constructor(private val app: Context) {
         val sentAt: Long,
         val ackRunnable: Runnable,
     )
-    /** 分片同步接收中的缓存（仅在主线程 onMessage 内访问）。 */
-    private val incomingSyncs = HashMap<String, IncomingSync>()
-    private data class IncomingSync(
-        val total: Int,
-        val parts: Array<JSONObject?>,
-        var bytes: Int,
-        var updatedAt: Long,
-    )
+    /** 分片同步接收端事务状态（仅主线程访问）。 */
+    private val syncAssembler = LanSyncAssembler
+    /** 本轮已发出、尚未结算的同步事务（peerId → syncId，仅主线程访问）；重试或手动重发前先中止旧事务。 */
+    private var activeSyncTx: Pair<String, String>? = null
 
     /** 手机端已配对并信任的电视列表（按最近连接时间倒序）；删除某台后其 clientToken 轮换，须重新配对。 */
     private var trustedTvs: List<TrustedTv> = readTrustedTvs()
@@ -201,7 +202,7 @@ class LanHub private constructor(private val app: Context) {
             instance ?: LanHub(app.applicationContext).also { instance = it }
         }
         /** 诊断用版本号：确认真机装的是本轮局域网状态机修复后的包。 */
-        private const val APP_LAN_VERSION = "lan-2026-12-27-v16"
+        private const val APP_LAN_VERSION = "lan-2026-12-28-v17"
         /** 系统网络回调防抖：换 Wi-Fi 常连续触发可用/能力/地址回调，合并为一次地址校准。 */
         private const val NETWORK_REFRESH_DEBOUNCE_MS = 350L
         /** 已确认在同一子网仍连不上时的统一文案：底层 socket 异常只写日志，不进 UI。 */
@@ -225,15 +226,6 @@ class LanHub private constructor(private val app: Context) {
         private const val AUTO_FLOW_RECENT_COOLDOWN_MS = 10 * 60_000L
         /** 视频流转回执超时：旧端不回 ACK 时按此兜底，不长时间悬挂。 */
         private const val HANDOFF_ACK_TIMEOUT_MS = 5_000L
-        private const val MAX_SYNC_PARTS = 128
-        private const val MAX_SYNC_ASSEMBLY_BYTES = 8 * 1024 * 1024
-        private const val SYNC_ASSEMBLY_TTL_MS = 30_000L
-        /** 同时组装的分片同步任务上限（全局），防止大量未完成任务累积 JSON 分片。 */
-        private const val MAX_INCOMING_SYNCS = 8
-        /** 单台设备同时在途的同步任务上限，避免一台异常设备占满全部组装位。 */
-        private const val MAX_INCOMING_SYNCS_PER_PEER = 2
-        /** 全部未完成同步任务的总字节上限。 */
-        private const val MAX_INCOMING_SYNC_TOTAL_BYTES = 16 * 1024 * 1024
         /** 「自动流转最近观看」上次流转的签名与时间戳（`签名|时间戳`），跨后台断联与进程重启去重。 */
         private const val KEY_AUTO_FLOW_RECENT_LAST = "auto_flow_recent_last"
         /** 连上后等电视第一条心跳的最长时间；超时按「电视未播放」处理。 */
@@ -291,82 +283,61 @@ class LanHub private constructor(private val app: Context) {
     }
 
     /**
-     * 当前真正承载局域网业务的物理网络列表（非 VPN 的 Wi-Fi / 有线，且 LinkProperties 带私有 IPv4）。
-     * 不直接用 cm.activeNetwork：开 VPN 时 activeNetwork 是 VPN 叠加网络（tun0 常为 10.x 私有段），
-     * 也不直接枚举网卡：避免把蜂窝 CGNAT 10.x 地址当成局域网。
+     * 唯一的多网卡选择入口：统一返回同源的 [Network] + 本机 IPv4 + 前缀长度快照。
+     * - 排除 VPN（activeNetwork 在 VPN 下是 tun0）与蜂窝；
+     * - 候选顺序稳定：上次绑定网络 → 系统 activeNetwork → allNetworks；
+     * - 同一网络多个地址时优先复用上次绑定，网络切换瞬间旧网络尚未注销也不会抖动；
+     * - 广播 socket、广播目标子网、TCP 绑定全部使用该快照，杜绝「页面显示有局域网但绑错网卡」。
      */
-    private fun findPhysicalLanNetworks(cm: ConnectivityManager): List<Network> {
+    private fun detectLanBinding(preferred: LanBinding? = null): LanBinding? {
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return null
         val candidates = linkedSetOf<Network>().apply {
+            preferred?.network?.let { add(it) }
             runCatching { cm.activeNetwork }.getOrNull()?.let { add(it) }
             runCatching { cm.allNetworks }.getOrNull()?.let { addAll(it) }
         }
-        return candidates.filter { network ->
-            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return@filter false
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@filter false
+        val bindings = ArrayList<LanBinding>()
+        for (network in candidates) {
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
             if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-            ) return@filter false
-            runCatching {
-                cm.getLinkProperties(network)?.linkAddresses
-                    ?.map { it.address }
-                    ?.filterIsInstance<Inet4Address>()
-                    ?.any { it.isSiteLocalAddress }
-            }.getOrNull() == true
+            ) continue
+            val lp = runCatching { cm.getLinkProperties(network) }.getOrNull() ?: continue
+            for (la in lp.linkAddresses.orEmpty()) {
+                val ip = la.address as? Inet4Address ?: continue
+                if (!ip.isSiteLocalAddress) continue
+                bindings += LanBinding(network, ip, la.prefixLength.coerceIn(1, 32))
+            }
         }
+        return bindings.firstOrNull {
+            it.network == preferred?.network && it.address.hostAddress == preferred.address.hostAddress
+        } ?: bindings.firstOrNull()
     }
 
-    private fun siteLocalIpv4sOf(cm: ConnectivityManager, network: Network): List<Inet4Address> =
-        runCatching {
-            cm.getLinkProperties(network)?.linkAddresses
-                ?.map { it.address }
-                ?.filterIsInstance<Inet4Address>()
-                ?.filter { it.isSiteLocalAddress }
-        }.getOrNull().orEmpty()
-
-    /** 所有物理 Wi-Fi / 有线网络的局域网 IPv4（去重），与广播 socket 绑定的网络同源。 */
-    private fun physicalLanAddresses(): List<Inet4Address> {
-        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return emptyList()
-        return findPhysicalLanNetworks(cm).flatMap { siteLocalIpv4sOf(cm, it) }.distinct()
-    }
-
-    private fun detectLanAddress(): Inet4Address? {
-        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return LanProtocol.primaryLanAddress()
-        val network = findPhysicalLanNetworks(cm).firstOrNull() ?: return null
-        return siteLocalIpv4sOf(cm, network).firstOrNull()
-    }
-
-    /** 把局域网 UDP 广播 socket 绑死到拥有 localAddress 的物理 Wi-Fi / 有线网络；失败返回 false（禁止裸发）。 */
+    /** 把局域网 UDP 广播 socket 绑死到当前统一绑定快照的物理网络；不匹配则失败（禁止裸发）。 */
     private fun bindLanDiscoveryToPhysicalNetwork(socket: java.net.DatagramSocket, localAddress: Inet4Address): Boolean {
-        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val networks = findPhysicalLanNetworks(cm)
-        val network = networks.firstOrNull { candidate ->
-            siteLocalIpv4sOf(cm, candidate).any { it.hostAddress == localAddress.hostAddress }
-        } ?: networks.firstOrNull() ?: return false
+        val binding = lanBinding?.takeIf { it.address.hostAddress == localAddress.hostAddress }
+        if (binding == null) {
+            logLan("discovery bind skipped: no matching physical binding")
+            return false
+        }
         return runCatching {
-            network.bindSocket(socket)
+            binding.network.bindSocket(socket)
             true
         }.onFailure { logLan("discovery bind failed: ${it.message}") }.getOrDefault(false)
     }
 
     /**
-     * 手机主动 TCP 连电视前绑定 socket：目标落在本地物理 Wi-Fi / 有线子网内时绑到该网络，
+     * 手机主动 TCP 连电视前绑定 socket：目标落在统一绑定快照的子网内时绑到同一物理网络，
      * 避免 VPN 把 192.168/10.x 段路由进 tun0 导致「广播搜得到、TCP 连不上」。跨子网目标保持系统默认路由。
      */
     private fun bindLanTcpToPhysicalNetwork(socket: java.net.Socket, target: Inet4Address) {
-        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        for (network in findPhysicalLanNetworks(cm)) {
-            val lp = runCatching { cm.getLinkProperties(network) }.getOrNull() ?: continue
-            val localAddrs = lp.linkAddresses.orEmpty()
-            for (la in localAddrs) {
-                val localIp = la.address as? Inet4Address ?: continue
-                if (!localIp.isSiteLocalAddress) continue
-                if (LanProtocol.sameSubnet(localIp, target, la.prefixLength.toInt())) {
-                    network.bindSocket(socket)
-                    return
-                }
-            }
-        }
+        val binding = lanBinding ?: return
+        if (!LanProtocol.sameSubnet(binding.address, target, binding.prefixLength)) return
+        runCatching { binding.network.bindSocket(socket) }
+            .onFailure { logLan("tcp bind failed: ${it.message}") }
     }
 
     /** 注册系统网络回调（只注册一次），回调里防抖后重算局域网地址。 */
@@ -407,23 +378,24 @@ class LanHub private constructor(private val app: Context) {
         main.postDelayed(networkRefreshTask, NETWORK_REFRESH_DEBOUNCE_MS)
     }
 
-    /** 按系统当前活跃网络校准本机 IP：地址变化则重启通道；无局域网则清空地址并停掉广播。 */
+    /** 按统一绑定快照校准本机网络：地址或网络对象变化则重启通道；无局域网则清空地址并停掉广播。 */
     private fun refreshLanAddress() {
-        val address = detectLanAddress()
+        val binding = detectLanBinding(lanBinding)
+        val address = binding?.address
         val next = address?.hostAddress.orEmpty()
         if (!started) {
             if (stateFlow.value.selfAddress != next) {
                 update { it.copy(selfAddress = next) }
             }
-            if (address != null && !backgroundIdle) start()
+            if (binding != null && !backgroundIdle) start()
             return
         }
-        if (next == boundAddress) {
+        if (next == boundAddress && binding?.network == lanBinding?.network) {
             if (stateFlow.value.selfAddress != next) update { it.copy(selfAddress = next) }
             return
         }
         logLan("network changed old=${boundAddress.ifBlank { "null" }} new=${next.ifBlank { "null" }}")
-        if (address == null) {
+        if (binding == null) {
             stop()
             update { it.copy(available = false, selfAddress = "", message = "未检测到 Wi-Fi / 网线局域网，请连接同一网络") }
         } else {
@@ -431,27 +403,36 @@ class LanHub private constructor(private val app: Context) {
         }
     }
 
-    /** App 回前台 / 进入互联页：启动发现与连接；网络已切换时按新地址重建。 */
-    fun start() {
-        var address = detectLanAddress()
+    /** App 回前台 / 进入互联页：启动发现与连接；网络已切换时按新绑定重建。 */
+    fun start() = startWithPreferred(lanBinding)
+
+    private fun startWithPreferred(preferred: LanBinding?) {
+        var binding = detectLanBinding(preferred)
         if (started) {
-            val next = address?.hostAddress.orEmpty()
-            if (next == boundAddress) {
+            val next = binding?.address?.hostAddress.orEmpty()
+            if (next == boundAddress && binding?.network == lanBinding?.network) {
                 ensureNetworkCallback()
                 if (stateFlow.value.selfAddress != next) update { it.copy(selfAddress = next) }
                 return
             }
             logLan("start: network changed old=${boundAddress.ifBlank { "null" }} new=${next.ifBlank { "null" }}")
             stop()
-            address = detectLanAddress()
+            binding = detectLanBinding(preferred)
         }
         // stop() 会注销回调；重建通道时在可能的重启之后重新注册。
         ensureNetworkCallback()
-        if (address == null) {
+        if (binding == null) {
             update { it.copy(available = false, selfAddress = "", message = "未检测到 Wi-Fi / 网线局域网，请连接同一网络") }
             return
         }
+        val address = binding.address
+        // 在构造 LanDiscovery 前先固化统一绑定快照，保证其 bindSocket 与广播目标同源。
+        lanBinding = binding
         started = true
+        // 局部资源托管：LanNode 构造即绑定 TCP 监听，LanDiscovery 构造即绑定 UDP 广播端口，
+        // 任一步失败都必须回收已创建的资源；全部初始化成功后才统一提交到成员变量。
+        var n: LanNode? = null
+        var d: LanDiscovery? = null
         try {
             val self = LanProtocol.Device(
                 id = deviceId,
@@ -462,7 +443,7 @@ class LanHub private constructor(private val app: Context) {
                 appVersionCode = localVersionCode(),
                 appVersionName = localVersionName(),
             )
-            val n = LanNode(
+            n = LanNode(
                 address = address,
                 self = self,
                 role = role,
@@ -478,20 +459,27 @@ class LanHub private constructor(private val app: Context) {
                 onTrustRevoked = { device -> forgetStaleTrustedTv(device) },
                 connectSocketBinder = { sock, target -> bindLanTcpToPhysicalNetwork(sock, target) },
             )
-            val d = LanDiscovery(
+            val nodeRef = n
+            d = LanDiscovery(
                 address,
-                self.copy(tcpPort = n.tcpPort),
+                self.copy(tcpPort = nodeRef.tcpPort),
                 { list ->
                     val others = list.filter { it.role != role }
                     update { it.copy(devices = others) }
                     if (role == LanProtocol.Role.PHONE) maybeAutoReconnect(others)
                 },
                 bindSocketToLan = { sock -> bindLanDiscoveryToPhysicalNetwork(sock, address) },
-                lanAddressesProvider = { physicalLanAddresses() },
+                lanAddressesProvider = { lanBinding?.let { listOf(it.address) } ?: emptyList() },
             )
-            n.setPongTimeoutMs(if (backgroundIdle) BACKGROUND_PONG_TIMEOUT_MS else LanProtocol.PONG_TIMEOUT_MS)
-            node = n
-            discovery = d
+            val discoveryRef = d
+            nodeRef.setPongTimeoutMs(if (backgroundIdle) BACKGROUND_PONG_TIMEOUT_MS else LanProtocol.PONG_TIMEOUT_MS)
+            // 状态所需的可能失败计算放在提交成员之前，避免半提交后残留未托管资源。
+            val initialPin = if (role == LanProtocol.Role.TV) nodeRef.issuePin() else ""
+            val initialDevices = discoveryRef.devices().filter { it.role != role }
+
+            // 全部成功：统一提交资源与状态。
+            node = nodeRef
+            discovery = discoveryRef
             boundAddress = address.hostAddress.orEmpty()
             cancelPairMessageTask()
             cancelSyncStatusTask()
@@ -502,26 +490,37 @@ class LanHub private constructor(private val app: Context) {
                     available = true,
                     selfAddress = address.hostAddress.orEmpty(),
                     message = if (role == LanProtocol.Role.TV) "打开了投播与互动通道" else "正在寻找同一 Wi-Fi 下的电视…",
-                    pin = if (role == LanProtocol.Role.TV) n.issuePin() else "",
+                    pin = initialPin,
                     connected = null,
                     pairMessage = "",
                     syncStatus = "",
                     transferStatus = "",
-                    devices = d.devices().filter { it.role != role },
+                    devices = initialDevices,
                 )
             }
-            logLan("started addr=${address.hostAddress} nodePort=${n.tcpPort} version=$APP_LAN_VERSION")
+            logLan("started addr=${address.hostAddress} nodePort=${nodeRef.tcpPort} version=$APP_LAN_VERSION")
             syncTransferLocks()
             main.postDelayed(reportTick, REPORT_INTERVAL_MS)
             // 回前台立刻尝试一次已记住电视的免码重连，随后由 reconnectTick 周期兜底。
             main.post(reconnectTick)
             main.postDelayed(syncTick, SYNC_INTERVAL_MS)
         } catch (e: Exception) {
-            // 启动失败要允许下次回前台重试，不能把 started 永久卡在 true。
+            // 启动失败要允许下次回前台重试，不能把 started 永久卡在 true，更不能留下监听端口/线程。
+            runCatching { d?.close() }
+            runCatching { n?.close() }
+            discovery = null
+            node = null
+            lanBinding = null
+            main.removeCallbacks(reportTick)
+            main.removeCallbacks(reconnectTick)
+            main.removeCallbacks(syncTick)
+            cancelPairMessageTask()
+            cancelSyncStatusTask()
             started = false
             boundAddress = ""
             runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
             multicastLock = null
+            runCatching { syncTransferLocks() }
             update { it.copy(available = false, message = "局域网通道启动失败，请确认已连接 Wi-Fi") }
             logLan("start failed: ${e.message}")
         }
@@ -647,6 +646,7 @@ class LanHub private constructor(private val app: Context) {
         multicastLock = null
         discovery = null
         node = null
+        lanBinding = null
         currentPeer = null
         // 在途文件接收流必须关闭并清理临时块，避免反复前后台切换累积文件句柄。
         clearAllTransfers()
@@ -655,8 +655,9 @@ class LanHub private constructor(private val app: Context) {
     }
 
     fun restart() {
+        val preferred = lanBinding
         stop()
-        start()
+        startWithPreferred(preferred)
     }
 
     // ---------------------------------------------------------------- 配对
@@ -1017,6 +1018,9 @@ class LanHub private constructor(private val app: Context) {
         syncRetryRunnable?.let { main.removeCallbacks(it) }
         syncRetryRunnable = null
         syncRetryAttempts = 0
+        // 断连/换通道时清掉未组装完的同步半包与发送事务，避免重连后旧事务混入新数据。
+        syncAssembler.clear()
+        activeSyncTx = null
         cancelPairMessageTask()
         cancelSyncStatusTask()
         // 断连/换电视时必须连在途传输表与 .part 流一起清：否则 hasActiveTransfer 永久为 true，
@@ -1165,7 +1169,14 @@ class LanHub private constructor(private val app: Context) {
         val now = System.currentTimeMillis()
         if (!manual && now - lastSyncRequestAt < SYNC_MIN_INTERVAL_MS) return
         lastSyncRequestAt = now
-        if (manual) lastAutoSyncAt = now
+        if (manual) {
+            lastAutoSyncAt = now
+            // 手动重发时撤掉挂在旧事务上的重试，并明确中止上一轮未结算事务。
+            syncRetryRunnable?.let { main.removeCallbacks(it) }
+            syncRetryRunnable = null
+            activeSyncTx?.let { (oldPeerId, oldSyncId) -> abortSyncTransaction(oldPeerId, oldSyncId) }
+            activeSyncTx = null
+        }
         syncRetryAttempts = 0
         sendSync(peer, manual)
     }
@@ -1210,6 +1221,14 @@ class LanHub private constructor(private val app: Context) {
         main.postDelayed(runnable, 1_500L * syncRetryAttempts)
     }
 
+    /** 通知对端丢弃指定事务已收分片；连接已断时发送可能失败，由接收端 TTL 与下轮重试前的再次中止兜底。 */
+    private fun abortSyncTransaction(peerId: String, syncId: String) {
+        runCatching {
+            node?.send(peerId, LanProtocol.Type.SYNC_ABORT, LanSyncSender.abortFrame(syncId))
+        }
+        logLan("sync abort tx=${syncId.take(8)} peer=${peerId.take(8)}")
+    }
+
     private fun sendSync(peer: LanProtocol.Device, manual: Boolean, askReply: Boolean = manual) {
         // 会话尚未完成加密握手或刚关闭时静默跳过，由重试/下一轮 tick 补发，
         // 不再把建连瞬间误判成「同步发送失败，请检查连接」。
@@ -1234,50 +1253,44 @@ class LanHub private constructor(private val app: Context) {
         // 标记本轮是否用户手动发起：自动同步静默合并，只有手动同步才在两端提示结果，
         // 避免每 60 秒一次的后台同步隔一会儿就弹一次提示。
         runCatching { payload.put("manualSync", manual) }
-        val parts = com.hongguotv.core.LanSyncChunker.split(payload)
-        val syncId = UUID.randomUUID().toString()
-        var failed = false
-        var oversized = false
-        if (parts.size == 1) {
-            failed = node?.send(peer.id, LanProtocol.Type.SYNC_DATA, parts[0]) != true
-        } else {
-            parts.forEachIndexed { index, part ->
-                val wrapper = JSONObject()
-                    .put("syncId", syncId)
-                    .put("seq", index)
-                    .put("total", parts.size)
-                    .put("part", part)
-                if (wrapper.toString().toByteArray(Charsets.UTF_8).size > LanProtocol.MAX_JSON_BYTES) {
-                    oversized = true
-                    return@forEachIndexed
-                }
-                if (node?.send(peer.id, LanProtocol.Type.SYNC_DATA, wrapper) != true) failed = true
+        // 重试/新一轮前先清理上一轮未结算事务，避免对端仍保留旧的未完成组装任务。
+        activeSyncTx?.let { (oldPeerId, oldSyncId) -> abortSyncTransaction(oldPeerId, oldSyncId) }
+        activeSyncTx = null
+        // 每轮同步（含单包）都由 LanSyncSender 分配明确 syncId；任一片失败即终止本轮发送。
+        val outcome = runCatching {
+            LanSyncSender.send(payload) { wrapper ->
+                node?.send(peer.id, LanProtocol.Type.SYNC_DATA, wrapper) == true
             }
-        }
-        if (parts.size > 1) {
-            android.util.Log.i("LanHub", "sync split into ${parts.size} chunks")
-        }
-        if (oversized) {
-            android.util.Log.w("LanHub", "sync chunk oversized, skip (peer=${peer.name})")
-            return
-        }
-        if (failed) {
-            android.util.Log.w("LanHub", "sync send failed (peer=${peer.name}, chunks=${parts.size})")
+        }.getOrNull()
+        if (outcome == null || !outcome.ok) {
+            val failedSyncId = outcome?.syncId
+            if (failedSyncId != null) {
+                abortSyncTransaction(peer.id, failedSyncId)
+                // 保留未确认清理的事务，下一轮重试前再发一次 SYNC_ABORT。
+                activeSyncTx = peer.id to failedSyncId
+            }
+            android.util.Log.w(
+                "LanHub",
+                "sync send failed (peer=${peer.name}, chunks=${outcome?.totalParts ?: -1}, sent=${outcome?.sentParts ?: -1}, oversized=${outcome?.oversized == true})",
+            )
             // 自动同步失败只退避重试，不持续挂提示；手动点击时仍给出明确失败文案。
             if (manual) setSyncStatus(SYNC_SEND_FAILED)
             scheduleSyncRetry(peer, manual, askReply)
-        } else {
-            clearSyncSendFailure()
-            // 手动点同步顺带请对端回发一份：否则只有本机 → 对端单向，
-            // 对端刚播的历史要等它自己也点一次或下一轮自动同步才回来。
-            // 同时把本端「同步观看统计」意愿带给对端，电视端无开关入口也能按此回发统计。
-            if (askReply) {
-                node?.send(
-                    peer.id,
-                    LanProtocol.Type.SYNC_REQUEST,
-                    JSONObject().put("watchStats", LanPrefs.syncWatchStats || LanPrefs.peerWatchStats),
-                )
-            }
+            return
+        }
+        if (outcome.totalParts > 1) {
+            android.util.Log.i("LanHub", "sync split into ${outcome.totalParts} chunks")
+        }
+        clearSyncSendFailure()
+        // 手动点同步顺带请对端回发一份：否则只有本机 → 对端单向，
+        // 对端刚播的历史要等它自己也点一次或下一轮自动同步才回来。
+        // 同时把本端「同步观看统计」意愿带给对端，电视端无开关入口也能按此回发统计。
+        if (askReply) {
+            node?.send(
+                peer.id,
+                LanProtocol.Type.SYNC_REQUEST,
+                JSONObject().put("watchStats", LanPrefs.syncWatchStats || LanPrefs.peerWatchStats),
+            )
         }
     }
 
@@ -1401,6 +1414,10 @@ class LanHub private constructor(private val app: Context) {
                 }
                 LanProtocol.Type.SYNC_DATA -> {
                     handleIncomingSync(data, peer.id)
+                }
+                LanProtocol.Type.SYNC_ABORT -> {
+                    // 对端某轮同步失败或重试前明确中止旧事务：立刻丢弃该事务已收分片，避免半包混装。
+                    syncAssembler.abort(peer.id, data.optString("syncId"))
                 }
                 LanProtocol.Type.SYNC_REQUEST -> {
                     // 对端点了「同步」：回发本机资料，但不再请求回发，避免来回打乒乓。
@@ -1601,60 +1618,22 @@ class LanHub private constructor(private val app: Context) {
     private fun handleIncomingSync(data: JSONObject, peerId: String) {
         val wrapped = data.optJSONObject("part")
         if (wrapped == null) {
-            // 旧端或小负载：整包直接应用。
+            // 旧端发来的整包（无事务包装）：保持兼容，直接应用。
             applyRemoteSync(data)
             return
         }
-        val syncId = data.optString("syncId").take(64)
-        val total = data.optInt("total", -1)
-        val seq = data.optInt("seq", -1)
-        if (syncId.isBlank() || total !in 1..MAX_SYNC_PARTS || seq !in 0 until total) return
-        val size = wrapped.toString().toByteArray(Charsets.UTF_8).size
-        if (size > LanProtocol.MAX_JSON_BYTES) return
         val now = System.currentTimeMillis()
-        incomingSyncs.entries.removeAll { now - it.value.updatedAt > SYNC_ASSEMBLY_TTL_MS }
-        val key = "$peerId|$syncId"
-        val existing = incomingSyncs[key]
-        // 同一 syncId 被声明成不同分片总数：旧组装作废，避免在途分片混入新任务。
-        if (existing != null && existing.total != total) incomingSyncs.remove(key)
-        var entry = existing?.takeIf { it.total == total }
-        if (entry == null) {
-            // 同一台设备在途任务数限制：超限先淘汰该设备最旧任务。
-            val peerPrefix = "$peerId|"
-            val peerKeys = incomingSyncs.keys.filter { it.startsWith(peerPrefix) }
-            if (peerKeys.size >= MAX_INCOMING_SYNCS_PER_PEER) {
-                peerKeys.minByOrNull { incomingSyncs[it]?.updatedAt ?: Long.MAX_VALUE }
-                    ?.let { incomingSyncs.remove(it) }
-            }
-            // 全局任务数限制：超限淘汰最旧任务（过期任务已在上方清掉）。
-            if (incomingSyncs.size >= MAX_INCOMING_SYNCS) {
-                incomingSyncs.entries.minByOrNull { it.value.updatedAt }?.key
-                    ?.let { incomingSyncs.remove(it) }
-            }
-            // 全局内存限制：按最旧优先淘汰，仍装不下本分片则丢弃，不接受新任务。
-            var totalBytes = incomingSyncs.values.sumOf { it.bytes.toLong() }
-            if (totalBytes + size > MAX_INCOMING_SYNC_TOTAL_BYTES) {
-                val oldestFirst = incomingSyncs.entries.sortedBy { it.value.updatedAt }
-                for ((oldKey, oldEntry) in oldestFirst) {
-                    if (totalBytes + size <= MAX_INCOMING_SYNC_TOTAL_BYTES) break
-                    if (incomingSyncs.remove(oldKey) != null) totalBytes -= oldEntry.bytes.toLong()
-                }
-                if (totalBytes + size > MAX_INCOMING_SYNC_TOTAL_BYTES) return
-            }
-            entry = IncomingSync(total, arrayOfNulls(total), 0, now).also { incomingSyncs[key] = it }
-        }
-        val active = entry
-        if (active.parts[seq] == null) active.bytes += size
-        if (active.bytes > MAX_SYNC_ASSEMBLY_BYTES) {
-            incomingSyncs.remove(key)
-            return
-        }
-        active.parts[seq] = wrapped
-        active.updatedAt = now
-        if (active.parts.all { it != null }) {
-            incomingSyncs.remove(key)
-            applyRemoteSync(com.hongguotv.core.LanSyncChunker.merge(active.parts.filterNotNull()))
-        }
+        val result = syncAssembler.accept(
+            peerId = peerId,
+            syncId = data.optString("syncId"),
+            total = data.optInt("total", -1),
+            seq = data.optInt("seq", -1),
+            chunk = wrapped,
+            now = now,
+            txCreatedAt = data.optLong("ts", now),
+        )
+        // 只有全部分片到齐并合并成功才提交资料，半包绝不被当成完整同步数据。
+        if (result is LanSyncAssembler.Result.Complete) applyRemoteSync(result.payload)
     }
 
     private fun applyRemoteSync(data: JSONObject) {

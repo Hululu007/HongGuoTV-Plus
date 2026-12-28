@@ -115,6 +115,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.hongguotv.core.DanmakuCandidatePolicy
 import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.LanModels
 import com.hongguotv.core.PlaybackSpeed
@@ -1355,50 +1356,111 @@ private fun LanSleepStepButton(label: String, desc: String, onStep: () -> Unit) 
 // 四、互动弹幕
 // ──────────────────────────────────────────────────────────────────────────────
 
+/** 候选来源：区分「此刻没显示」「此刻正常显示」与本地兜底，供分层展示与优先级调度。 */
+internal enum class LanDanmakuSource {
+    DROPPED_FOCUS,
+    DROPPED_SCROLL,
+    VISIBLE_OFFICIAL,
+    LOCAL,
+}
+
 internal data class LanDanmakuCandidate(
     val tag: String,
     val text: String,
     val repeat: Int,
     /** 官方弹幕在片中的时间点；本地兜底候选为 -1。 */
     val offsetMs: Long = -1L,
+    val source: LanDanmakuSource = LanDanmakuSource.LOCAL,
+    /** 仅焦点官方弹幕携带其原始 ×N；选中时联动下方热度值，候选条目自身不单独显示热度。 */
+    val focusHeat: Int? = null,
 )
 
 /** 本地候选池：用尽前不重复，支持跳过已发送/已丢弃的弹幕。 */
-internal fun lanDanmakuPool(episode: Int): List<LanDanmakuCandidate> {
+/**
+ * 本地兜底候选池：50 条、按 5 层各 10 条分层（情绪共鸣 / 吐槽 / 打卡 / 剧情预测 / 互动提问）。
+ * 仅在电视端没有此刻的真实官方弹幕时启用，避免固定池与剧情脱节或反复出现同一组开头。
+ */
+internal fun lanDanmakuLayerGroups(episode: Int): List<List<LanDanmakuCandidate>> {
     val ep = episode.coerceAtLeast(1)
     return listOf(
-        LanDanmakuCandidate("高能", "这波反转我直接看跪了", 12),
-        LanDanmakuCandidate("名场面", "名场面打卡，前方高能预警", 6),
-        LanDanmakuCandidate("共情", "他忍这一下，我眼泪先下来了", 22),
-        LanDanmakuCandidate("燃点", "剧情太顶了哈哈哈哈", 18),
-        LanDanmakuCandidate("吐槽", "反派的眼神已经不对劲了", 3),
-        LanDanmakuCandidate("打卡", "第 $ep 集封神场面，合影留念", 9),
-        LanDanmakuCandidate("悬念", "别眨眼！下一句台词有反转", 26),
-        LanDanmakuCandidate("细节", "这个细节埋得太深了", 4),
-        LanDanmakuCandidate("热血", "这一跪，跪出了半壁江山", 32),
-        LanDanmakuCandidate("高能", "前方核能，非战斗人员请撤离", 15),
-        LanDanmakuCandidate("打卡", "第 $ep 集打卡，追更不迷路", 5),
-        LanDanmakuCandidate("共情", "这眼神谁顶得住啊", 20),
-        LanDanmakuCandidate("吐槽", "编剧你出来，我保证不打你", 2),
-        LanDanmakuCandidate("名场面", "这段我能反复看十遍", 14),
-        LanDanmakuCandidate("燃点", "BGM 一响，DNA 动了", 16),
-        LanDanmakuCandidate("悬念", "等下！他刚才是不是笑了", 7),
-        LanDanmakuCandidate("细节", "背景里的线索有人发现吗", 8),
-        LanDanmakuCandidate("热血", "冲啊！！", 35),
+        listOf(
+            LanDanmakuCandidate("情绪共鸣", "他忍这一下，我眼泪先下来了", 22),
+            LanDanmakuCandidate("情绪共鸣", "这眼神谁顶得住啊", 20),
+            LanDanmakuCandidate("情绪共鸣", "这波反转我直接看跪了", 18),
+            LanDanmakuCandidate("情绪共鸣", "明明什么都没说，却比台词更戳心", 26),
+            LanDanmakuCandidate("情绪共鸣", "突然被这一幕狠狠共情了", 16),
+            LanDanmakuCandidate("情绪共鸣", "憋住的眼泪在这一秒全崩了", 28),
+            LanDanmakuCandidate("情绪共鸣", "这一跪，跪出了半壁江山", 32),
+            LanDanmakuCandidate("情绪共鸣", "看得我手心都攥出汗了", 14),
+            LanDanmakuCandidate("情绪共鸣", "BGM 一响，DNA 动了", 24),
+            LanDanmakuCandidate("情绪共鸣", "这段安静得让人不敢出声", 19),
+        ),
+        listOf(
+            LanDanmakuCandidate("吐槽", "反派的眼神已经不对劲了", 3),
+            LanDanmakuCandidate("吐槽", "编剧你出来，我保证不打你", 2),
+            LanDanmakuCandidate("吐槽", "这剪辑是不是把关键三分钟剪没了", 5),
+            LanDanmakuCandidate("吐槽", "主角这波操作我属实没看懂", 4),
+            LanDanmakuCandidate("吐槽", "配角工具人得也太明显了吧", 6),
+            LanDanmakuCandidate("吐槽", "台词写得像在赶 KPI", 3),
+            LanDanmakuCandidate("吐槽", "刚立的 flag 一秒就倒了", 7),
+            LanDanmakuCandidate("吐槽", "这反转我猜到了，但没猜到这么草率", 5),
+            LanDanmakuCandidate("吐槽", "镜头切得我脖子都跟不上", 4),
+            LanDanmakuCandidate("吐槽", "反派话这么多，难怪输", 8),
+        ),
+        listOf(
+            LanDanmakuCandidate("打卡", "第 $ep 集打卡，追更不迷路", 9),
+            LanDanmakuCandidate("打卡", "第 $ep 集封神场面，合影留念", 11),
+            LanDanmakuCandidate("打卡", "名场面打卡，前方高能预警", 10),
+            LanDanmakuCandidate("打卡", "来报道了，今天也没落下第 $ep 集", 7),
+            LanDanmakuCandidate("打卡", "睡前刷完第 $ep 集，满足", 8),
+            LanDanmakuCandidate("打卡", "这段我能反复看十遍", 13),
+            LanDanmakuCandidate("打卡", "第 $ep 集留个爪，回头二刷", 6),
+            LanDanmakuCandidate("打卡", "蹲到第 $ep 集了，进度条稳住", 9),
+            LanDanmakuCandidate("打卡", "一周追平，来签个到", 12),
+            LanDanmakuCandidate("打卡", "沙发前排，第 $ep 集开刷", 10),
+        ),
+        listOf(
+            LanDanmakuCandidate("剧情预测", "别眨眼！下一句台词有反转", 15),
+            LanDanmakuCandidate("剧情预测", "等下！他刚才是不是笑了", 11),
+            LanDanmakuCandidate("剧情预测", "我赌这块玉佩后面一定有大用", 13),
+            LanDanmakuCandidate("剧情预测", "这人绝对没那么简单，坐等揭底", 17),
+            LanDanmakuCandidate("剧情预测", "按这个节奏，下集该摊牌了", 14),
+            LanDanmakuCandidate("剧情预测", "背景里的线索有人发现吗", 10),
+            LanDanmakuCandidate("剧情预测", "这个细节埋得太深了，后面必收", 12),
+            LanDanmakuCandidate("剧情预测", "盲猜他俩早就认识", 16),
+            LanDanmakuCandidate("剧情预测", "前方核能，非战斗人员请撤离", 21),
+            LanDanmakuCandidate("剧情预测", "感觉马上要有一场大戏", 18),
+        ),
+        listOf(
+            LanDanmakuCandidate("互动提问", "有没有人和我一样看到这儿屏住呼吸的", 9),
+            LanDanmakuCandidate("互动提问", "你们说这算不算官方发糖", 12),
+            LanDanmakuCandidate("互动提问", "追到这集的举个手", 8),
+            LanDanmakuCandidate("互动提问", "这段该配什么 BGM，来个懂行的", 7),
+            LanDanmakuCandidate("互动提问", "谁猜到结局了，别剧透我先", 10),
+            LanDanmakuCandidate("互动提问", "这演技打几分，评论区见", 11),
+            LanDanmakuCandidate("互动提问", "二刷的来说说，前面还有哪些伏笔", 9),
+            LanDanmakuCandidate("互动提问", "站男主还是站对面，投个票", 13),
+            LanDanmakuCandidate("互动提问", "有没有同款一边吃饭一边看哭的", 8),
+            LanDanmakuCandidate("互动提问", "下一集你们最想看哪段，先许个愿", 10),
+        ),
     )
 }
 
-/** 按批次轮换候选；[exclude] 为已上屏或已进入待用池的文本，避免重复推荐。 */
+internal fun lanDanmakuPool(episode: Int): List<LanDanmakuCandidate> =
+    lanDanmakuLayerGroups(episode).flatten()
+
+/** 按标签分层、按批次轮转抽 3 条候选；[exclude] 为已上屏或已进入待用池的文本，避免重复推荐。 */
 internal fun lanDanmakuCandidates(
     batch: Int,
     episode: Int,
     exclude: Set<String> = emptySet(),
 ): List<LanDanmakuCandidate> {
-    val all = lanDanmakuPool(episode).filter { it.text !in exclude }
-    if (all.isEmpty()) return emptyList()
-    val total = all.size
-    val start = (((batch % total) + total) % total * 3) % total
-    return (0 until minOf(3, total)).map { all[(start + it) % total] }
+    val groups = lanDanmakuLayerGroups(episode).map { group ->
+        val available = group.filter { it.text !in exclude }
+        val shift = if (available.isEmpty()) 0 else ((batch % available.size) + available.size) % available.size
+        available.drop(shift) + available.take(shift)
+    }.filter { it.isNotEmpty() }
+    return DanmakuCandidatePolicy.pickLayered(groups, 3)
 }
 
 @Composable

@@ -3468,6 +3468,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 com.hongguotv.core.LanModels.Sleep.ACTION_EXIT
             } else com.hongguotv.core.LanModels.Sleep.ACTION_PAUSE,
             droppedDanmaku = session.recentDroppedDanmaku(),
+            visibleDanmaku = session.recentVisibleDanmaku(),
         )
     }
 

@@ -10,16 +10,21 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.hongguotv.core.ApkBuildIdentity
 import com.hongguotv.core.AppUpdate
+import com.hongguotv.core.LanProtocol
 import com.hongguotv.core.UpdateConsistency
 import com.hongguotv.core.UpdateFiles
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
 
 /**
  * 更新包的最后一道闸门：下载完先校验，安装前再校验一次。
@@ -31,6 +36,11 @@ internal object AppUpdateInstaller {
     private const val ACTION_INSTALL_PACKAGE = "android.intent.action.INSTALL_PACKAGE"
     private const val PUBLIC_SUBDIR = "红果TV"
     private const val PUBLIC_APK_NAME = "HongGuoTV-update.apk"
+    /** 公共目录备用 APK 的过期时长：安装完成或用户取消后不会永久滞留。 */
+    private const val PUBLIC_STAGE_TTL_MS = 6 * 60 * 60 * 1000L
+    /** 拉起安装器后的延迟清理：给安装器读取文件的时间，随后清残留 .tmp/.old 与过期副本。 */
+    private const val PUBLIC_STAGE_CLEANUP_DELAY_MS = 10 * 60 * 1000L
+    private val cleanupHandler = Handler(Looper.getMainLooper())
 
     @Suppress("DEPRECATION")
     fun validate(context: Context, apk: File, update: AppUpdate) {
@@ -118,7 +128,10 @@ internal object AppUpdateInstaller {
                 add("VIEW(file)" to newApkIntent(Intent.ACTION_VIEW, Uri.fromFile(apk), withClip = false))
             }
         }
-        if (tryLaunchCandidates(activity, candidates, failures)) return true
+        if (tryLaunchCandidates(activity, candidates, failures)) {
+            schedulePublicCopyCleanup(activity)
+            return true
+        }
 
         // 第二组兜底：部分 TV 定制安装器只认公共存储（Download 目录）下的外部存储 URI，
         // 对 App 私有 FileProvider authority 直接过滤。把包复制一份到公共 Download/红果TV/ 再试。
@@ -137,7 +150,10 @@ internal object AppUpdateInstaller {
                 publicCandidates += "INSTALL_PACKAGE(public-file)" to newApkIntent(ACTION_INSTALL_PACKAGE, fUri, withClip = false)
             }
             publicCandidates.addAll(installerIntentsFor(publicUri))
-            if (tryLaunchCandidates(activity, publicCandidates, failures)) return true
+            if (tryLaunchCandidates(activity, publicCandidates, failures)) {
+                schedulePublicCopyCleanup(activity)
+                return true
+            }
         }
 
         val hasSecurity = failures.any { it.contains("SecurityException") }
@@ -207,54 +223,200 @@ internal object AppUpdateInstaller {
         File(publicDownloadDir(activity), PUBLIC_APK_NAME)
     }.getOrNull()
 
-    private fun publicDownloadDir(activity: Activity): File =
+    private fun publicDownloadDir(activity: Context): File =
         File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), PUBLIC_SUBDIR)
 
-    /** 把私有 cache 里的 APK 复制到公共 Download/红果TV/ 并返回外部存储 content:// URI（或 API<29 file 路径）。 */
-    private fun stageApkToPublicDownloads(activity: Activity, apk: File): Uri? {
-        val resolver = activity.contentResolver
-        val displayName = PUBLIC_APK_NAME
+    /** 拉起安装器后延迟清理公共目录残留副本，避免安装取消或成功后 APK 永久滞留。 */
+    private fun schedulePublicCopyCleanup(context: Context) {
+        val app = context.applicationContext
+        cleanupHandler.removeCallbacksAndMessages(null)
+        cleanupHandler.postDelayed({ cleanupStalePublicCopies(app) }, PUBLIC_STAGE_CLEANUP_DELAY_MS)
+    }
+
+    /** 清理公共 Download/红果TV 中的临时分片、替换备份与超过 TTL 的备用 APK。 */
+    fun cleanupStalePublicCopies(context: Context) {
+        val now = System.currentTimeMillis()
         if (Build.VERSION.SDK_INT >= 29) {
             val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR"
-            // 同名旧副本先清掉，避免每次安装失败兜底都在 Download 里留一个 30MB+ 新文件。
+            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/"
+            val selection = "${MediaStore.Downloads.RELATIVE_PATH}=? AND (" +
+                "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ? " +
+                "OR ${MediaStore.Downloads.DISPLAY_NAME}=?)"
+            val args = arrayOf(relativePath, "$PUBLIC_APK_NAME.%.tmp", "$PUBLIC_APK_NAME.%.old", PUBLIC_APK_NAME)
+            runCatching {
+                context.contentResolver.query(
+                    collection,
+                    arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.DATE_MODIFIED),
+                    selection,
+                    args,
+                    null,
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                    val nameIdx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                    val timeIdx = cursor.getColumnIndex(MediaStore.Downloads.DATE_MODIFIED)
+                    if (idIdx < 0) return@use
+                    while (cursor.moveToNext()) {
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
+                        val modified = if (timeIdx >= 0) cursor.getLong(timeIdx) * 1000L else 0L
+                        val isTemp = name.startsWith("$PUBLIC_APK_NAME.") && (name.endsWith(".tmp") || name.endsWith(".old"))
+                        if (isTemp || modified <= 0L || now - modified > PUBLIC_STAGE_TTL_MS) {
+                            runCatching {
+                                context.contentResolver.delete(collection, "${MediaStore.Downloads._ID}=?", arrayOf(cursor.getLong(idIdx).toString()))
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            val dir = runCatching { publicDownloadDir(context) }.getOrNull() ?: return
+            dir.listFiles()?.forEach { file ->
+                if (!file.isFile) return@forEach
+                val isTemp = file.name.startsWith("$PUBLIC_APK_NAME.") && (file.name.endsWith(".tmp") || file.name.endsWith(".old"))
+                val expired = file.name == PUBLIC_APK_NAME && now - file.lastModified() > PUBLIC_STAGE_TTL_MS
+                if (isTemp || expired) runCatching { file.delete() }
+            }
+        }
+    }
+
+    /**
+     * 把私有 cache 里的 APK 安全复制到公共 Download/红果TV/ 并返回外部存储 content:// URI。
+     * 先写临时文件并校验长度 + SHA-256，通过后再原子替换正式副本；任何中途异常都删除临时文件，
+     * 绝不留下半包或覆盖仍可用的旧副本。
+     */
+    private fun stageApkToPublicDownloads(activity: Activity, apk: File): Uri? {
+        cleanupStalePublicCopies(activity)
+        val expectedLength = apk.length()
+        val expectedSha = LanProtocol.sha256Hex(apk)
+        if (expectedLength <= 0L || expectedSha.isBlank()) return null
+        val tempName = "$PUBLIC_APK_NAME.${System.currentTimeMillis()}.tmp"
+        return if (Build.VERSION.SDK_INT >= 29) {
+            stageViaMediaStore(activity, apk, tempName, expectedLength, expectedSha)
+        } else {
+            stageViaFile(activity, apk, tempName, expectedLength, expectedSha)
+        }
+    }
+
+    private fun stageViaMediaStore(
+        activity: Activity,
+        apk: File,
+        tempName: String,
+        expectedLength: Long,
+        expectedSha: String,
+    ): Uri? {
+        val resolver = activity.contentResolver
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR"
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, tempName)
+            put(MediaStore.Downloads.MIME_TYPE, APK_MIME)
+            put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val tempUri = resolver.insert(collection, values) ?: return null
+        var committed = false
+        try {
+            val copied = runCatching {
+                resolver.openOutputStream(tempUri)?.use { out -> apk.inputStream().use { it.copyTo(out) } }
+                    ?: throw IOException("公共目录写入失败")
+                true
+            }.getOrDefault(false)
+            if (!copied) return null
+            val verified = runCatching {
+                val pfd = resolver.openFileDescriptor(tempUri, "r") ?: return@runCatching false
+                pfd.use { descriptor ->
+                    descriptor.dup().use { dup ->
+                        verifyCopy({ java.io.FileInputStream(dup.fileDescriptor) }, expectedLength, expectedSha)
+                    }
+                }
+            }.getOrDefault(false)
+            if (!verified) return null
+            // 校验通过后才替换正式副本：先清旧目标，再同目录重命名临时条目（无需二次拷贝）。
             runCatching {
                 resolver.delete(
                     collection,
                     "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
-                    arrayOf(displayName, "$relativePath/"),
+                    arrayOf(PUBLIC_APK_NAME, "$relativePath/"),
                 )
             }
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                put(MediaStore.Downloads.MIME_TYPE, APK_MIME)
-                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-            }
-            val uri = resolver.insert(collection, values) ?: return null
-            val copied = runCatching {
-                resolver.openOutputStream(uri)?.use { out ->
-                    apk.inputStream().use { it.copyTo(out) }
-                } ?: throw IOException("公共目录写入失败")
-                true
+            val renamed = runCatching {
+                resolver.update(
+                    tempUri,
+                    ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, PUBLIC_APK_NAME)
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    },
+                    null,
+                    null,
+                ) == 1
             }.getOrDefault(false)
-            if (!copied) {
-                runCatching { resolver.delete(uri, null, null) }
-                return null
-            }
-            return uri
+            if (!renamed) return null
+            committed = true
+            return tempUri
+        } finally {
+            if (!committed) runCatching { resolver.delete(tempUri, null, null) }
         }
-        // API 24–28：写公共 Download 目录（安装器为 system UID 可直接读公共存储），走 ExternalStorage 文档 URI。
+    }
+
+    /** API 24–28：写公共 Download 目录，临时文件校验通过后同目录 rename 原子替换。 */
+    private fun stageViaFile(
+        activity: Activity,
+        apk: File,
+        tempName: String,
+        expectedLength: Long,
+        expectedSha: String,
+    ): Uri? {
         val dir = publicDownloadDir(activity)
         if (!dir.exists() && !dir.mkdirs()) return null
         // 安装器是独立 UID：确保公共目录可遍历、APK 全局可读（部分 TV sdcard 挂载默认 group 不含安装器）。
         runCatching { dir.setExecutable(true, false); dir.setReadable(true, false) }
-        val target = File(dir, displayName)
-        apk.inputStream().use { input -> target.outputStream().use { output -> input.copyTo(output) } }
-        if (!target.isFile || target.length() != apk.length()) return null
-        runCatching { target.setReadable(true, false) }
-        val docId = "primary:${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/$displayName"
-        val encoded = java.net.URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
-        return Uri.parse("content://com.android.externalstorage.documents/document/$encoded")
+        val temp = File(dir, tempName)
+        val target = File(dir, PUBLIC_APK_NAME)
+        val backup = File(dir, "$PUBLIC_APK_NAME.${System.currentTimeMillis()}.old")
+        var committed = false
+        try {
+            val copied = runCatching {
+                apk.inputStream().use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
+                true
+            }.getOrDefault(false)
+            if (!copied) return null
+            if (!verifyCopy({ temp.inputStream() }, expectedLength, expectedSha)) return null
+            runCatching { temp.setReadable(true, false) }
+            // 旧目标先改名备份，确保新文件 rename 失败时可回滚，不会留下半包。
+            if (target.exists() && !target.renameTo(backup)) return null
+            if (!temp.renameTo(target)) {
+                if (backup.exists()) backup.renameTo(target)
+                return null
+            }
+            runCatching { backup.delete() }
+            committed = true
+            val docId = "primary:${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/$PUBLIC_APK_NAME"
+            val encoded = java.net.URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
+            return Uri.parse("content://com.android.externalstorage.documents/document/$encoded")
+        } finally {
+            if (!committed) {
+                runCatching { temp.delete() }
+                runCatching { backup.delete() }
+            }
+        }
+    }
+
+    /** 流式校验已落盘副本的长度与 SHA-256，防止中途异常留下不完整 APK。 */
+    private fun verifyCopy(open: () -> InputStream?, expectedLength: Long, expectedSha: String): Boolean {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var length = 0L
+        val buf = ByteArray(64 * 1024)
+        return runCatching {
+            val input = open() ?: throw IOException("无法读取已复制的安装包")
+            input.use {
+                while (true) {
+                    val n = it.read(buf)
+                    if (n < 0) break
+                    length += n
+                    digest.update(buf, 0, n)
+                }
+            }
+            length == expectedLength && LanProtocol.hex(digest.digest()).equals(expectedSha, ignoreCase = true)
+        }.getOrDefault(false)
     }
 
     /** 应用是否已获得「安装未知应用」权限（API 26 以下天然具备）。 */

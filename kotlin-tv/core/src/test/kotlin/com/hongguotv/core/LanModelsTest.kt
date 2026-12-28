@@ -271,4 +271,29 @@ class LanModelsTest {
         assertEquals(1, LanModels.SyncMerge.sessions(listOf(row), listOf(row)).size)
         assertEquals(2, LanModels.SyncMerge.sessions(listOf(row), listOf(row.copy(startAt = 3000L))).size)
     }
+
+    @Test fun playbackCarriesDroppedFocusAndVisibleDanmaku() {
+        val focus = LanModels.DroppedDanmaku("焦点没排上", 61_000L, repeat = 18, fromFocus = true)
+        val scroll = LanModels.DroppedDanmaku("滚动没排上", 62_000L, repeat = 6, fromFocus = false)
+        val visible = LanModels.DroppedDanmaku("此刻正常显示", 58_000L, repeat = 9, fromFocus = true)
+        val pb = LanModels.Playback(
+            seriesId = "s1", episodeIndex = 2, positionMs = 60_000L,
+            droppedDanmaku = listOf(focus, scroll),
+            visibleDanmaku = listOf(visible),
+        )
+        val decoded = LanModels.Playback.fromJson(JSONObject(pb.toJson().toString()))
+        assertEquals(listOf(focus, scroll), decoded.droppedDanmaku)
+        assertEquals(listOf(visible), decoded.visibleDanmaku)
+        assertTrue(decoded.droppedDanmaku[0].fromFocus)
+        assertEquals(18, decoded.droppedDanmaku[0].repeat)
+        // 旧端不带 visibleDanmaku 字段时保持兼容默认值。
+        val legacyJson = JSONObject(pb.toJson().toString())
+        legacyJson.remove("visibleDanmaku")
+        legacyJson.optJSONArray("droppedDanmaku")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.remove("focus")
+        }
+        val legacy = LanModels.Playback.fromJson(legacyJson)
+        assertEquals(emptyList<LanModels.DroppedDanmaku>(), legacy.visibleDanmaku)
+        assertFalse(legacy.droppedDanmaku[0].fromFocus)
+    }
 }

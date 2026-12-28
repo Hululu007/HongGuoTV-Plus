@@ -77,6 +77,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.hongguotv.core.DanmakuCandidatePolicy
 import com.hongguotv.core.LanModels
 import com.hongguotv.core.LanProtocol
 import com.hongguotv.nativeapp.BuildConfig
@@ -109,30 +110,79 @@ private sealed interface LanSheet {
 }
 
 /**
- * 电视端官方弹幕排轨失败被丢弃的真实弹幕，作为「一键生成」的首选候选：
- * 按离当前播放位置的远近排序，优先选用刚刚排不进去的那几条；没有则返回空列表，
- * 由调用方回退本地通用候选池。
+ * 电视端上报的真实官方弹幕 → 手机端候选（按距此刻的远近排序，已过去的优先于未来的）。
+ * 只有落在播放点附近窄窗口内的条目才会被选用，避免把 30 秒后才该出现的弹幕提前发出。
+ * 焦点弹幕携带其原始 ×N 于 [LanDanmakuCandidate.focusHeat]，选中时只联动下方热度值。
  */
-private fun droppedDanmakuCandidates(
-    playback: LanModels.Playback?,
+private fun officialCandidates(
+    items: List<LanModels.DroppedDanmaku>,
     exclude: Set<String>,
     nowPos: Long,
+    pastMs: Long,
+    futureMs: Long,
+    sourceOf: (LanModels.DroppedDanmaku) -> LanDanmakuSource,
+    tagOf: (LanModels.DroppedDanmaku) -> String,
 ): List<LanDanmakuCandidate> {
-    val dropped = playback?.droppedDanmaku.orEmpty()
-    if (dropped.isEmpty()) return emptyList()
+    if (items.isEmpty()) return emptyList()
     val out = LinkedHashMap<String, LanDanmakuCandidate>()
-    dropped.sortedBy { kotlin.math.abs(it.offsetMs - nowPos) }.forEach { d ->
-        // 只取当前进度前后 2 分钟内刚被丢弃的弹幕，换集/拖进度后旧弹幕不再推荐。
-        if (kotlin.math.abs(d.offsetMs - nowPos) > 120_000L) return@forEach
+    DanmakuCandidatePolicy.sortByRecency(
+        items.filter { DanmakuCandidatePolicy.inWindow(it.offsetMs, nowPos, pastMs, futureMs) },
+        nowPos,
+    ) { it.offsetMs }.forEach { d ->
         val text = d.text.replace(Regex("\\s+"), " ").trim()
         if (text.length < 2 || text.length > 40) return@forEach
         if (text in exclude || out.containsKey(text)) return@forEach
         if (text.none { it.isLetterOrDigit() || it.code >= 0x2E80 }) return@forEach
-        // 热度统一以卡片下方「热度」值为准，候选自身不携带独立热度。
-        out[text] = LanDanmakuCandidate("官方", text, 1, d.offsetMs)
+        val heat = LanModels.danmakuRepeat(d.repeat)
+        out[text] = LanDanmakuCandidate(
+            tag = tagOf(d),
+            text = text,
+            repeat = heat,
+            offsetMs = d.offsetMs,
+            source = sourceOf(d),
+            focusHeat = if (d.fromFocus) heat else null,
+        )
     }
     return out.values.toList()
 }
+
+/** 此刻轨道/焦点槽位排不下被丢弃的真实官方弹幕。 */
+private fun droppedDanmakuCandidates(
+    playback: LanModels.Playback?,
+    exclude: Set<String>,
+    nowPos: Long,
+): List<LanDanmakuCandidate> = officialCandidates(
+    items = playback?.droppedDanmaku.orEmpty(),
+    exclude = exclude,
+    nowPos = nowPos,
+    pastMs = DanmakuCandidatePolicy.MOBILE_PAST_MS,
+    futureMs = DanmakuCandidatePolicy.MOBILE_FUTURE_MS,
+    sourceOf = { if (it.fromFocus) LanDanmakuSource.DROPPED_FOCUS else LanDanmakuSource.DROPPED_SCROLL },
+    tagOf = { if (it.fromFocus) "焦点·未显示" else "官方·未显示" },
+)
+
+/**
+ * 此刻正常显示的真实官方弹幕（只读快照）：作为通用池的本集真实候选，
+ * 排除仍可能处于顺延入场期（3 秒内）的条目以免与原本要显示的撞车；
+ * 发送走独立互动通道，不影响官方排轨。
+ */
+private fun visibleOfficialCandidates(
+    playback: LanModels.Playback?,
+    exclude: Set<String>,
+    nowPos: Long,
+): List<LanDanmakuCandidate> = officialCandidates(
+    items = playback?.visibleDanmaku.orEmpty().filter { nowPos - it.offsetMs >= 3_000L },
+    exclude = exclude,
+    nowPos = nowPos,
+    pastMs = DanmakuCandidatePolicy.PAST_MS,
+    futureMs = DanmakuCandidatePolicy.FUTURE_MS,
+    sourceOf = { LanDanmakuSource.VISIBLE_OFFICIAL },
+    tagOf = { if (it.fromFocus) "此刻焦点" else "此刻官方" },
+)
+
+/** 按来源分层抽样 3 条，保证「焦点丢弃 / 滚动丢弃 / 此刻真实 / 本地兜底」各有机会露面。 */
+private fun layeredCandidates(groups: List<List<LanDanmakuCandidate>>): List<LanDanmakuCandidate> =
+    DanmakuCandidatePolicy.pickLayered(groups, 3).distinctBy { it.text }
 
 /**
  * 手机端「连接电视」：
@@ -282,56 +332,61 @@ fun MobileLanScreen(
         val pb = playback
         val ep = (pb?.episodeIndex ?: 0) + 1
         val nowPos = pb?.positionMs ?: 0L
-        // 队列里的官方弹幕过了太久（2 分钟前）就跳过，别把早就飘过的弹幕再当新弹幕发；
-        // 刚被电视丢弃的弹幕原本时间点通常就在当前进度附近，不能按「offset < nowPos」直接淘汰。
-        danmakuQueue = danmakuQueue.filterNot { it.offsetMs >= 0L && nowPos - it.offsetMs > 120_000L }
-        // 官方真实弹幕优先：先发队列里/当前候选里的官方弹幕，再考虑通用池；
-        // 避免换一批塞进队列的旧通用候选把官方弹幕堵在队列尾部。
-        val queuedOfficial = danmakuQueue.firstOrNull { it.tag == "官方" }
-        val candidateOfficial = danmakuCandidates.firstOrNull { it.tag == "官方" && it.text !in danmakuSentTexts }
-        val officialPick = queuedOfficial ?: candidateOfficial
-        if (officialPick != null) {
-            danmakuQueue = danmakuQueue.filterNot { it.text == officialPick.text }
-            sendDanmakuNow(officialPick.text)
-        } else {
-            val queued = danmakuQueue.firstOrNull()
-            if (queued != null) {
-                danmakuQueue = danmakuQueue.drop(1)
-                sendDanmakuNow(queued.text)
-            } else {
-                val exclude = (danmakuSentTexts +
-                    danmakuCandidates.map { it.text } +
-                    danmakuQueue.map { it.text }).toSet()
-                // 首选：电视端排轨失败被丢弃的官方弹幕（真实、正在发生）；没有才回退本地通用池。
-                var pool = droppedDanmakuCandidates(pb, exclude, nowPos)
-                if (pool.isEmpty()) {
-                    var fresh = lanDanmakuCandidates(
-                        batch = danmakuBatch,
-                        episode = ep,
-                        exclude = exclude,
-                    )
-                    danmakuBatch++
-                    if (fresh.isEmpty()) {
-                        danmakuSentTexts = emptyList()
-                        fresh = lanDanmakuCandidates(
-                            batch = danmakuBatch,
-                            episode = ep,
-                            exclude = danmakuCandidates.map { it.text }.toSet(),
-                        )
-                        danmakuBatch++
-                    }
-                    pool = fresh
-                }
-                val picked = pool.firstOrNull()
-                if (picked != null) {
-                    val rest = pool.drop(1)
-                    danmakuQueue = (danmakuQueue + rest)
-                        .filter { it.text !in danmakuSentTexts && it.text != picked.text }
-                        .distinctBy { it.text }
-                    danmakuCandidates = rest.take(3)
-                    sendDanmakuNow(picked.text)
-                }
+        // 队列里过期的真实官方候选直接淘汰；换集/大幅拖动后不再当「此刻」发。
+        danmakuQueue = danmakuQueue.filterNot { item ->
+            item.source != LanDanmakuSource.LOCAL && item.offsetMs >= 0L &&
+                !DanmakuCandidatePolicy.inWindow(
+                    item.offsetMs,
+                    nowPos,
+                    DanmakuCandidatePolicy.MOBILE_PAST_MS * 2,
+                    DanmakuCandidatePolicy.MOBILE_FUTURE_MS,
+                )
+        }
+        val exclude = (danmakuSentTexts +
+            danmakuCandidates.map { it.text } +
+            danmakuQueue.map { it.text }).toSet()
+        val dropped = droppedDanmakuCandidates(pb, exclude, nowPos)
+        val visible = visibleOfficialCandidates(pb, exclude, nowPos)
+        // 优先级：此刻刚丢弃（焦点 → 滚动）> 队列里真实官方 > 此刻正常显示的真实官方 >
+        // 其余队列/候选 > 本地兜底池；绝不让旧通用候选把此刻真实弹幕堵在后面。
+        val ordered = buildList {
+            addAll(dropped.filter { it.source == LanDanmakuSource.DROPPED_FOCUS })
+            addAll(dropped.filter { it.source == LanDanmakuSource.DROPPED_SCROLL })
+            addAll(danmakuQueue.filter { it.source == LanDanmakuSource.DROPPED_FOCUS ||
+                it.source == LanDanmakuSource.DROPPED_SCROLL })
+            addAll(visible)
+            addAll(danmakuQueue.filter { it.source == LanDanmakuSource.VISIBLE_OFFICIAL })
+            addAll(danmakuQueue.filter { it.source == LanDanmakuSource.LOCAL })
+            addAll(danmakuCandidates.filter { it.text !in danmakuSentTexts })
+        }.distinctBy { it.text }.filter { it.text !in danmakuSentTexts }
+
+        var picked = ordered.firstOrNull()
+        if (picked == null) {
+            // 本地兜底池用尽：重置已发记录再抽新一批。
+            danmakuSentTexts = emptyList()
+            val fresh = lanDanmakuCandidates(danmakuBatch, ep, exclude)
+            danmakuBatch++
+            picked = fresh.firstOrNull()
+            if (picked != null) {
+                danmakuQueue = fresh.drop(1).take(16)
+                danmakuCandidates = fresh.drop(1).take(3)
             }
+        } else {
+            val rest = ordered.drop(1)
+            danmakuQueue = rest.filter { it.text != picked.text }.take(16)
+            danmakuCandidates = layeredCandidates(
+                listOf(
+                    rest.filter { it.source == LanDanmakuSource.DROPPED_FOCUS },
+                    rest.filter { it.source == LanDanmakuSource.DROPPED_SCROLL },
+                    rest.filter { it.source == LanDanmakuSource.VISIBLE_OFFICIAL },
+                    rest.filter { it.source == LanDanmakuSource.LOCAL },
+                ),
+            )
+        }
+        if (picked != null) {
+            // 焦点弹幕原先的 ×N 只联动下方热度值，候选自身不单独携带独立热度。
+            if (picked.focusHeat != null) danmakuRepeat = picked.focusHeat
+            sendDanmakuNow(picked.text)
         }
     }
 
@@ -339,39 +394,57 @@ fun MobileLanScreen(
         val pb = playback
         val ep = (pb?.episodeIndex ?: 0) + 1
         val nowPos = pb?.positionMs ?: 0L
-        val discarded = danmakuCandidates.filter {
-            it.text !in danmakuSentTexts && (it.offsetMs < 0L || nowPos - it.offsetMs <= 120_000L)
-        }
-        val exclude = (danmakuSentTexts +
-            discarded.map { it.text } +
-            danmakuQueue.map { it.text } +
-            danmakuCandidates.map { it.text }).toSet()
-        // 优先展示电视端刚丢弃的官方弹幕；不足 3 条时用本地通用池补齐，没有丢弃弹幕则全是通用池。
-        var pool = droppedDanmakuCandidates(pb, exclude, nowPos)
-        if (pool.size < 3) {
-            var fresh = lanDanmakuCandidates(danmakuBatch, ep, exclude)
+        fun stillFresh(item: LanDanmakuCandidate): Boolean =
+            item.text !in danmakuSentTexts &&
+                (item.source == LanDanmakuSource.LOCAL ||
+                    (item.offsetMs >= 0L &&
+                        DanmakuCandidatePolicy.inWindow(
+                            item.offsetMs,
+                            nowPos,
+                            DanmakuCandidatePolicy.MOBILE_PAST_MS,
+                            DanmakuCandidatePolicy.MOBILE_FUTURE_MS,
+                        )))
+        val retained = (danmakuCandidates + danmakuQueue)
+            .filter(::stillFresh).distinctBy { it.text }
+        val exclude = (danmakuSentTexts + retained.map { it.text }).toSet()
+        val dropped = droppedDanmakuCandidates(pb, exclude, nowPos)
+        val visible = visibleOfficialCandidates(pb, exclude, nowPos)
+        var local = lanDanmakuCandidates(
+            batch = danmakuBatch,
+            episode = ep,
+            exclude = exclude + dropped.map { it.text } + visible.map { it.text },
+        )
+        danmakuBatch++
+        if (local.isEmpty()) {
+            danmakuSentTexts = emptyList()
+            local = lanDanmakuCandidates(
+                batch = danmakuBatch,
+                episode = ep,
+                exclude = retained.map { it.text }.toSet(),
+            )
             danmakuBatch++
-            if (fresh.isEmpty()) {
-                danmakuSentTexts = emptyList()
-                fresh = lanDanmakuCandidates(
-                    batch = danmakuBatch,
-                    episode = ep,
-                    exclude = (discarded.map { it.text } + danmakuCandidates.map { it.text }).toSet(),
-                )
-                danmakuBatch++
-            }
-            pool = (pool + fresh).distinctBy { it.text }.take(3)
-        } else {
-            pool = pool.take(3)
         }
-        danmakuQueue = (danmakuQueue + discarded).distinctBy { it.text }
-        danmakuCandidates = pool.take(3)
+        val layered = layeredCandidates(
+            listOf(
+                dropped.filter { it.source == LanDanmakuSource.DROPPED_FOCUS } +
+                    retained.filter { it.source == LanDanmakuSource.DROPPED_FOCUS },
+                dropped.filter { it.source == LanDanmakuSource.DROPPED_SCROLL } +
+                    retained.filter { it.source == LanDanmakuSource.DROPPED_SCROLL },
+                visible + retained.filter { it.source == LanDanmakuSource.VISIBLE_OFFICIAL },
+                local + retained.filter { it.source == LanDanmakuSource.LOCAL },
+            ),
+        )
+        val shown = layered.map { it.text }.toSet()
+        danmakuQueue = retained.filterNot { it.text in shown }.take(16)
+        danmakuCandidates = layered
         danmakuSelected = -1
     }
 
-    // 电视端刚丢弃了新的官方弹幕时，若候选为空就自动把最近几条放到候选区，
-    // 用户不用等点「一键生成」也能直接点一条真实弹幕立即上屏。
+    // 电视端出现新的「此刻丢弃」或「此刻正常显示」真实弹幕时，若候选为空就自动填入候选区。
     val droppedDanmakuKey = playback?.droppedDanmaku
+        ?.joinToString("|") { "${it.offsetMs}:${it.text}:${it.fromFocus}" }
+        .orEmpty()
+    val visibleDanmakuKey = playback?.visibleDanmaku
         ?.joinToString("|") { "${it.offsetMs}:${it.text}" }
         .orEmpty()
     LaunchedEffect(
@@ -379,12 +452,25 @@ fun MobileLanScreen(
         playback?.seriesId,
         playback?.episodeIndex,
         droppedDanmakuKey,
+        visibleDanmakuKey,
         danmakuCandidates.isEmpty(),
     ) {
         val pb = playback ?: return@LaunchedEffect
         if (connectedId == null || danmakuCandidates.isNotEmpty()) return@LaunchedEffect
         val exclude = (danmakuSentTexts + danmakuQueue.map { it.text }).toSet()
-        val pool = droppedDanmakuCandidates(pb, exclude, pb.positionMs).take(3)
+        val dropped = droppedDanmakuCandidates(pb, exclude, pb.positionMs)
+        val visible = visibleOfficialCandidates(
+            pb,
+            exclude + dropped.map { it.text },
+            pb.positionMs,
+        )
+        val pool = layeredCandidates(
+            listOf(
+                dropped.filter { it.source == LanDanmakuSource.DROPPED_FOCUS },
+                dropped.filter { it.source == LanDanmakuSource.DROPPED_SCROLL },
+                visible,
+            ),
+        )
         if (pool.isNotEmpty()) danmakuCandidates = pool
     }
 
@@ -653,8 +739,9 @@ fun MobileLanScreen(
                             onPick = { index ->
                                 val item = danmakuCandidates.getOrNull(index)
                                 if (item != null) {
-                                    // 点击展示的候选直接上屏，不再先填进下方输入框；
-                                    // 热度统一用卡片下方当前值，不用候选自带值。
+                                    // 焦点弹幕原先的 ×N 只联动下方热度值；发送统一用下方热度。
+                                    if (item.focusHeat != null) danmakuRepeat = item.focusHeat
+                                    // 点击展示的候选直接上屏，不再先填进下方输入框。
                                     sendDanmakuNow(item.text)
                                 }
                             },

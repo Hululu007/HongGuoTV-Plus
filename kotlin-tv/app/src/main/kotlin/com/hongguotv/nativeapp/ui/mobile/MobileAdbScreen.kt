@@ -46,6 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,7 +73,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hongguotv.core.LanProtocol
 import com.hongguotv.nativeapp.AdbConsole
 import com.hongguotv.nativeapp.AdbLink
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -87,6 +90,11 @@ fun MobileAdbScreen(onBack: () -> Unit, initialRemote: Boolean = false) {
     val context = LocalContext.current
     val status by AdbLink.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    // 显式持有扫描任务：离开页面立即取消，避免后台继续占用网络与 CPU。
+    val scanJob = remember { java.util.concurrent.atomic.AtomicReference<Job?>(null) }
+    DisposableEffect(Unit) {
+        onDispose { scanJob.getAndSet(null)?.cancel() }
+    }
     val remembered = remember(context) { AdbLink.lastTarget(context) }
     val connectState = remember {
         AdbConnectState(
@@ -203,25 +211,32 @@ fun MobileAdbScreen(onBack: () -> Unit, initialRemote: Boolean = false) {
 
     fun startScan() {
         if (connectState.scanning) return
+        scanJob.getAndSet(null)?.cancel()
         connectState.scanning = true
         connectState.scanRuns += 1
         connectState.scannedHosts = emptyList()
         connectState.scanSummary = ""
-        scope.launch {
-            val found = AdbLink.scanHosts(context)
-            connectState.scannedHosts = found
-            connectState.scanSummary = AdbLink.lastScanSummary
-            connectState.scanning = false
-            when {
-                found.size == 1 -> {
-                    connectState.host = found.first()
-                    connectState.port = "5555"
-                    connectState.localError = ""
-                    adbToast(context, "已发现 ${found.first()}，已自动填入")
+        scanJob.set(scope.launch {
+            try {
+                val found = AdbLink.scanHosts(context)
+                if (!isActive) return@launch
+                connectState.scannedHosts = found
+                connectState.scanSummary = AdbLink.lastScanSummary
+                connectState.scanning = false
+                when {
+                    found.size == 1 -> {
+                        connectState.host = found.first()
+                        connectState.port = "5555"
+                        connectState.localError = ""
+                        adbToast(context, "已发现 ${found.first()}，已自动填入")
+                    }
+                    found.isNotEmpty() -> adbToast(context, "扫描完成 · 发现 ${found.size} 台可连接设备")
                 }
-                found.isNotEmpty() -> adbToast(context, "扫描完成 · 发现 ${found.size} 台可连接设备")
+            } finally {
+                scanJob.set(null)
+                if (!isActive) connectState.scanning = false
             }
-        }
+        })
     }
 
     fun pickHost(ip: String) {

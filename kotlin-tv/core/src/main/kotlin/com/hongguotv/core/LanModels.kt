@@ -11,6 +11,33 @@ import kotlin.math.roundToInt
  * 覆盖：播放状态上报、视频流转、播控指令、跨端弹幕、资料同步、离线片源互传。
  * 所有字符串字段经 [LanProtocol.safeText] 截断，JSON 解析容错，任何异常报文都不应影响播放。
  */
+/** PLAY_STATE 心跳中官方弹幕候选列表的编码（上限由调用方控制）。 */
+private fun encodeDanmakuCandidates(items: List<LanModels.DroppedDanmaku>): JSONArray = JSONArray().also { arr ->
+    items.forEach { d ->
+        arr.put(JSONObject()
+            .put("text", LanProtocol.safeText(d.text, 80))
+            .put("offsetMs", d.offsetMs.coerceAtLeast(0L))
+            .put("repeat", LanModels.danmakuRepeat(d.repeat))
+            .put("focus", d.fromFocus))
+    }
+}
+
+/** PLAY_STATE 心跳中官方弹幕候选列表的容错解码。 */
+private fun decodeDanmakuCandidates(json: JSONObject, key: String, limit: Int): List<LanModels.DroppedDanmaku> =
+    json.optJSONArray(key)?.let { arr ->
+        (0 until minOf(arr.length(), limit * 2)).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val text = LanProtocol.safeText(o.optString("text"), 80).trim()
+            if (text.isEmpty()) return@mapNotNull null
+            LanModels.DroppedDanmaku(
+                text = text,
+                offsetMs = o.optLong("offsetMs").coerceAtLeast(0L),
+                repeat = LanModels.danmakuRepeat(o.optInt("repeat", 1)),
+                fromFocus = o.optBoolean("focus", false),
+            )
+        }.take(limit)
+    }.orEmpty()
+
 object LanModels {
     /** 弹幕落点区域归一化：0 全屏随机、1 上部、2 中部、3 下部（区域内随机选行）。 */
     fun danmakuPosition(value: Int) = value.coerceIn(0, 3)
@@ -37,13 +64,15 @@ object LanModels {
         fun action(value: Int) = if (value == ACTION_EXIT) ACTION_EXIT else ACTION_PAUSE
     }
 
-    /** 电视端官方弹幕排轨失败被丢弃的一条：供手机端「一键生成」优先选用。 */
+    /** 电视端官方弹幕的一条候选：既可能是此刻排不下被丢弃的，也可能是此刻正常显示的真实弹幕。 */
     data class DroppedDanmaku(
         val text: String,
         /** 该条弹幕在片中的原始时间点（毫秒）。 */
         val offsetMs: Long,
-        /** 建议的热度倍数（1..999）。 */
+        /** 建议的热度倍数（1..999）；焦点弹幕携带其原始 ×N，供手机端联动下方热度值。 */
         val repeat: Int = 1,
+        /** true=来自焦点弹幕（因焦点槽位满/迟到未显示），false=来自滚动轨道排不下或此刻正常显示。 */
+        val fromFocus: Boolean = false,
     )
 
     /** 一端当前播放状态；供手机副屏与回家续播使用。 */
@@ -78,8 +107,10 @@ object LanModels {
         val sleepEpisodesLeft: Int = 0,
         /** 到点动作：0 暂停播放、1 退出应用（息屏待机）。 */
         val sleepAction: Int = Sleep.ACTION_PAUSE,
-        /** 电视端近期因轨道排不下被丢弃的官方弹幕；手机端「一键生成」优先从这里选取。 */
+        /** 电视端此刻因轨道/焦点槽位排不下被丢弃的官方弹幕；手机端「一键生成」优先从这里选取。 */
         val droppedDanmaku: List<DroppedDanmaku> = emptyList(),
+        /** 电视端此刻正常显示的真实官方弹幕（只读快照，不改动原显示）；作为通用池的本集真实候选。 */
+        val visibleDanmaku: List<DroppedDanmaku> = emptyList(),
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("seriesId", seriesId).put("title", title).put("cover", cover)
@@ -98,14 +129,8 @@ object LanModels {
             .put("sleepRemainingMs", sleepRemainingMs)
             .put("sleepEpisodesLeft", sleepEpisodesLeft)
             .put("sleepAction", sleepAction)
-            .put("droppedDanmaku", JSONArray().also { arr ->
-                droppedDanmaku.take(LanModels.DROPPED_DANMAKU_MAX).forEach { d ->
-                    arr.put(JSONObject()
-                        .put("text", LanProtocol.safeText(d.text, 80))
-                        .put("offsetMs", d.offsetMs.coerceAtLeast(0L))
-                        .put("repeat", LanModels.danmakuRepeat(d.repeat)))
-                }
-            })
+            .put("droppedDanmaku", encodeDanmakuCandidates(droppedDanmaku.take(LanModels.DROPPED_DANMAKU_MAX)))
+            .put("visibleDanmaku", encodeDanmakuCandidates(visibleDanmaku.take(LanModels.VISIBLE_DANMAKU_MAX)))
 
         companion object {
             fun fromJson(json: JSONObject): Playback = Playback(
@@ -134,24 +159,16 @@ object LanModels {
                 sleepRemainingMs = json.optLong("sleepRemainingMs", 0L).coerceAtLeast(0L),
                 sleepEpisodesLeft = json.optInt("sleepEpisodesLeft", 0).coerceIn(0, 999),
                 sleepAction = Sleep.action(json.optInt("sleepAction", Sleep.ACTION_PAUSE)),
-                droppedDanmaku = json.optJSONArray("droppedDanmaku")?.let { arr ->
-                    (0 until minOf(arr.length(), LanModels.DROPPED_DANMAKU_MAX * 2)).mapNotNull { i ->
-                        val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                        val text = LanProtocol.safeText(o.optString("text"), 80).trim()
-                        if (text.isEmpty()) return@mapNotNull null
-                        LanModels.DroppedDanmaku(
-                            text = text,
-                            offsetMs = o.optLong("offsetMs").coerceAtLeast(0L),
-                            repeat = LanModels.danmakuRepeat(o.optInt("repeat", 1)),
-                        )
-                    }.take(LanModels.DROPPED_DANMAKU_MAX)
-                }.orEmpty(),
+                droppedDanmaku = decodeDanmakuCandidates(json, "droppedDanmaku", DROPPED_DANMAKU_MAX),
+                visibleDanmaku = decodeDanmakuCandidates(json, "visibleDanmaku", VISIBLE_DANMAKU_MAX),
             )
         }
     }
 
     /** 单条 PLAY_STATE 报文最多携带的丢弃弹幕条数，避免老电视心跳包过大。 */
     const val DROPPED_DANMAKU_MAX = 24
+    /** 单条 PLAY_STATE 报文最多携带的此刻正常显示弹幕条数（只读快照）。 */
+    const val VISIBLE_DANMAKU_MAX = 16
 
     /**
      * 远端播放态心跳看门狗（纯逻辑，供手机端周期 tick 使用）。

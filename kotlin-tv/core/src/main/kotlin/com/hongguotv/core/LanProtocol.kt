@@ -78,6 +78,8 @@ object LanProtocol {
         HANDOFF("handoff"), HANDOFF_ACK("handoff_ack"),
         DANMAKU("danmaku"),
         SYNC_DATA("sync_data"),
+        /** 本轮分片同步中止：携带 syncId，让对端立刻丢弃该事务已收到的半包，避免重试时新旧分片混装。 */
+        SYNC_ABORT("sync_abort"),
         /** 手动点同步时顺带请求对端回发一份资料，让「点一次」就是真双向。 */
         SYNC_REQUEST("sync_request"),
         FILE_OFFER("file_offer"), FILE_ACCEPT("file_accept"), FILE_REJECT("file_reject"),

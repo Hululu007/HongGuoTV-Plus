@@ -62,4 +62,10 @@ interface DanmakuRenderer {
      * 供局域网心跳上报手机端「互动弹幕一键生成」优先选用电视端真实没排进去的弹幕。
      */
     fun recentDroppedDanmaku(): List<com.hongguotv.core.LanModels.DroppedDanmaku> = emptyList()
+
+    /**
+     * 此刻正常显示的真实官方弹幕只读快照（文本、原始时间点、热度、是否焦点），
+     * 供手机端「一键生成」作为本集真实候选；读取不得影响官方弹幕排轨与显示。
+     */
+    fun recentVisibleDanmaku(): List<com.hongguotv.core.LanModels.DroppedDanmaku> = emptyList()
 }
