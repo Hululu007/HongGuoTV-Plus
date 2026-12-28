@@ -15,6 +15,10 @@ import java.util.concurrent.atomic.AtomicLong
  * 事务先后顺序只依赖发送端单调序号，不依赖任何一端的系统时钟：
  * 即使发送端时钟大幅回拨，或接收端时钟异常，新事务也不会被误判成旧事务而拒绝。
  * 帧内的 `ts` 仅保留给旧端兼容与诊断，不参与新旧判定。
+ *
+ * 接收端历史状态有明确生命周期上限：设备条目、单设备已知 epoch 与被中止 syncId 均按
+ * 容量上限淘汰，空闲设备按 [PEER_TX_IDLE_TTL_MS] 回收；全量 abort 会清理对应设备的 epoch 历史。
+ * 淘汰只用「空闲时长 + 容量」，不把系统时钟用于新旧事务判定。
  */
 object LanSyncSender {
     /** 与接收端一致的分片总数上限。 */
@@ -94,6 +98,15 @@ object LanSyncAssembler {
     const val MAX_INCOMING_SYNC_TOTAL_BYTES = 16 * 1024 * 1024
     const val MAX_SYNC_ID_LENGTH = 64
 
+    /** 同时保留事务历史的设备数量上限；新设备加入时按最近活跃淘汰最旧设备。 */
+    const val MAX_PEER_TX_HISTORY = 64
+    /** 单台设备保留的已知发送进程 Epoch 上限；新 Epoch 到来时按出现顺序淘汰最旧 Epoch。 */
+    const val MAX_KNOWN_EPOCHS_PER_PEER = 16
+    /** 设备历史空闲回收时长（毫秒）：超过该时长没有任何事务帧的设备历史与在途任务一并回收。 */
+    const val PEER_TX_IDLE_TTL_MS = 10 * 60 * 1000L
+    /** 已中止事务 ID 的有界记录上限，用于在历史淘汰后仍阻止被中止事务的迟到分片复活。 */
+    const val MAX_ABORTED_SYNC_IDS = 128
+
     sealed class Result {
         object Dropped : Result()
         object Progress : Result()
@@ -108,14 +121,57 @@ object LanSyncAssembler {
     )
 
     /** 每台设备的当前 epoch、已知历史 epoch 集合与各 epoch 已见最大单调序号。 */
-    private class PeerTxHistory(var currentEpoch: String) {
-        val knownEpochs = HashSet<String>()
+    private class PeerTxHistory(var currentEpoch: String, var lastActiveAt: Long) {
+        /** 按出现顺序排列，currentEpoch 始终受保护，容量受 [MAX_KNOWN_EPOCHS_PER_PEER] 约束。 */
+        val knownEpochs = LinkedHashMap<String, Boolean>()
         val seqs = HashMap<String, Long>()
     }
 
     private val tasks = HashMap<String, IncomingSync>()
-    /** 每台发送设备的事务 epoch / 单调序号记录，完全不依赖系统时间。 */
-    private val peerTx = HashMap<String, PeerTxHistory>()
+    /** 每台发送设备的事务 epoch / 单调序号记录，accessOrder 便于按最近活跃淘汰；不依赖系统时间判新旧。 */
+    private val peerTx = LinkedHashMap<String, PeerTxHistory>(16, 0.75f, true)
+    /** 已中止事务的 "peerId|syncId" 有界集合，阻止迟到分片在被中止后复活。 */
+    private val abortedSyncIds = LinkedHashSet<String>()
+
+    private fun rememberAborted(peerId: String, syncId: String) {
+        if (syncId.isBlank()) return
+        val key = "$peerId|${syncId.take(MAX_SYNC_ID_LENGTH)}"
+        abortedSyncIds.remove(key)
+        abortedSyncIds.add(key)
+        while (abortedSyncIds.size > MAX_ABORTED_SYNC_IDS) {
+            val it = abortedSyncIds.iterator()
+            it.next()
+            it.remove()
+        }
+    }
+
+    private fun removePeerTasks(peerId: String, recordAborted: Boolean = false) {
+        val prefix = "$peerId|"
+        val stale = tasks.keys.filter { it.startsWith(prefix) }
+        for (key in stale) {
+            if (recordAborted) rememberAborted(peerId, key.substringAfter(prefix))
+            tasks.remove(key)
+        }
+    }
+
+    private fun trimKnownEpochs(history: PeerTxHistory) {
+        while (history.knownEpochs.size > MAX_KNOWN_EPOCHS_PER_PEER) {
+            val victim = history.knownEpochs.keys.firstOrNull { it != history.currentEpoch } ?: break
+            history.knownEpochs.remove(victim)
+            history.seqs.remove(victim)
+        }
+    }
+
+    /** 清理空闲超时的设备历史；使用单调 maxOf 记录活跃时间，避免时钟回拨导致历史永不回收。 */
+    private fun evictIdleHistories(now: Long) {
+        val idle = peerTx.entries
+            .filter { now - it.value.lastActiveAt > PEER_TX_IDLE_TTL_MS }
+            .map { it.key }
+        for (peerId in idle) {
+            peerTx.remove(peerId)
+            removePeerTasks(peerId)
+        }
+    }
 
     /**
      * 收一片并维护事务状态：
@@ -140,33 +196,44 @@ object LanSyncAssembler {
         val size = chunk.toString().toByteArray(Charsets.UTF_8).size
         if (size > LanProtocol.MAX_JSON_BYTES) return Result.Dropped
         tasks.entries.removeAll { now - it.value.updatedAt > SYNC_ASSEMBLY_TTL_MS }
+        evictIdleHistories(now)
 
         val key = "$peerId|$id"
         val peerPrefix = "$peerId|"
+        if (key in abortedSyncIds) return Result.Dropped
         val existing = tasks[key]
         if (txEpoch.isNotBlank() && txSeq >= 0L) {
             val history = peerTx[peerId]
             when {
                 history == null -> {
+                    // 设备历史达到容量上限时按最近活跃淘汰最旧设备，防止新设备持续连接导致无界增长。
+                    while (peerTx.size >= MAX_PEER_TX_HISTORY) {
+                        val oldest = peerTx.entries.iterator().next().key
+                        peerTx.remove(oldest)
+                        removePeerTasks(oldest)
+                    }
                     // 首次收到该设备的事务：清理旧端无序号残留，建立单调基线。
-                    tasks.keys.filter { it.startsWith(peerPrefix) }.forEach { tasks.remove(it) }
-                    peerTx[peerId] = PeerTxHistory(txEpoch).also {
-                        it.knownEpochs += txEpoch
+                    removePeerTasks(peerId)
+                    peerTx[peerId] = PeerTxHistory(txEpoch, now).also {
+                        it.knownEpochs[txEpoch] = true
                         it.seqs[txEpoch] = txSeq
                     }
                 }
                 history.currentEpoch != txEpoch -> {
+                    history.lastActiveAt = maxOf(history.lastActiveAt, now)
                     if (txEpoch in history.knownEpochs) {
                         // 已知旧发送实例的迟到分片：绝不误当成新实例而覆盖当前事务。
                         return Result.Dropped
                     }
-                    // 真正的新发送实例（对端重启 epoch 变化）：清该设备旧在途事务。
-                    tasks.keys.filter { it.startsWith(peerPrefix) }.forEach { tasks.remove(it) }
-                    history.knownEpochs += txEpoch
+                    // 真正的新发送实例（对端重启 epoch 变化）：清该设备旧在途事务，并收紧 epoch 历史。
+                    removePeerTasks(peerId)
+                    history.knownEpochs[txEpoch] = true
                     history.seqs[txEpoch] = txSeq
                     history.currentEpoch = txEpoch
+                    trimKnownEpochs(history)
                 }
                 else -> {
+                    history.lastActiveAt = maxOf(history.lastActiveAt, now)
                     val lastSeq = history.seqs[txEpoch] ?: -1L
                     val olderOrSameTx = txSeq <= lastSeq
                     if (olderOrSameTx && existing == null) {
@@ -214,26 +281,43 @@ object LanSyncAssembler {
         return Result.Complete(merged)
     }
 
-    /** 中止事务：收到 SYNC_ABORT 或连接重建时丢弃已缓存分片；[syncId] 为空则清该 peer 全部事务。 */
+    /**
+     * 中止事务：收到 SYNC_ABORT 或连接重建时丢弃已缓存分片，并记录被中止的 syncId 防迟到复活。
+     * [syncId] 为空表示整条连接重置：清该 peer 全部事务与其 Epoch 历史，下一帧重新建立基线。
+     */
     @Synchronized
     fun abort(peerId: String, syncId: String) {
         val id = syncId.take(MAX_SYNC_ID_LENGTH)
         if (id.isBlank()) {
-            val prefix = "$peerId|"
-            tasks.keys.removeAll { it.startsWith(prefix) }
+            removePeerTasks(peerId, recordAborted = true)
+            peerTx.remove(peerId)
         } else {
             tasks.remove("$peerId|$id")
+            rememberAborted(peerId, id)
         }
     }
 
-    /** 断连/停通道时清空全部在途事务与各设备的序号记录（对端重启通道后重新同步基线）。 */
+    /** 断连/停通道时清空全部在途事务、设备历史与中止记录（对端重启通道后重新同步基线）。 */
     @Synchronized
     fun clear() {
         tasks.clear()
         peerTx.clear()
+        abortedSyncIds.clear()
     }
 
     /** 当前在途事务数（诊断/单测用）。 */
     @Synchronized
     fun pendingCount(): Int = tasks.size
+
+    /** 当前保留事务历史的设备数（诊断/单测用）。 */
+    @Synchronized
+    fun peerHistoryCount(): Int = peerTx.size
+
+    /** 指定设备当前保留的已知 Epoch 数（诊断/单测用）。 */
+    @Synchronized
+    fun knownEpochCount(peerId: String): Int = peerTx[peerId]?.knownEpochs?.size ?: 0
+
+    /** 当前有界的中止事务记录数（诊断/单测用）。 */
+    @Synchronized
+    fun abortedSyncCount(): Int = abortedSyncIds.size
 }

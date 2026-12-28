@@ -218,4 +218,106 @@ class LanSyncTransactionTest {
         LanSyncAssembler.clear()
         assertEquals(0, LanSyncAssembler.pendingCount())
     }
+
+    @Test fun peerHistoryIsBoundedWhenManyDevicesConnect() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        val total = LanSyncAssembler.MAX_PEER_TX_HISTORY + 12
+        repeat(total) { i ->
+            LanSyncAssembler.accept(
+                "device-$i", "tx-$i", 2, 0, chunk,
+                now = 1_000L + i, txEpoch = "epoch-$i", txSeq = 1L,
+            )
+        }
+        assertEquals(
+            "新设备持续连接不得让设备历史无界增长",
+            LanSyncAssembler.MAX_PEER_TX_HISTORY,
+            LanSyncAssembler.peerHistoryCount(),
+        )
+        // 最近活跃设备仍可继续同步，不因淘汰而失效。
+        val latest = LanSyncAssembler.accept(
+            "device-${total - 1}", "tx-${total - 1}", 2, 1, chunk,
+            now = 1_000L + total, txEpoch = "epoch-${total - 1}", txSeq = 2L,
+        )
+        assertTrue(latest is LanSyncAssembler.Result.Complete)
+        // 已被淘汰的最旧设备重新出现时建立新基线，不会污染当前设备。
+        val revived = LanSyncAssembler.accept(
+            "device-0", "tx-revived", 2, 0, chunk,
+            now = 2_000L, txEpoch = "epoch-new", txSeq = 1L,
+        )
+        assertTrue(revived is LanSyncAssembler.Result.Progress)
+        assertTrue(LanSyncAssembler.peerHistoryCount() <= LanSyncAssembler.MAX_PEER_TX_HISTORY)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun knownEpochsAreBoundedAcrossAppRestarts() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        val epochs = LanSyncAssembler.MAX_KNOWN_EPOCHS_PER_PEER + 10
+        repeat(epochs) { i ->
+            val res = LanSyncAssembler.accept(
+                "tv-restart", "tx-$i", 2, 0, chunk,
+                now = 1_000L + i * 10, txEpoch = "boot-$i", txSeq = 1L,
+            )
+            assertTrue(res is LanSyncAssembler.Result.Progress)
+        }
+        assertEquals(
+            "同一设备反复重启不得让 knownEpochs 无界增长",
+            LanSyncAssembler.MAX_KNOWN_EPOCHS_PER_PEER,
+            LanSyncAssembler.knownEpochCount("tv-restart"),
+        )
+        // 当前 epoch 必须始终保留，其后续分片可正常组装完成。
+        val current = LanSyncAssembler.accept(
+            "tv-restart", "tx-${epochs - 1}", 2, 1, chunk,
+            now = 1_000L + epochs * 10, txEpoch = "boot-${epochs - 1}", txSeq = 1L,
+        )
+        assertTrue(current is LanSyncAssembler.Result.Complete)
+        // 已淘汰的极旧 epoch 迟到分片不再被当作「已知旧实例」永久占据历史。
+        val evictedOld = LanSyncAssembler.accept(
+            "tv-restart", "tx-old-arrival", 2, 0, chunk,
+            now = 1_000L + epochs * 10 + 1, txEpoch = "boot-0", txSeq = 1L,
+        )
+        assertTrue(evictedOld is LanSyncAssembler.Result.Progress)
+        assertTrue(LanSyncAssembler.knownEpochCount("tv-restart") <= LanSyncAssembler.MAX_KNOWN_EPOCHS_PER_PEER)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun idlePeerHistoryExpiresAfterTtl() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        LanSyncAssembler.accept("tv-idle", "tx-1", 2, 0, chunk, 1_000L, txEpoch = "e1", txSeq = 1L)
+        assertEquals(1, LanSyncAssembler.peerHistoryCount())
+        val later = 1_000L + LanSyncAssembler.PEER_TX_IDLE_TTL_MS + 1L
+        LanSyncAssembler.accept("tv-active", "tx-2", 2, 0, chunk, later, txEpoch = "e2", txSeq = 1L)
+        assertEquals("空闲设备的历史应被回收", 1, LanSyncAssembler.peerHistoryCount())
+        assertEquals(0, LanSyncAssembler.knownEpochCount("tv-idle"))
+        assertEquals(1, LanSyncAssembler.knownEpochCount("tv-active"))
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun fullAbortClearsEpochHistoryAndBlocksLateChunks() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        LanSyncAssembler.accept("tv-1", "tx-abort-all", 2, 0, chunk, 1_000L, txEpoch = "e1", txSeq = 1L)
+        assertEquals(1, LanSyncAssembler.knownEpochCount("tv-1"))
+        LanSyncAssembler.abort("tv-1", "")
+        assertEquals(0, LanSyncAssembler.pendingCount())
+        assertEquals("全量中止应清理该设备的 Epoch 历史", 0, LanSyncAssembler.knownEpochCount("tv-1"))
+        assertEquals(0, LanSyncAssembler.peerHistoryCount())
+        val late = LanSyncAssembler.accept("tv-1", "tx-abort-all", 2, 1, chunk, 1_100L, txEpoch = "e1", txSeq = 1L)
+        assertTrue("已中止事务的迟到分片不得复活", late is LanSyncAssembler.Result.Dropped)
+        val fresh = LanSyncAssembler.accept("tv-1", "tx-after", 2, 0, chunk, 1_200L, txEpoch = "e2", txSeq = 1L)
+        assertTrue(fresh is LanSyncAssembler.Result.Progress)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun abortedSyncIdRegistryIsBounded() {
+        LanSyncAssembler.clear()
+        val count = LanSyncAssembler.MAX_ABORTED_SYNC_IDS + 20
+        repeat(count) { i -> LanSyncAssembler.abort("tv-1", "abort-$i") }
+        assertTrue("中止记录必须留有上限", LanSyncAssembler.abortedSyncCount() <= LanSyncAssembler.MAX_ABORTED_SYNC_IDS)
+        assertEquals(LanSyncAssembler.MAX_ABORTED_SYNC_IDS, LanSyncAssembler.abortedSyncCount())
+        LanSyncAssembler.clear()
+        assertEquals(0, LanSyncAssembler.abortedSyncCount())
+    }
 }
