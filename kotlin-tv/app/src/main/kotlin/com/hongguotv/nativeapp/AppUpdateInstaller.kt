@@ -373,6 +373,9 @@ internal object AppUpdateInstaller {
         val target = File(dir, PUBLIC_APK_NAME)
         val backup = File(dir, "$PUBLIC_APK_NAME.${System.currentTimeMillis()}.old")
         var committed = false
+        // true 表示存在尚未确认恢复的旧备份：任何失败路径都不得把它删掉，
+        // 否则新文件 rename 失败且回滚也失败时，公共目录原本可用的备用 APK 会一并丢失。
+        var backupPreserved = false
         try {
             val copied = runCatching {
                 apk.inputStream().use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
@@ -382,12 +385,18 @@ internal object AppUpdateInstaller {
             if (!verifyCopy({ temp.inputStream() }, expectedLength, expectedSha)) return null
             runCatching { temp.setReadable(true, false) }
             // 旧目标先改名备份，确保新文件 rename 失败时可回滚，不会留下半包。
-            if (target.exists() && !target.renameTo(backup)) return null
+            if (target.exists()) {
+                if (!target.renameTo(backup)) return null
+                backupPreserved = true
+            }
             if (!temp.renameTo(target)) {
-                if (backup.exists()) backup.renameTo(target)
+                // 仅在确认旧备份已成功恢复到正式文件名后，才解除保留。
+                if (backup.exists() && backup.renameTo(target)) backupPreserved = false
                 return null
             }
+            // 新副本已成功就位，此时旧备份才可被安全清理。
             runCatching { backup.delete() }
+            backupPreserved = false
             committed = true
             val docId = "primary:${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/$PUBLIC_APK_NAME"
             val encoded = java.net.URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
@@ -395,7 +404,7 @@ internal object AppUpdateInstaller {
         } finally {
             if (!committed) {
                 runCatching { temp.delete() }
-                runCatching { backup.delete() }
+                if (!backupPreserved) runCatching { backup.delete() }
             }
         }
     }

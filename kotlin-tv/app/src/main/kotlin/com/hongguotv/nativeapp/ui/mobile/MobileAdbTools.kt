@@ -73,6 +73,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.hongguotv.core.AdbCommandSafety
 import com.hongguotv.nativeapp.AdbConsole
 import com.hongguotv.nativeapp.AdbLink
 import kotlinx.coroutines.CoroutineScope
@@ -145,6 +146,8 @@ internal class AdbTerminalState {
     var history by mutableStateOf<List<AdbTermEntry>>(emptyList())
     var running by mutableStateOf(false)
     var pendingDanger by mutableStateOf<Pair<String, String>?>(null)
+    /** 危险确认弹窗的理由说明（预设危险操作或手动命令命中的风险类别）。 */
+    var pendingDangerReason by mutableStateOf("")
 }
 
 private data class AdbPkgPreset(val label: String, val template: String, val confirm: Boolean, val runNow: Boolean)
@@ -159,8 +162,8 @@ internal fun AdbTerminalTab(status: AdbLink.Status, state: AdbTerminalState, sco
     var pkgPreset by remember { mutableStateOf<AdbPkgPreset?>(null) }
     var lastPkg by remember { mutableStateOf("com.x.hongguotv") }
 
-    fun execute(raw: String) {
-        val cmd = raw.trim()
+    /** 真正下发命令；所有执行路径（预设确认、手动危险确认）都由此进入，不再重复拦截。 */
+    fun runCommand(cmd: String) {
         if (cmd.isEmpty() || state.running) return
         state.running = true
         state.input = ""
@@ -177,8 +180,28 @@ internal fun AdbTerminalTab(status: AdbLink.Status, state: AdbTerminalState, sco
         }
     }
 
+    /** 手动输入执行入口：命中高风险命令（删文件/清数据/改系统设置等）时先弹二次确认。 */
+    fun execute(raw: String) {
+        val cmd = raw.trim()
+        if (cmd.isEmpty() || state.running) return
+        val risk = AdbCommandSafety.riskyReason(cmd)
+        if (risk != null) {
+            state.pendingDangerReason = "手动命令命中高风险操作：$risk。ADB 拥有较高设备权限，误执行可能造成不可逆后果，请确认命令全文后继续。"
+            state.pendingDanger = "手动输入的高风险命令" to cmd
+            return
+        }
+        state.pendingDangerReason = ""
+        runCommand(cmd)
+    }
+
     fun requestRun(label: String, cmd: String, confirm: Boolean) {
-        if (confirm) state.pendingDanger = label to cmd else execute(cmd)
+        if (confirm) {
+            state.pendingDangerReason = "停用或卸载应用会直接影响电视上的应用状态与数据，请确认后继续。"
+            state.pendingDanger = label to cmd
+        } else {
+            state.pendingDangerReason = ""
+            runCommand(cmd)
+        }
     }
 
     fun usePreset(label: String, template: String, confirm: Boolean, runNow: Boolean) {
@@ -296,7 +319,7 @@ internal fun AdbTerminalTab(status: AdbLink.Status, state: AdbTerminalState, sco
         }
 
         Text(
-            "预设只显示中文用途，发送到终端的始终是对应命令 · 停用/卸载应用会二次确认，重启/关机直接执行 · 带「指定应用」的预设会先询问包名",
+            "预设只显示中文用途，发送到终端的始终是对应命令 · 停用/卸载应用会二次确认，重启/关机直接执行 · 手动输入命中删文件/清数据/改系统设置等高风险命令时也会先确认 · 带「指定应用」的预设会先询问包名",
             color = MobileColors.Subtle,
             fontSize = 11.sp,
             lineHeight = 17.sp,
@@ -398,14 +421,21 @@ internal fun AdbTerminalTab(status: AdbLink.Status, state: AdbTerminalState, sco
     state.pendingDanger?.let { (label, cmd) ->
         LanConfirmDialog(
             title = "确认危险操作",
-            message = "确认执行「$label」？\n命令：$cmd\n停用或卸载应用会直接影响电视上的应用状态与数据，请确认后继续。",
+            message = buildString {
+                append("确认执行「$label」？\n命令：$cmd\n")
+                append(state.pendingDangerReason.ifBlank { "该操作可能影响电视上的应用或数据，请确认后继续。" })
+            },
             okText = "确认执行",
             danger = true,
             onConfirm = {
                 state.pendingDanger = null
-                execute(cmd)
+                state.pendingDangerReason = ""
+                runCommand(cmd)
             },
-            onDismiss = { state.pendingDanger = null },
+            onDismiss = {
+                state.pendingDanger = null
+                state.pendingDangerReason = ""
+            },
         )
     }
 }

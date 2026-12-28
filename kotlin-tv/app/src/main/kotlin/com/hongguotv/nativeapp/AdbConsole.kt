@@ -454,12 +454,14 @@ object AdbConsole {
     /** 录屏结束后等 screenrecord 进程退出并确认远端文件大小稳定，避免拉到尚未写完的半截 mp4。 */
     private suspend fun waitForRemoteFileSettled(remote: String): Boolean =
         AdbLink.bridge("等待录屏写入完成", silent = true) { session ->
-            repeat(12) {
+            // 用可提前 break 的循环：screenrecord 一退出就立刻进入文件大小稳定检查，
+            // 不再因 return@repeat 只跳过当前轮次而固定多等 3 秒。
+            for (attempt in 0 until 12) {
                 val busy = runCatching {
                     session.shell("pgrep -x screenrecord >/dev/null 2>&1 && echo BUSY || echo IDLE")
                         .output.orEmpty().trim() == "BUSY"
                 }.getOrDefault(false)
-                if (!busy) return@repeat
+                if (!busy) break
                 Thread.sleep(250)
             }
             val sizeCmd = "stat -c %s ${AdbLink.shellQuote(remote)} 2>/dev/null || wc -c < ${AdbLink.shellQuote(remote)} 2>/dev/null"

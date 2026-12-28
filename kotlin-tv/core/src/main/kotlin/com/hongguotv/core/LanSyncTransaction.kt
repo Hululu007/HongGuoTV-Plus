@@ -3,17 +3,26 @@ package com.hongguotv.core
 
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 局域网分片同步的事务管理（纯 JVM，便于单测）。
  *
- * 发送端用 [LanSyncSender] 为每轮同步分配全局唯一 [syncId]，任意一片超限或发送失败即终止本轮；
- * 接收端用 [LanSyncAssembler] 按事务组装，只在全部分片到齐后提交完整负载，
+ * 发送端用 [LanSyncSender] 为每轮同步分配全局唯一 [syncId] 与「进程 epoch + 单调递增序号」，
+ * 任一片超限或发送失败即终止本轮；接收端用 [LanSyncAssembler] 按事务组装，只在全部分片到齐后提交完整负载，
  * 并支持 [LanProtocol.Type.SYNC_ABORT] 中止与同 peer 新事务隔离旧半包。
+ *
+ * 事务先后顺序只依赖发送端单调序号，不依赖任何一端的系统时钟：
+ * 即使发送端时钟大幅回拨，或接收端时钟异常，新事务也不会被误判成旧事务而拒绝。
+ * 帧内的 `ts` 仅保留给旧端兼容与诊断，不参与新旧判定。
  */
 object LanSyncSender {
     /** 与接收端一致的分片总数上限。 */
     const val MAX_SYNC_PARTS = LanSyncAssembler.MAX_SYNC_PARTS
+
+    /** 进程级随机 epoch：发送端重启后 epoch 变化，序号归零也能被接收端识别为新发送实例。 */
+    private val txEpoch: String = UUID.randomUUID().toString().take(12)
+    private val txCounter = AtomicLong(0L)
 
     data class Outcome(
         val syncId: String,
@@ -21,7 +30,13 @@ object LanSyncSender {
         val totalParts: Int,
         val ok: Boolean,
         val oversized: Boolean,
+        val txEpoch: String = "",
+        val txSeq: Long = -1L,
     )
+
+    /** 下一轮事务的 (epoch, 单调递增序号)，仅进程内分配，不读系统时间。 */
+    @Synchronized
+    fun nextTransactionId(): Pair<String, Long> = txEpoch to txCounter.incrementAndGet()
 
     /**
      * 以明确事务 ID 发送一轮同步负载；任一片超限或 [send] 返回 false 立即终止，
@@ -33,28 +48,33 @@ object LanSyncSender {
         send: (JSONObject) -> Boolean,
     ): Outcome {
         val syncId = UUID.randomUUID().toString()
+        val (epoch, seq) = nextTransactionId()
         val parts = LanSyncChunker.split(payload)
         if (parts.size > MAX_SYNC_PARTS) {
-            return Outcome(syncId, 0, parts.size, ok = false, oversized = true)
+            return Outcome(syncId, 0, parts.size, ok = false, oversized = true, epoch, seq)
         }
+        // ts 仅用于旧端兼容与日志诊断；新旧事务判定完全以 txEpoch + txSeq 为准。
+        val diagnosticTs = System.currentTimeMillis()
         var sent = 0
-        val sentAt = System.currentTimeMillis()
+        val sentAt = diagnosticTs
         parts.forEachIndexed { index, part ->
             val wrapper = JSONObject()
                 .put("syncId", syncId)
+                .put("txEpoch", epoch)
+                .put("txSeq", seq)
                 .put("ts", sentAt)
                 .put("seq", index)
                 .put("total", parts.size)
                 .put("part", part)
             if (wrapper.toString().toByteArray(Charsets.UTF_8).size > maxFrameBytes) {
-                return Outcome(syncId, sent, parts.size, ok = false, oversized = true)
+                return Outcome(syncId, sent, parts.size, ok = false, oversized = true, epoch, seq)
             }
             if (!send(wrapper)) {
-                return Outcome(syncId, sent, parts.size, ok = false, oversized = false)
+                return Outcome(syncId, sent, parts.size, ok = false, oversized = false, epoch, seq)
             }
             sent++
         }
-        return Outcome(syncId, sent, parts.size, ok = true, oversized = false)
+        return Outcome(syncId, sent, parts.size, ok = true, oversized = false, epoch, seq)
     }
 
     /** 构造中止指定事务的控制帧负载。 */
@@ -84,15 +104,23 @@ object LanSyncAssembler {
         val total: Int,
         val parts: Array<JSONObject?>,
         var bytes: Int,
-        val createdAt: Long,
         var updatedAt: Long,
     )
 
+    /** 每台设备的当前 epoch、已知历史 epoch 集合与各 epoch 已见最大单调序号。 */
+    private class PeerTxHistory(var currentEpoch: String) {
+        val knownEpochs = HashSet<String>()
+        val seqs = HashMap<String, Long>()
+    }
+
     private val tasks = HashMap<String, IncomingSync>()
+    /** 每台发送设备的事务 epoch / 单调序号记录，完全不依赖系统时间。 */
+    private val peerTx = HashMap<String, PeerTxHistory>()
 
     /**
      * 收一片并维护事务状态：
-     * - 同 peer 出现更新的事务（按发送端 ts）时清理其旧在途事务，迟到的旧事务分片直接丢弃；
+     * - 同 peer 出现更高 [txSeq] 或新 [txEpoch] 时清理其旧在途事务，迟到的旧事务分片直接丢弃；
+     * - 旧端不带序号的帧仍按 syncId 独立组装，保持向后兼容；
      * - 只有全部分片到齐且合并成功才返回 [Result.Complete]，否则绝不提交半包；
      * - 重复分片不重复累计字节数。
      */
@@ -104,7 +132,8 @@ object LanSyncAssembler {
         seq: Int,
         chunk: JSONObject,
         now: Long = System.currentTimeMillis(),
-        txCreatedAt: Long = now,
+        txEpoch: String = "",
+        txSeq: Long = -1L,
     ): Result {
         val id = syncId.take(MAX_SYNC_ID_LENGTH)
         if (id.isBlank() || total !in 1..MAX_SYNC_PARTS || seq !in 0 until total) return Result.Dropped
@@ -114,16 +143,44 @@ object LanSyncAssembler {
 
         val key = "$peerId|$id"
         val peerPrefix = "$peerId|"
-        val current = tasks.entries.filter { it.key.startsWith(peerPrefix) }.maxByOrNull { it.value.createdAt }
-        if (current != null && current.key != key) {
-            if (txCreatedAt < current.value.createdAt) {
-                // 乱序到达的旧事务迟到分片：直接丢弃，避免误清新事务。
-                return Result.Dropped
-            }
-            // 更新的事务开始：清理同一设备的旧在途事务，避免新旧半包混装。
-            tasks.keys.filter { it.startsWith(peerPrefix) && it != key }.forEach { tasks.remove(it) }
-        }
         val existing = tasks[key]
+        if (txEpoch.isNotBlank() && txSeq >= 0L) {
+            val history = peerTx[peerId]
+            when {
+                history == null -> {
+                    // 首次收到该设备的事务：清理旧端无序号残留，建立单调基线。
+                    tasks.keys.filter { it.startsWith(peerPrefix) }.forEach { tasks.remove(it) }
+                    peerTx[peerId] = PeerTxHistory(txEpoch).also {
+                        it.knownEpochs += txEpoch
+                        it.seqs[txEpoch] = txSeq
+                    }
+                }
+                history.currentEpoch != txEpoch -> {
+                    if (txEpoch in history.knownEpochs) {
+                        // 已知旧发送实例的迟到分片：绝不误当成新实例而覆盖当前事务。
+                        return Result.Dropped
+                    }
+                    // 真正的新发送实例（对端重启 epoch 变化）：清该设备旧在途事务。
+                    tasks.keys.filter { it.startsWith(peerPrefix) }.forEach { tasks.remove(it) }
+                    history.knownEpochs += txEpoch
+                    history.seqs[txEpoch] = txSeq
+                    history.currentEpoch = txEpoch
+                }
+                else -> {
+                    val lastSeq = history.seqs[txEpoch] ?: -1L
+                    val olderOrSameTx = txSeq <= lastSeq
+                    if (olderOrSameTx && existing == null) {
+                        // 已中止/过期事务或乱序旧事务的迟到分片：直接丢弃，避免半包复活或误清新事务。
+                        return Result.Dropped
+                    }
+                    if (txSeq > lastSeq) {
+                        // 同一发送实例序号递增：清理该设备旧在途事务，避免新旧半包混装。
+                        tasks.keys.filter { it.startsWith(peerPrefix) && it != key }.forEach { tasks.remove(it) }
+                        history.seqs[txEpoch] = txSeq
+                    }
+                }
+            }
+        }
         // 同一 syncId 被声明成不同分片总数：旧组装作废。
         if (existing != null && existing.total != total) tasks.remove(key)
         var entry = tasks[key]
@@ -140,7 +197,7 @@ object LanSyncAssembler {
                 }
                 if (totalBytes + size > MAX_INCOMING_SYNC_TOTAL_BYTES) return Result.Dropped
             }
-            entry = IncomingSync(total, arrayOfNulls(total), 0, txCreatedAt, now).also { tasks[key] = it }
+            entry = IncomingSync(total, arrayOfNulls(total), 0, now).also { tasks[key] = it }
         }
         val active = entry
         if (active.parts[seq] == null) active.bytes += size
@@ -169,10 +226,11 @@ object LanSyncAssembler {
         }
     }
 
-    /** 断连/停通道时清空全部在途事务。 */
+    /** 断连/停通道时清空全部在途事务与各设备的序号记录（对端重启通道后重新同步基线）。 */
     @Synchronized
     fun clear() {
         tasks.clear()
+        peerTx.clear()
     }
 
     /** 当前在途事务数（诊断/单测用）。 */

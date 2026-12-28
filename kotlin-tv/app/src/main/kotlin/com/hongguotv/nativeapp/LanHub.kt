@@ -1630,7 +1630,8 @@ class LanHub private constructor(private val app: Context) {
             seq = data.optInt("seq", -1),
             chunk = wrapped,
             now = now,
-            txCreatedAt = data.optLong("ts", now),
+            txEpoch = data.optString("txEpoch"),
+            txSeq = data.optLong("txSeq", -1L),
         )
         // 只有全部分片到齐并合并成功才提交资料，半包绝不被当成完整同步数据。
         if (result is LanSyncAssembler.Result.Complete) applyRemoteSync(result.payload)
